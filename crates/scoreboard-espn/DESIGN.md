@@ -236,6 +236,18 @@ Added as the sport lanes landed:
     digits still rejects the target. Football (C3) and basketball (both
     leagues); hockey keeps its own lane rule (an absent alternate reads as
     the primary).
+19. **A lastPlay without a string id and text is no last play**
+    (2026-11-10; it supersedes ruling 1 for that field — the MicroPython
+    fleet the serde-era behaviour was frozen for does not exist). ESPN posts
+    live NBA lastPlays with an id, a type, a scoreValue and a win
+    probability but no `text`: 584 polls of 57 games in the collector's
+    capture, 56 of them preseason and one on 2026-11-03. Parity dropped the
+    whole game for those polls — out of the list, a 502 for its detail. The
+    flash is the field's only reader and cannot flash without a text, so
+    basketball reads such a lastPlay, one whose id or text is not a string,
+    or a scalar, as absent, in both leagues; the event stands. Hockey
+    already read it as no flash. Football still drops the event (its
+    `LAST_PLAY` leave invalidates it), unchanged pending a decision.
 
 ## The hockey lane (2026-10-14, NHL.md phase 6.2)
 

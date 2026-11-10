@@ -40,7 +40,8 @@
 //!   screens (`season.type`, `status.type.{name,altDetail}`, `series`,
 //!   `notes`, `leaders`, `lastPlay.type.id`) have no serde predecessor and
 //!   only decorate, so like the betting lines (ruling 17) they never fail an
-//!   event: a wrong type reads as absent.
+//!   event: a wrong type reads as absent. Nor does the lastPlay itself any
+//!   more (ruling 19): without a string id and text it is no last play.
 //! - **Field-order independence (ruling 4).** Every matched value is
 //!   buffered in a per-event scratch and resolved only when the event
 //!   element closes; home/away resolves from the buffered markers via
@@ -787,14 +788,12 @@ struct EventScratch {
     venue_name_bad: bool,
     situation_seen: bool,
     situation_bad: bool,
-    last_play_seen: bool,
-    last_play_bad: bool,
+    /// `situation.lastPlay.{id,text}`, kept only when strings: a lastPlay
+    /// without both is no last play (ruling 19), never a failed event.
     play_id: EText,
     play_id_seen: bool,
-    play_id_bad: bool,
     play_text: EText,
     play_text_seen: bool,
-    play_text_bad: bool,
     /// `lastPlay.type.id`, §3.7's filter input; absent flashes nothing.
     play_type: Option<u16>,
     season_type: Option<u8>,
@@ -1081,7 +1080,6 @@ impl<Q: Quirks> Sink for Extractor<'_, Q> {
             P_COMPETITION0 => self.scratch.competition_seen = true,
             P_VENUE => self.scratch.venue_seen = true,
             P_SITUATION => self.scratch.situation_seen = true,
-            P_LAST_PLAY => self.scratch.last_play_seen = true,
             P_COMPETITOR => {
                 self.scratch.competitor_count = self.scratch.competitor_count.saturating_add(1);
             }
@@ -1264,25 +1262,23 @@ impl<Q: Quirks> Sink for Extractor<'_, Q> {
                     s.situation_bad = true;
                 }
             }
-            P_LAST_PLAY => {
-                if value != Value::Null {
-                    s.last_play_bad = true;
-                }
-            }
-            P_LAST_PLAY_ID => match value {
-                Value::Str(text) => {
+            // Ruling 19: the flash is the lastPlay's only reader, so a
+            // lastPlay that is not an object with a string id and text is
+            // no last play — the event stands. A scalar here and
+            // wrong-typed leaves below are nothing.
+            P_LAST_PLAY => {}
+            P_LAST_PLAY_ID => {
+                if let Value::Str(text) = value {
                     set_text(&mut s.play_id, text);
                     s.play_id_seen = true;
                 }
-                _ => s.play_id_bad = true,
-            },
-            P_LAST_PLAY_TEXT => match value {
-                Value::Str(text) => {
+            }
+            P_LAST_PLAY_TEXT => {
+                if let Value::Str(text) = value {
                     set_text(&mut s.play_text, text);
                     s.play_text_seen = true;
                 }
-                _ => s.play_text_bad = true,
-            },
+            }
             // The court screens' fields: wrong types read as absent, like
             // the odds (ruling 17) — nothing here has a serde predecessor.
             P_LAST_PLAY_TYPE => s.play_type = code(value),
@@ -1518,13 +1514,7 @@ fn deserializes(s: &EventScratch) -> bool {
     if s.venue_bad || (s.venue_seen && (!s.venue_name_seen || s.venue_name_bad)) {
         return false;
     }
-    if s.situation_bad || s.last_play_bad {
-        return false;
-    }
-    // Within a present lastPlay both id and text are required — all states.
-    if s.last_play_seen
-        && (!s.play_id_seen || s.play_id_bad || !s.play_text_seen || s.play_text_bad)
-    {
+    if s.situation_bad {
         return false;
     }
     if s.competitor_scalar || s.competitor_count != 2 {
@@ -1605,7 +1595,8 @@ fn transform<Q: Quirks>(
                 home,
                 // §3.7's filter, applied where the play is built so no
                 // unfiltered copy exists for a consumer to flash by mistake.
-                last_play: (s.last_play_seen
+                last_play: (s.play_id_seen
+                    && s.play_text_seen
                     && s.play_type.is_some_and(|type_id| rules.flashes(type_id)))
                 .then(|| LastPlay {
                     id: s.play_id.clone(),

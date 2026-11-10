@@ -323,6 +323,60 @@ fn empty_competitions_event_lists_nothing_and_details_no_competition() {
 
 // --------------------------------------------------- two-tier error model
 
+/// DESIGN.md ruling 19: ESPN posts live NBA lastPlays with an id, a type, a
+/// scoreValue and a win probability but no `text` (57 games in the
+/// collector's 2026-10/11 capture, 401898388 among them, 584 polls). The
+/// flash is the field's only reader and cannot flash without a text, so such
+/// a lastPlay — or one whose id or text is not a string — is no last play,
+/// and the game lists and details in both leagues. Even an eligible type
+/// (the full timeout, 16) flashes nothing without its text.
+#[test]
+fn a_last_play_without_text_reads_as_absent_and_the_game_stands() {
+    let shaped_like_401898388 = serde_json::json!({
+        "id": "40190994012",
+        "type": {"id": "16", "text": "Full Timeout"},
+        "scoreValue": 0,
+        "probability": {
+            "tiePercentage": 0.0,
+            "homeWinPercentage": 0.942,
+            "awayWinPercentage": 0.058,
+        },
+    });
+    let wrong_types = serde_json::json!({
+        "id": 40190994012u64,
+        "text": ["Full timeout"],
+        "type": {"id": "16"},
+    });
+    for last_play in [
+        shaped_like_401898388,
+        wrong_types,
+        serde_json::json!("glitch"),
+    ] {
+        let mut event = fixture_value("in_progress");
+        event["competitions"][0]["situation"]["lastPlay"] = last_play.clone();
+        let body = wrap(&[&event.to_string()]);
+        let id = event_id(&event.to_string());
+
+        let (entries, stats) = run_list(&body, &[body.len()]);
+        assert_eq!(entries, vec![(id.clone(), GameState::Live)], "{last_play}");
+        assert_eq!((stats.ok, stats.failed), (1, 0), "{last_play}");
+
+        for rules in [Rules::NBA, Rules::MENS_COLLEGE] {
+            let mut quirks = IgnoreQuirks;
+            let extractor = feed(
+                &body,
+                Extractor::game_detail(&id, rules, &mut quirks),
+                &[body.len()],
+            );
+            let extract = found(extractor.into_detail().expect("detail mode"));
+            match &extract.kind {
+                Kind::Live(live) => assert_eq!(live.last_play, None, "{last_play}"),
+                other => panic!("in_progress is live, got {other:?}"),
+            }
+        }
+    }
+}
+
 #[test]
 fn bad_hex_color_still_lists_but_detail_rejects() {
     let mut event = fixture_value("in_progress");
