@@ -280,7 +280,9 @@ fn live_expect(name: &str) -> LiveExpect {
             ledger: ledger(column(0, false, 6), column(0, false, 6)),
             run: None, // home 5, under RUN_SHOW
             makes: 19,
-            newest: Some((home, 180, "MINIX", 3, true)),
+            // Minix's three (180) is still a 91 placeholder: the newest score
+            // is the play before it, its mark no longer the newest.
+            newest: Some((home, 164, "BRYANT", 2, false)),
             flash: Some(("40190994086", "Knicks Full timeout", false)),
         },
         "run" => LiveExpect {
@@ -874,7 +876,8 @@ fn a_make_is_a_field_goal_with_a_team_and_a_coordinate() {
 
     // A placeholder-typed make (type 91 "No Shot") is still a make: the
     // filter is scoringPlay and pointsAttempted, never the type. Minix's
-    // corner three for CLE (home) at (48, −1) → (−23, −1).
+    // corner three for CLE (home) at (48, −1) → (−23, −1). It is not the
+    // newest score (§3.6), and the held one no longer owns the newest mark.
     let (_, summary) = pair("in_progress");
     let summary = summary.unwrap();
     assert_eq!(
@@ -886,7 +889,7 @@ fn a_make_is_a_field_goal_with_a_team_and_a_coordinate() {
             y: -1
         })
     );
-    assert!(summary.newest_score.as_ref().unwrap().marked);
+    assert!(!summary.newest_score.as_ref().unwrap().marked);
 }
 
 /// The newest make of a summary, by document order.
@@ -900,11 +903,19 @@ fn newest_make(v: &mut serde_json::Value) -> &mut serde_json::Value {
         .unwrap()
 }
 
+/// Minix's three is still a 91 placeholder in `in_progress`; re-typed to
+/// the jump shot it becomes a poll later, it is the newest scoring play.
+fn retyped(v: &mut serde_json::Value) -> &mut serde_json::Value {
+    let play = newest_make(v);
+    play["type"] = serde_json::json!({"id": "92", "text": "Jump Shot"});
+    play
+}
+
 #[test]
 fn a_field_goal_without_a_team_or_with_the_sentinel_gets_no_mark_with_a_quirk() {
     let (extract, _) = pair("in_progress");
     let sentinel = |v: &mut serde_json::Value| {
-        newest_make(v)["coordinate"] = serde_json::json!({"x": -214748340, "y": -214748365});
+        retyped(v)["coordinate"] = serde_json::json!({"x": -214748340, "y": -214748365});
     };
     let text = mutate(&summary_text("in_progress").unwrap(), sentinel);
     let report = summarize(&text, extract.summary_context());
@@ -915,7 +926,7 @@ fn a_field_goal_without_a_team_or_with_the_sentinel_gets_no_mark_with_a_quirk() 
     assert_eq!((score.seq, score.marked), (180, false));
 
     let text = mutate(&summary_text("in_progress").unwrap(), |v| {
-        newest_make(v).as_object_mut().unwrap().remove("team");
+        retyped(v).as_object_mut().unwrap().remove("team");
     });
     let report = summarize(&text, extract.summary_context());
     assert_eq!(report.summary.makes.len(), 18);
@@ -939,12 +950,55 @@ fn a_field_goal_without_a_team_or_with_the_sentinel_gets_no_mark_with_a_quirk() 
 
     // A team matching neither side is the same quirk at finish.
     let text = mutate(&summary_text("in_progress").unwrap(), |v| {
-        newest_make(v)["team"]["id"] = serde_json::json!("999");
+        retyped(v)["team"]["id"] = serde_json::json!("999");
     });
     let report = summarize(&text, extract.summary_context());
     assert_eq!(report.summary.makes.len(), 18);
     assert_eq!(report.quirks.0, vec![Quirk::UnplacedMake]);
     assert_eq!(report.summary.newest_score, None, "no side for the caption");
+}
+
+/// §3.6: a placeholder (91, 61) is never the newest score. ESPN re-types it
+/// in place a poll later (median 11 s) under the same id and
+/// sequenceNumber; until then its text names a player, "team" (college's
+/// "team  makes 15-foot shot", 14 bodies of the first night) or no one, and
+/// as the newest score it opened the news on that text and never again for
+/// the real play. Its mark lands; the held score's mark is then no longer
+/// the newest, so it does not blink.
+#[test]
+fn a_placeholder_is_not_the_newest_score_until_espn_retypes_it() {
+    let (extract, summary) = pair("in_progress");
+    let newest = |summary: &Summary| {
+        let score = summary.newest_score.as_ref().unwrap();
+        (
+            score.seq,
+            score.scorer.as_str().to_string(),
+            score.scorer_points,
+            score.marked,
+        )
+    };
+    assert_eq!(
+        newest(&summary.unwrap()),
+        (164, "BRYANT".to_string(), 2, false)
+    );
+
+    for text in ["team  makes 22-foot shot", "makes 22-foot shot"] {
+        let body = mutate(&summary_text("in_progress").unwrap(), |v| {
+            newest_make(v)["text"] = serde_json::json!(text);
+        });
+        let summary = summarize(&body, extract.summary_context()).summary;
+        assert_eq!(
+            newest(&summary),
+            (164, "BRYANT".to_string(), 2, false),
+            "{text}"
+        );
+    }
+
+    let body = mutate(&summary_text("in_progress").unwrap(), |v| {
+        retyped(v);
+    });
+    let summary = summarize(&body, extract.summary_context()).summary;
+    assert_eq!(newest(&summary), (180, "MINIX".to_string(), 3, true));
 }
 
 /// A made field goal for `team` at ESPN's `(x, y)`, appended to the plays.

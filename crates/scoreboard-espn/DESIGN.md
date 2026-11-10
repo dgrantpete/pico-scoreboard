@@ -428,7 +428,10 @@ relitigates it:
   pregame's) and `BoundedOverflow`. Quiet by design: a scoring play whose
   text has no " makes " (a placeholder's "makes 2-foot shot", a goaltending
   award) has no scorer and no quirk; a missing ledger field is absence, not
-  a glitch; a placeholder-typed make (91) is a make like any other.
+  a glitch; a placeholder-typed make (91) is a make like any other, but
+  never the newest score (2026-11-10: ESPN re-types it in place under the
+  same id and `sequenceNumber`, so the news must wait for the real play;
+  a held score then loses `marked` when the placeholder's mark is newer).
 
 ## The college basketball lane (2026-11-09, NCAAB.md phase B4)
 

@@ -194,7 +194,9 @@ The run walks **scoring plays only** (NBA.md §3.5): college posts the
 dead-ball rows around free throws with the score after them (a TV timeout
 at 41-77 before free throws reading 40-77, 41-77), which the old walk read
 as corrections — 190 across the first night's 2,162 live summaries, none
-under the rule.
+under the rule. The newest score is **never a placeholder** (NBA.md §3.6):
+college's 91 reads "team  makes 15-foot shot" until ESPN re-types it, and
+captioned "TEAM" in 14 of those summaries.
 
 ### 3.7 Flash
 

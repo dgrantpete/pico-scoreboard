@@ -386,14 +386,22 @@ attacking end" of a side is the basket under its own crest (D5).
 ### 3.6 The newest score and the caption
 
 - The **newest scoring play** (any `scoringPlay` with a team, free throws
-  included) gives `last_score: side`, the scorer and their points:
+  included, **never a placeholder type** — 91, 61, the types §3.7 never
+  flashes) gives `last_score: side`, the scorer and their points. ESPN
+  re-types a placeholder in place a poll later (median 11 s) under the
+  same id and `sequenceNumber`; picked as the newest score it opened the
+  news on its own text ("team  makes 15-foot shot" in college, nothing in
+  the NBA's "makes 2-foot shot") and never again for the real play. Its
+  mark still lands; the held newest score is then not the newest mark
+  (`newest_marked` false). The collector's first summaries had a
+  placeholder as the newest scoring play in 462 NBA and 28 college live
+  bodies.
   - **Scorer:** the play text up to " makes " is the player's name
     ("Kelly Oubre Jr. makes …"); drop a trailing generational suffix (Jr.,
     Sr., II, III, IV) and take the last token, upper-cased: `OUBRE`,
     `TOWNS`, `GILGEOUS-ALEXANDER`. A scoring play whose text has no
-    " makes " (a goaltending award), or nothing before it (a placeholder's
-    "makes 2-foot shot"), has no scorer: the caption is skipped, the score
-    and any mark still land. The summary's newest scoring play can trail
+    " makes " (a goaltending award), or nothing before it, has no scorer:
+    the caption is skipped, the score and any mark still land. The summary's newest scoring play can trail
     the scoreboard's `lastPlay` by a play, so the caption and blink can be
     a poll behind the score; accepted.
   - **Points:** the player's PTS from `boxscore.players[].statistics[0]

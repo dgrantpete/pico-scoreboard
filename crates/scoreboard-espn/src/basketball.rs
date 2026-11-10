@@ -159,6 +159,11 @@ const COURT_CENTRE_X: i32 = 25;
 const COORDINATE_WINDOW: core::ops::RangeInclusive<f64> = -100.0..=200.0;
 /// Trailing generational suffixes the family-name rule drops (§3.6).
 const NAME_SUFFIXES: [&str; 5] = ["Jr.", "Sr.", "II", "III", "IV"];
+/// ESPN's placeholder play types (91 "Shot"/"No Shot", 61 "No Turnover"),
+/// posted first and re-typed in place a poll later (median 11 s) under the
+/// same id and `sequenceNumber`. Neither table flashes them (§3.7) and the
+/// newest-score pick skips them (§3.6); a placeholder make still lands.
+const PLACEHOLDER_TYPES: [u16; 2] = [91, 61];
 
 /// The NBA's §3.7 eligible play types, pinned from every type in the capture
 /// set (`backend/testdata/basketball/nba/PROVENANCE.md`): the full timeout
@@ -2208,8 +2213,16 @@ impl<Q: Quirks> SummarySink<Q> {
             }
         }
 
-        // §3.6: the newest scoring play with a team, free throws included.
-        if play.scoring && has_team {
+        // §3.6: the newest scoring play with a team, free throws included,
+        // never a placeholder: its text names "team" or no one, and it keeps
+        // its sequenceNumber when re-typed, so the news would open on the
+        // placeholder and never again for the real play. A placeholder make
+        // that is now the newest mark leaves the held score's mark behind,
+        // so that score no longer blinks the newest mark.
+        let placeholder = play
+            .type_id
+            .is_some_and(|type_id| PLACEHOLDER_TYPES.contains(&type_id));
+        if play.scoring && has_team && !placeholder {
             self.newest = Some(NewestRec {
                 team_id: play.team_id.clone(),
                 seq: play.seq.unwrap_or(0),
@@ -2217,6 +2230,10 @@ impl<Q: Quirks> SummarySink<Q> {
                 shooter: play.shooter.clone(),
                 marked,
             });
+        } else if marked {
+            if let Some(newest) = &mut self.newest {
+                newest.marked = false;
+            }
         }
 
         // §3.7: the newest eligible play, its text as ESPN wrote it (the
