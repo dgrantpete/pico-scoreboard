@@ -421,11 +421,10 @@ fn every_college_pair_extracts_and_round_trips_at_every_level() {
     }
 }
 
-/// The scoreboard extracts quietly; the summaries do too but for one shape:
-/// ESPN posts the rows between a foul and its free throws (here a TV
-/// timeout, then two substitutions) with the score after both throws, so
-/// the first free throw reads as the running score falling by one — §3.5's
-/// correction, twice in Texas–Grambling's second half.
+/// Every pair extracts quietly. Texas–Grambling's second half posts the rows
+/// between a foul and its free throws (a TV timeout, two substitutions) with
+/// the score after both throws; §3.5 walks scoring plays only, so they are
+/// no correction.
 #[test]
 fn the_college_pairs_raise_only_the_quirks_the_data_predicts() {
     for name in FIXTURES {
@@ -434,11 +433,7 @@ fn the_college_pairs_raise_only_the_quirks_the_data_predicts() {
         assert_eq!(quirks.0, vec![], "{name}: scoreboard quirks");
         if let Some(text) = summary_text(name) {
             let report = summarize(&text, extract.summary_context());
-            let expected = match *name {
-                "end_of_regulation" => vec![Quirk::RunCorrection, Quirk::RunCorrection],
-                _ => vec![],
-            };
-            assert_eq!(report.quirks.0, expected, "{name}: summary quirks");
+            assert_eq!(report.quirks.0, vec![], "{name}: summary quirks");
         }
     }
 }

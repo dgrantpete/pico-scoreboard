@@ -402,9 +402,12 @@ relitigates it:
   foul rows sit at their clock with higher numbers), so §3.4–3.6's "in
   order" is the array's. `seq` is the news key and nothing else.
 - **A step no single basket explains is a correction** (§3.5): both sides
-  rising, or a side falling — the corpus has the latter, two stale rows in
-  ORL@GS after the tying putback — ends the run with `Quirk::RunCorrection`
-  and starts none; the next clean step starts fresh.
+  rising, or a side falling, on a scoring play — a row ESPN revised — ends
+  the run with `Quirk::RunCorrection` and starts none; the next clean step
+  starts fresh. Only scoring plays step (2026-11-10): the dead-ball rows
+  around free throws and stoppages carry stale or future scores (ORL@GS's
+  two stale rows after the tying putback, which the first walk read as a
+  correction and then counted the putback again).
 - **Bounds** (each documented at its constant, overflow degrades): the make
   ring keeps the newest `MAX_MAKES` = 128 (the wire's cap) as a ring, never
   every play; `ATHLETES_PER_TEAM` boxscore rows per team (18 for the NBA's
@@ -462,13 +465,12 @@ relitigates it:
   `pregame_colourless` (West Coast Baptist) keeps its game.
 - **Bounds:** `ATHLETES_PER_TEAM` 18 → 40 (college lists 14–18 a team and a
   non-Division-I side listed 37; the extractor runs only on the backend).
-- **Quiet by design, or not:** the corpus raises one quirk shape, §3.5's
-  correction. College summaries post the dead-ball rows around free throws
-  (substitutions, a TV timeout, rebounds) with a stale or a future score, so
-  the running score falls or jumps: two to four times in each full game of
-  the corpus against the NBA's none or one (twice in `end_of_regulation`,
-  live: the rows before two free throws carry the score after both). The
-  run ends there, as the rule says.
+- **Quiet by design:** college summaries post the dead-ball rows around
+  free throws (substitutions, a TV timeout, rebounds) with a stale or a
+  future score, two to four times in each full game of the corpus. The
+  first walk read them as corrections (twice in `end_of_regulation`, 190
+  times over the first night's live summaries); since §3.5 walks scoring
+  plays only, the corpus is quiet.
 
 ## Lanes and validation
 

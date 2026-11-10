@@ -2141,11 +2141,15 @@ impl<Q: Quirks> SummarySink<Q> {
         }
         play.active = false;
 
-        // §3.5: a play whose running score differs from the previous one is
-        // a scoring step for the side that rose alone. Both rising, or a
-        // side falling (ESPN posts stale rows), is a correction: the run
-        // ends and none starts. A play without both scores is no step.
-        if let (Some(away), Some(home)) = (play.away_score, play.home_score) {
+        // §3.5: a scoring play whose running score differs from the
+        // previous scoring play's is a step for the side that rose alone.
+        // Both rising, or a side falling (a scoring row ESPN revised), is a
+        // correction: the run ends and none starts. Only scoring plays
+        // count: ESPN posts the dead-ball rows around free throws and
+        // stoppages (substitutions, timeouts, reviews, rebounds) with a
+        // stale or a future score, which would otherwise end real runs and
+        // count a basket twice. A play without both scores is no step.
+        if let (true, Some(away), Some(home)) = (play.scoring, play.away_score, play.home_score) {
             let (prev_away, prev_home) = self.prev;
             if (away, home) != (prev_away, prev_home) {
                 let step = if away > prev_away && home == prev_home {

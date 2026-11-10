@@ -563,13 +563,10 @@ fn the_corpus_pairs_raise_only_the_quirks_the_data_predicts() {
         if let Some(text) = summary_text(name) {
             let report = summarize(&text, extract.summary_context());
             let expected = match *name {
-                // PROVENANCE's one glitch body.
+                // PROVENANCE's one glitch body. (ORL@GS's two stale rows
+                // after Cain's tying putback, in end_of_fourth and overtime,
+                // are dead-ball rows §3.5 never steps on.)
                 "ledger_glitch" => vec![Quirk::LedgerGlitch],
-                // ORL@GS: two rows after Cain's tying putback carry the
-                // stale 108-110 before the buzzer reads 110-110 again — a
-                // running score that fell, which §3.5 treats as a
-                // correction. (Not in PROVENANCE; a §2 contradiction.)
-                "end_of_fourth" | "overtime" => vec![Quirk::RunCorrection],
                 _ => vec![],
             };
             assert_eq!(report.quirks.0, expected, "{name}: summary quirks");
@@ -1066,15 +1063,25 @@ fn the_run_is_the_trailing_unanswered_points_and_survives_the_break() {
     assert_eq!(summary.unwrap().run, None);
 }
 
-/// A row with running scores and nothing else the walk reads.
+/// A scoring play with running scores and nothing else the walk reads.
 fn score_row(seq: u32, type_id: &str, away: u32, home: u32) -> serde_json::Value {
+    row(seq, type_id, away, home, true)
+}
+
+/// A dead-ball row (a substitution, a timeout, a review, a rebound) with
+/// running scores: §3.5 never steps on one.
+fn dead_row(seq: u32, type_id: &str, away: u32, home: u32) -> serde_json::Value {
+    row(seq, type_id, away, home, false)
+}
+
+fn row(seq: u32, type_id: &str, away: u32, home: u32, scoring: bool) -> serde_json::Value {
     serde_json::json!({
         "id": format!("8{seq:06}"),
         "sequenceNumber": seq.to_string(),
         "type": {"id": type_id, "text": "row"},
         "text": "row",
         "awayScore": away, "homeScore": home,
-        "scoringPlay": false, "scoreValue": 0, "pointsAttempted": 0,
+        "scoringPlay": scoring, "scoreValue": 0, "pointsAttempted": 0,
         "coordinate": {"x": -214748340, "y": -214748365}
     })
 }
@@ -1090,11 +1097,12 @@ fn walk(rows: Vec<serde_json::Value>) -> SummaryReport<RecQuirks> {
 
 #[test]
 fn a_step_on_which_both_scores_rose_is_a_correction_that_ends_the_run() {
-    // Home 3, 3 (6-0) … then a row where both sides rose: no run, a quirk.
+    // Home 3, 3 (6-0) … then a scoring row on which both sides rose (ESPN
+    // revised a score): no run, a quirk.
     let report = walk(vec![
         score_row(10, "92", 0, 3),
         score_row(11, "92", 0, 6),
-        score_row(12, "155", 2, 8),
+        score_row(12, "92", 2, 8),
     ]);
     assert_eq!(report.summary.run, None);
     assert_eq!(report.quirks.0, vec![Quirk::RunCorrection]);
@@ -1103,7 +1111,7 @@ fn a_step_on_which_both_scores_rose_is_a_correction_that_ends_the_run() {
     let report = walk(vec![
         score_row(10, "92", 0, 3),
         score_row(11, "92", 0, 6),
-        score_row(12, "155", 2, 8),
+        score_row(12, "92", 2, 8),
         score_row(13, "92", 2, 11),
         score_row(14, "92", 2, 14),
     ]);
@@ -1115,14 +1123,67 @@ fn a_step_on_which_both_scores_rose_is_a_correction_that_ends_the_run() {
         })
     );
 
-    // A side that fell is a correction too (ESPN's stale rows, ORL@GS).
+    // A scoring row on which a side fell is a correction too (a basket
+    // ESPN took back: event 401909947 in the collector, 49-54 then 48-54).
     let report = walk(vec![
         score_row(10, "92", 0, 3),
         score_row(11, "92", 0, 6),
-        score_row(12, "155", 0, 4),
+        score_row(12, "92", 0, 4),
     ]);
     assert_eq!(report.summary.run, None);
     assert_eq!(report.quirks.0, vec![Quirk::RunCorrection]);
+}
+
+/// §3.5 walks scoring plays only. ESPN posts the dead-ball rows around free
+/// throws and stoppages with a stale score (an earlier running score) or a
+/// future one (the score after the coming free throws: Texas–Grambling's
+/// TV timeout at 41-77 before free throws 40-77, 41-77); neither is a step
+/// and neither is a correction.
+#[test]
+fn a_stale_non_scoring_row_neither_steps_nor_corrects() {
+    let report = walk(vec![
+        score_row(10, "92", 0, 3),
+        score_row(11, "92", 0, 6),
+        dead_row(12, "584", 0, 3),
+        dead_row(13, "16", 0, 8),
+        score_row(14, "97", 0, 7),
+        score_row(15, "98", 0, 8),
+    ]);
+    assert_eq!(
+        report.summary.run,
+        Some(Run {
+            side: Side::Home,
+            points: 8
+        })
+    );
+    assert_eq!(report.quirks.0, vec![]);
+}
+
+/// ORL@GS (`end_of_fourth`, plays 782–784): Cain's tying putback, then two
+/// rows still at the score before it, then the period's end at the tied
+/// score. Walking those rows made the stale pair a correction and the
+/// period end a second step for the putback — the run ended and the basket
+/// counted twice. On scoring plays alone the putback counts once and the
+/// run carries into overtime.
+#[test]
+fn the_orl_gs_putback_counts_once() {
+    let report = walk(vec![
+        score_row(10, "92", 0, 4),
+        score_row(11, "92", 3, 4),
+        score_row(12, "125", 5, 4),
+        dead_row(13, "282", 3, 4),
+        dead_row(14, "156", 3, 4),
+        dead_row(15, "412", 5, 4),
+        score_row(16, "92", 7, 4),
+    ]);
+    assert_eq!(
+        report.summary.run,
+        Some(Run {
+            side: Side::Away,
+            points: 7
+        })
+    );
+    assert_eq!(report.quirks.0, vec![]);
 }
 
 #[test]
@@ -1131,7 +1192,7 @@ fn a_run_continues_across_a_period_break_and_ends_when_the_other_side_scores() {
     let report = walk(vec![
         score_row(10, "92", 2, 0),
         score_row(11, "92", 5, 0),
-        score_row(12, "412", 5, 0),
+        dead_row(12, "412", 5, 0),
         score_row(13, "92", 7, 0),
     ]);
     assert_eq!(

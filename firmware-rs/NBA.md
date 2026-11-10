@@ -356,16 +356,25 @@ attacking end" of a side is the basket under its own crest (D5).
 
 ### 3.5 Runs (summary plays)
 
-- Walk the plays in order with the previous running score. A play whose
-  `(awayScore, homeScore)` differs from the previous one is a **scoring
-  step** for the side whose score rose, worth the difference. The current
-  run is the side and the sum of the trailing scoring steps by the same
-  side; a step by the other side starts a new run with that step's points.
-  A step no single basket explains — **both** scores rose, or a side's
-  **fell** (§2's stale rows) — is a correction: it ends any run and starts
-  none, with a quirk, and the next clean step starts fresh. A run
-  **survives period breaks** (unanswered points are unanswered through a
-  timeout or a quarter change).
+- Walk the **scoring plays** (`scoringPlay: true`) in order with the
+  previous scoring play's running score; no other play is a step. A scoring
+  play whose `(awayScore, homeScore)` differs from the previous one is a
+  **scoring step** for the side whose score rose, worth the difference. The
+  current run is the side and the sum of the trailing scoring steps by the
+  same side; a step by the other side starts a new run with that step's
+  points. A step no single basket explains — **both** scores rose, or a
+  side's **fell** (a scoring row ESPN revised) — is a correction: it ends
+  any run and starts none, with a quirk, and the next clean step starts
+  fresh. A run **survives period breaks** (unanswered points are unanswered
+  through a timeout or a quarter change).
+- Why scoring plays only: ESPN posts the dead-ball rows around free throws
+  and stoppages (substitutions, timeouts, reviews, rebounds) with a stale
+  or a future score — §2's stale rows. Walking them ended real runs and
+  counted a basket twice (ORL@GS's tying putback). Over the collector's
+  first summaries (2026-11-08/10) the rule took the NBA's corrections from
+  1,608 to 958 across 8,822 live bodies (per game, 10 to 3) and showed 19
+  runs the old walk had cut, every one verified; college's went from 190
+  to 0. No golden changed.
 - `run = Some(side, points)` when `points ≥ 6` (`RUN_SHOW`), else `None`.
   The renderer breathes the running side's score from `points ≥ 8`
   (`RUN_GLOW`): `mix(primary, team, pulse(now − animation_start_ms, 1200) ×

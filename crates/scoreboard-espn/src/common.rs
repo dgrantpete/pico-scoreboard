@@ -78,9 +78,9 @@ pub enum Quirk {
     /// sentinel coordinate, or a team matching neither side (NBA.md §3.4).
     /// It still counts in the score.
     UnplacedMake,
-    /// NBA: a play's running scores moved in a way no single basket explains
-    /// — both sides rose, or a side fell — a correction; any run ends and
-    /// none starts (NBA.md §3.5).
+    /// Basketball: a scoring play's running scores moved in a way no single
+    /// basket explains — both sides rose, or a side fell — a correction; any
+    /// run ends and none starts (NBA.md §3.5). Dead-ball rows never step.
     RunCorrection,
 }
 

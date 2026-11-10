@@ -190,6 +190,11 @@ otherwise. "Rules" are §1 D2's properties, resolved from the league.
 
 NBA.md §3.5–3.6. The scorer's PTS lookup holds every athlete the box score
 lists (raise `ATHLETES_PER_TEAM`; the extractor runs only on the backend).
+The run walks **scoring plays only** (NBA.md §3.5): college posts the
+dead-ball rows around free throws with the score after them (a TV timeout
+at 41-77 before free throws reading 40-77, 41-77), which the old walk read
+as corrections — 190 across the first night's 2,162 live summaries, none
+under the rule.
 
 ### 3.7 Flash
 
