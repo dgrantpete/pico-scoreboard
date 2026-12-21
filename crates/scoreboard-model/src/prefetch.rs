@@ -146,6 +146,12 @@ impl<const N: usize> WarmIndex<N> {
     /// before anything is warmed ahead of it — and then walks forward,
     /// wrapping, so the next game to be shown is the next game warmed.
     ///
+    /// Only the games the rotation visits. A knob reaches every game of the
+    /// day, and warming all of them would spend a probe on each for a turn
+    /// that may never come; a turn onto a cold game pays for its own two
+    /// crests instead. A board pinned to a game outside the rotation is warmed
+    /// from the top of it.
+    ///
     /// `cached` answers whether a crest is already in the pool, given a league
     /// key and an abbreviation. The pool is the app's, and this is the whole of
     /// what this module needs to know about it.
@@ -153,11 +159,14 @@ impl<const N: usize> WarmIndex<N> {
     where
         F: Fn(&str, &str) -> bool,
     {
-        let len = slate.len();
+        let len = slate.rotating();
         if len == 0 {
             return None;
         }
-        let start = slate.position() as usize;
+        let start = match slate.position() as usize {
+            position if position < len => position,
+            _ => 0,
+        };
         for offset in 0..len {
             let position = ((start + offset) % len) as u8;
             let Some(entry) = slate.at(position) else {

@@ -110,9 +110,9 @@ edge-dhcp = { version = "=0.8.0", default-features = false, features = ["defmt"]
 scoreboard-portal = { version = "0.1.0", path = "../../crates/scoreboard-portal" }
 scoreboard-config = { path = "../../crates/scoreboard-config" }
 scoreboard-log = { path = "../../crates/scoreboard-log" }
-# The button driver's PIO program and its consumer logic, the league menu
-# session, and the brightness curve — the pure half of task #12, host-tested
-# against `tools/pio_sim.py`'s scenarios and `brightness.py`'s values.
+# The button and encoder PIO programs and their consumer logic, the league menu
+# session, and the brightness curve — the pure half of task #12, host-tested on a
+# cycle-accurate model of a PIO state machine and against `brightness.py`'s values.
 scoreboard-input = { path = "../../crates/scoreboard-input" }
 # The OTA client's decisions and its signature check (SPEC §8), host-tested
 # there against a vector `tools/fwsign.py` produced.

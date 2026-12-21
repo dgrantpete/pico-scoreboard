@@ -5,7 +5,7 @@
 use hub75::display::{FrameBytes, Hub75Display};
 use hub75::geometry::{HEIGHT, RGB888_FRAME_BYTES, WIDTH};
 use hub75::sim::SimulatorSink;
-use scoreboard_model::snapshot::{MenuRow, MenuView, ToastView};
+use scoreboard_model::snapshot::{MenuMark, MenuRow, MenuView, ToastView};
 use scoreboard_model::{Millis, Rgb888, ScoreboardSnapshot, SetupReason, Text, ToastKind};
 use scoreboard_render::blit::Canvas;
 use scoreboard_render::geometry::RenderSettings;
@@ -456,7 +456,7 @@ fn menu_snapshot(highlight: i8) -> ScoreboardSnapshot {
     for (index, label) in ["MLB", "NBA", "PREMIER LEAGUE"].iter().enumerate() {
         let mut row = MenuRow::new();
         row.label = text(label);
-        row.checked = index != 1;
+        row.mark = MenuMark::Checkbox(index != 1);
         row.source = index as u8;
         view.rows.push(row).ok();
     }
@@ -492,6 +492,164 @@ fn a_checked_row_fills_its_box_and_an_unchecked_one_does_not() {
     // Row 0 is checked, row 1 is not.
     assert_eq!(frame.pixel(4, 4), primary, "row 0's fill");
     assert_eq!(frame.pixel(4, 14), BLACK, "row 1 is unchecked");
+}
+
+/// The menu with a value row on top: `BRIGHTNESS` and `value`, the cursor on
+/// `highlight`, the knob adjusting the value or not.
+fn value_snapshot(value: u8, highlight: i8, adjusting: bool) -> ScoreboardSnapshot {
+    let mut snapshot = menu_snapshot(highlight);
+    snapshot.menu.rows[0].label = text("BRIGHTNESS");
+    snapshot.menu.rows[0].mark = MenuMark::Value { value, adjusting };
+    snapshot
+}
+
+/// The columns of the top row that carry any ink of `color`, as inclusive
+/// runs.
+fn runs_of(frame: &Frame, color: Rgb888) -> Vec<(i32, i32)> {
+    let mut runs: Vec<(i32, i32)> = Vec::new();
+    for x in 0..WIDTH as i32 {
+        if !(1..11).any(|y| frame.pixel(x, y) == color) {
+            continue;
+        }
+        match runs.last_mut() {
+            Some((_, end)) if *end + 1 == x => *end = x,
+            _ => runs.push((x, x)),
+        }
+    }
+    runs
+}
+
+#[test]
+fn a_value_row_draws_no_checkbox_and_its_number_at_the_right_end_of_the_label_window() {
+    let frame = render(|canvas| menu::render(canvas, &value_snapshot(75, -1, false), WallMs(0)));
+    assert_eq!(
+        frame.lit_in(2..9, 1..11),
+        0,
+        "nothing where a checkbox would be: this row cannot be ticked"
+    );
+    assert_eq!(
+        runs_of(&frame, PRIMARY),
+        [
+            // B R I G H T N E S S: ten glyphs, six columns of ink in each
+            // eight-column cell, from where every other row's label starts.
+            (13, 18),
+            (21, 26),
+            (29, 34),
+            (37, 42),
+            (45, 50),
+            (53, 58),
+            (60, 66),
+            (69, 74),
+            (77, 82),
+            (85, 90),
+            // 7 5, in the last two of the window's fourteen cells.
+            (109, 114),
+            (117, 122),
+        ]
+    );
+    assert!(
+        frame.lit_in(2..9, 11..21) > 0,
+        "and the row under it keeps its box"
+    );
+
+    // Three digits are the three cells before the scrollbar's margin, and one
+    // is the last.
+    let hundred = render(|canvas| menu::render(canvas, &value_snapshot(100, -1, false), WallMs(0)));
+    assert_eq!(
+        runs_of(&hundred, PRIMARY)[10..],
+        [(101, 106), (109, 114), (117, 122)]
+    );
+    let five = render(|canvas| menu::render(canvas, &value_snapshot(5, -1, false), WallMs(0)));
+    assert_eq!(runs_of(&five, PRIMARY)[10..], [(117, 122)]);
+}
+
+#[test]
+fn a_value_row_under_the_cursor_is_barred_from_end_to_end_like_any_other() {
+    let frame = render(|canvas| menu::render(canvas, &value_snapshot(75, 0, false), WallMs(0)));
+    assert_eq!(
+        runs_of(&frame, PRIMARY),
+        [(10, 124)],
+        "one bar, the label and the number knocked out of it"
+    );
+    for y in 1..11 {
+        assert_eq!(frame.pixel(10, y), PRIMARY);
+        assert_eq!(frame.pixel(124, y), PRIMARY);
+    }
+    let plain = render(|canvas| menu::render(canvas, &value_snapshot(75, -1, false), WallMs(0)));
+    for y in 1..11 {
+        for x in 10..125 {
+            assert_eq!(
+                frame.pixel(x, y) == BLACK,
+                plain.pixel(x, y) == PRIMARY,
+                "the same glyphs in the same place, inverted, at ({x}, {y})"
+            );
+        }
+    }
+}
+
+#[test]
+fn adjusting_moves_the_bar_off_the_row_and_onto_its_number() {
+    let resting = render(|canvas| menu::render(canvas, &value_snapshot(100, 0, false), WallMs(0)));
+    let adjusting = render(|canvas| menu::render(canvas, &value_snapshot(100, 0, true), WallMs(0)));
+
+    // The label is drawn as on a row the cursor is not on...
+    let plain = render(|canvas| menu::render(canvas, &value_snapshot(100, -1, false), WallMs(0)));
+    for y in 1..11 {
+        for x in 0..91 {
+            assert_eq!(
+                adjusting.pixel(x, y),
+                plain.pixel(x, y),
+                "the label is plain while its number is adjusted, at ({x}, {y})"
+            );
+        }
+    }
+    // ...two dark columns follow it, so the box does not run into the last
+    // letter...
+    assert_eq!(adjusting.lit_in(91..93, 1..11), 0);
+    // ...and the box is the bar's right-hand end, the full height of the row,
+    // with the number knocked out of it exactly as the bar had it.
+    for y in 1..11 {
+        assert_eq!(adjusting.pixel(93, y), PRIMARY, "the box's left edge");
+        assert_eq!(adjusting.pixel(124, y), PRIMARY, "and its right");
+        for x in 93..125 {
+            assert_eq!(
+                adjusting.pixel(x, y),
+                resting.pixel(x, y),
+                "the number has not moved, at ({x}, {y})"
+            );
+        }
+    }
+    assert_eq!(
+        adjusting.lit_in(125..127, 1..11),
+        0,
+        "it stops where the bar does"
+    );
+    assert!(
+        (101..123).any(|x| (1..11).any(|y| adjusting.pixel(x, y) == BLACK)),
+        "the digits are there, in the dark"
+    );
+    assert_eq!(
+        (93..101)
+            .flat_map(|x| (1..11).map(move |y| (x, y)))
+            .filter(|(x, y)| adjusting.pixel(*x, *y) == BLACK)
+            .count(),
+        0,
+        "with room between the box's edge and three digits"
+    );
+
+    // The difference from a resting row is where the bar is, which is shape
+    // and not colour: the same two colours are on the row in both.
+    assert_eq!(runs_of(&resting, PRIMARY), [(10, 124)]);
+    assert_eq!(
+        runs_of(&adjusting, PRIMARY).last(),
+        Some(&(93, 124)),
+        "the bar is the number's alone"
+    );
+    assert_eq!(
+        runs_of(&adjusting, PRIMARY).len(),
+        11,
+        "ten letters and a box"
+    );
 }
 
 #[test]

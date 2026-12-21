@@ -2,7 +2,7 @@
 name = "scoreboard-input"
 version = "0.1.0"
 edition = "2024"
-description = "Everything the physical world tells the scoreboard: the debounced button driver's logic, the league menu session, and the ambient-light brightness curve"
+description = "Everything the physical world tells the scoreboard: the button and rotary-encoder PIO programs and their logic, the league menu session, and the ambient-light brightness curve"
 
 [dependencies]
 scoreboard-model = { path = "../scoreboard-model" }
@@ -10,9 +10,9 @@ scoreboard-render = { path = "../scoreboard-render" }
 # Pre-1.0 ecosystem: pinned exactly (SPEC.md §14). Default features only —
 # `alloc` stays off (SPEC.md §10).
 heapless = "=0.9.3"
-# The PIO program the button driver runs, assembled at compile time. The macro
+# The PIO programs the button and encoder drivers run, assembled at compile time. The macro
 # is a proc macro (host-side); what links is an `ArrayVec<u16, 32>` of
-# instruction words, which is why the program can live in a host-testable crate
+# instruction words, which is why a program can live in a host-testable crate
 # and still be the exact bytes the device loads. Same version embassy-rp
 # re-exports as `embassy_rp::pio::program`, so the `Program` type is one type.
 pio = "=0.3.0"

@@ -2,16 +2,20 @@
 //!
 //! Port of `poller.py`'s `GamePoller.run` / `_tick`. What the rotation *is* —
 //! live-first ordering, the stale-clock guard, the view-identity rule —
-//! belongs to `scoreboard-model` and is host-tested there; what is here is the
-//! I/O around it and the order the two are done in.
+//! belongs to `scoreboard-model` and is host-tested there, and so is every
+//! decision a tick makes between two requests
+//! ([`Course`](scoreboard_model::poll::Course)): what it is for, whether the
+//! board steps, which game it fetches, whether an answer is still wanted.
+//! What is here is the requests themselves, the toasts, and the order the
+//! course is asked its questions in.
 //!
 //! # Who owns the display state, and why it is a task rather than a lock
 //!
-//! [`Store`], [`Slate`] and the [`Publisher`] are **owned by this task**, as
-//! locals. Everything else that wants to change what is on the panel sends a
-//! [`Command`]. There is no mutex, and that is a decision worth its paragraph,
-//! because the obvious alternative — `Mutex<StoreCtx>` behind
-//! `embassy_sync` — would have worked too.
+//! [`Store`], the slate (inside its [`Course`]) and the [`Publisher`] are
+//! **owned by this task**, as locals. Everything else that wants to change
+//! what is on the panel sends a [`Command`]. There is no mutex, and that is a
+//! decision worth its paragraph, because the obvious alternative —
+//! `Mutex<StoreCtx>` behind `embassy_sync` — would have worked too.
 //!
 //! Three things decided it:
 //!
@@ -22,8 +26,8 @@
 //!   that would touch the store runs on core 0's single executor — but it is an
 //!   argument about *where tasks were spawned*, and it fails silently the day
 //!   one moves to core 1 or to an interrupt executor. Single ownership makes
-//!   the same guarantee structurally: [`SkipMachine`] is a `&mut` local, and a
-//!   second writer does not compile.
+//!   the same guarantee structurally: the skip machine is inside a value
+//!   this task owns, and a second writer does not compile.
 //! - **A mutex would have to be held across the commit, and the commit sits
 //!   between two awaits.** `_poll_current` fetches a detail, then fetches
 //!   crests, then commits — the decoded game borrows the receive buffer for
@@ -36,13 +40,41 @@
 //!   press becomes `COMMANDS.send(...)`; the arm/reject decision stays here,
 //!   with the state it is about, which is also where `poller.py` had it.
 //!
-//! The cost, stated plainly: a command is applied *between* ticks rather than
-//! the instant it arrives. `skip()` set the spinner toast at press time and
-//! woke the loop; here the press is delivered when the in-flight request
-//! finishes, so the spinner can lag a press by one request. Bench-measured that
-//! is 60–300 ms, and the 15 s request timeout is its ceiling. Closing the gap
-//! would mean giving the input task its own path to the store, which is the
-//! thing this design is buying.
+//! # A command is heard while a request is in flight
+//!
+//! Single ownership used to cost latency: a command was applied *between*
+//! ticks, so a press that landed during a request waited for it — 60–300 ms on
+//! the bench, the 15 s request timeout at worst. A knob cannot live with that.
+//! A click that shows nothing for a third of a second reads as a click that
+//! was missed, and the hand turns again.
+//!
+//! So every wait on the network also listens ([`Board::hear`]), and the task's
+//! state is split in two by what a request needs while it is out. The client,
+//! the receive buffer, the crest directory and the ETags are the request's.
+//! Everything a command can change — the store, the publisher, the menu, and
+//! the course with its slate and its skip and turn machines — is the
+//! [`Board`], which no request future borrows, so a command that arrives
+//! mid-request is applied to it at once while the request carries on. There
+//! is still one owner and still no lock; the split is the borrow checker's
+//! proof that the two halves do not overlap.
+//!
+//! **Nothing is cancelled.** A request whose answer stopped mattering — the
+//! knob moved the board off the game being fetched — is let finish and its
+//! answer dropped ([`Course::answered`]). That costs at most the one request,
+//! and in exchange no response is ever abandoned half read and no list
+//! refresh half applied.
+//!
+//! Two things a command can ask for cannot be done under a request, so they
+//! wait for the tick in flight to end. Installing a changed league list is
+//! noted on the board and done between ticks, because a refresh pass in
+//! flight is indexed by the old one. Ticking again is not noted anywhere: the
+//! loop asks what is owed when it gets there ([`Course::due`]), so a press
+//! that a tick has already acted on cannot ask for another.
+//!
+//! What is not heard is the update check and the download behind it. They
+//! borrow the store and the publisher to draw the progress bar, so the board
+//! is not free while they run and a press waits, as every press used to. That
+//! is one small request an hour, and an install, which ends in a reset.
 //!
 //! # What is not here
 //!
@@ -60,16 +92,17 @@
 //! connection, and a second connection would need its own socket, its own
 //! buffer and a rule for which of the two a button press interrupts. Inside the
 //! loop it inherits the answers — one request in flight, the store untouched,
-//! and a command channel that is already checked between fetches.
+//! and a board that hears a press while that request is out.
 //!
 //! What it buys is the burst: a board that has been idle has its crests in the
 //! pool, so a skip, a league-skip or a mashed button paints the next game
-//! immediately instead of waiting out two logo fetches. What it costs, honestly
-//! stated, is that a press arriving mid-warm waits for one logo — the same
-//! bound as a press arriving mid-tick, and smaller than one. **That cost does
-//! not scale with [`WARM_FETCHES`]**, because the channel is checked between
-//! every fetch rather than after the batch; the constant's own docs say what it
-//! does decide, which is how fast a cold board converges.
+//! immediately instead of waiting out two logo fetches. A press that arrives
+//! mid-warm is applied at once, as one that arrives mid-tick is, and when it
+//! wants the tick loop — a skip, a turn of the knob — the warming stops behind
+//! the one logo in flight. **That wait does not scale with [`WARM_FETCHES`]**,
+//! because the board is asked between every fetch rather than after the batch;
+//! the constant's own docs say what it does decide, which is how fast a cold
+//! board converges.
 //!
 //! It also stops at the window's deadline, so however many fetches it is
 //! allowed and however short `poll_interval_seconds` is set, the next tick is
@@ -93,23 +126,30 @@
 //! and is the same arrangement `main.py` got for free from a synchronous
 //! download freezing its event loop.
 
-use embassy_futures::select::{Either, select};
+use core::future::Future;
+use core::pin::{Pin, pin};
+
+use embassy_futures::select::{Either3, select3};
 use embassy_net::Stack;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
+use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer};
 use scoreboard_config::{DeviceConfig, LeagueSources};
 use scoreboard_input::button::Press;
-use scoreboard_input::menu::{Action, Button as MenuButton, MenuController};
+use scoreboard_input::menu::{
+    Action, Button as MenuButton, Changes, Knob, MenuController, Position, Settings,
+};
 use scoreboard_model::poll::{
-    self, FailureTracker, Health, PollError, SkipKind, SkipMachine, SkipVerdict,
+    self, Answer, Course, Due, FailureTracker, Health, Lists, PollError, SkipKind, SkipVerdict,
+    Target, Turned, Verdict,
 };
 use scoreboard_model::prefetch::{Step, WarmIndex};
-use scoreboard_model::slate::MAX_SOURCES;
+use scoreboard_model::slate::{MAX_SOURCES, Settled};
 use scoreboard_model::snapshot::{ABBR, GAME_ID, Millis};
 use scoreboard_model::store::Logos;
 use scoreboard_model::text::{Text, set_plain};
-use scoreboard_model::{LeagueId, Mode, Publisher, Slate, Sport, Store, WireFeed};
+use scoreboard_model::{LeagueId, Mode, Publisher, Sport, Store, WireFeed};
 
 use crate::logos::{CrestDirectory, WARM_GAMES, Warm};
 use crate::net::api_client::{ApiClient, Etag, ResponseBuffer, base_url, url};
@@ -136,7 +176,7 @@ pub enum Command {
     /// flash write. The one piece of configuration this loop cannot simply
     /// re-read every tick like the cadence: installing a league list drops
     /// every cached game and ETag, so the loop is told when to look, and it
-    /// compares before it acts ([`Poller::reload_sources`]). The device's own
+    /// compares before it acts ([`Board::sources_edited`]). The device's own
     /// menu takes the same path without the message, since it already lives
     /// here.
     SourcesChanged,
@@ -144,23 +184,38 @@ pub enum Command {
     /// [`crate::inputs`]. Where it goes is [`MenuController`]'s decision, not
     /// the input task's — see its module docs.
     Press(MenuButton, Press),
+    /// The knob's push switch, folded into short or long exactly as a button
+    /// is, and routed by the same controller. Its turns do not come this way:
+    /// see [`KNOB`].
+    KnobPress(Press),
 }
 
 /// Presses land here, and so does `PUT /api/config`.
 ///
-/// Four deep: a command is consumed between ticks, and no producer sends more
-/// than one per user action. A full channel means the poller is inside a
-/// request, and `try_send`'s failure is the right answer — a press that could
-/// not be delivered is a press that would have been rejected anyway.
+/// Four deep, and it is rarely more than one: the loop takes a command the
+/// moment it arrives, whether it is asleep or waiting on a request
+/// ([`Board::hear`]). The queue only fills while the loop is somewhere it
+/// cannot listen — an update check, a flash write — and then `try_send`'s
+/// failure is the right answer: four presses are already waiting, and a fifth
+/// has nothing left to ask for.
 ///
-/// The depth is also what makes a **burst** of presses advance the rotation
-/// exactly once, together with the skip machine: the first press arms a skip,
-/// and every press that arrives before that skip's tick completes is *rejected*
-/// rather than queued (`SkipMachine::request`). Four slots is enough that a
-/// human mashing the button at ~10 Hz never overflows the channel between
-/// ticks, and if one ever did, the dropped press would have been rejected on
-/// arrival anyway.
+/// A **burst** of presses advances the rotation exactly once, and that is the
+/// skip machine's doing rather than the queue's: the first press arms a skip,
+/// and every press that lands before that skip's tick is over is *rejected*
+/// rather than queued ([`Course::skip`]), which it can be because it is heard
+/// while that tick's requests are in flight.
 static COMMANDS: Channel<CriticalSectionRawMutex, Command, 4> = Channel::new();
+
+/// Where the knob is: whole clicks since its driver started, wrapping.
+///
+/// Not a [`Command`], because turns have to add up and a queue cannot promise
+/// that — it is four deep, a turn is a click or two every 50 ms, and what did
+/// not fit was dropped. A signal holds one value and a newer one replaces it,
+/// so what is sent is the knob's *position* and not how far it last moved:
+/// whichever position the loop reads next, its distance from the last one read
+/// is every click in between, however many reports were written over on the
+/// way.
+static KNOB: Signal<CriticalSectionRawMutex, i32> = Signal::new();
 
 /// Requests the crest warmer may make in one idle window.
 ///
@@ -189,6 +244,11 @@ pub fn command(command: Command) {
     if COMMANDS.try_send(command).is_err() {
         defmt::warn!("poller: command queue full, dropped one");
     }
+}
+
+/// Report where the knob is now. Never blocks and never drops: see [`KNOB`].
+pub fn knob_at(position: i32) {
+    KNOB.signal(position);
 }
 
 // ---------------------------------------------------------------------------
@@ -251,13 +311,6 @@ pub fn describe(error: &PollError) -> DescribedError {
 
 pub struct DescribedError(poll::Friendly);
 
-/// Whether a command wants the poll loop to tick now or to finish its sleep.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Wake {
-    Now,
-    Later,
-}
-
 impl defmt::Format for DescribedError {
     fn format(&self, formatter: defmt::Formatter<'_>) {
         defmt::write!(
@@ -283,40 +336,54 @@ impl core::fmt::Display for DescribedError {
 ///
 /// A struct rather than a pile of locals so the phases below can take exactly
 /// the pieces they touch — which is also what keeps the receive buffer's
-/// borrows disjoint from the slate's.
+/// borrows disjoint from the board's.
 struct Poller {
-    store: &'static mut Store,
-    publisher: Publisher<'static>,
+    board: Board,
     client: ApiClient,
-    slate: Slate,
     crests: CrestDirectory,
     /// Who is playing in each game the loop has heard of, so the warmer asks
     /// the backend once per game rather than once per idle window. Filled by
     /// every commit for free — see [`Poller::poll_current`].
     warm: WarmIndex<WARM_GAMES>,
     failures: FailureTracker,
-    skips: SkipMachine,
-    /// Per-source, parallel to [`Slate::sources`]. `None` until a list refresh
-    /// has returned one.
+    /// Per-source, parallel to the slate's sources. `None` until a list
+    /// refresh has returned one.
     etags: [Option<Etag>; MAX_SOURCES],
-    /// When the rotation last advanced. `None` until the first list refresh,
-    /// which is what `poller.py` used to mean "this is the first tick".
-    last_rotation_ms: Option<Millis>,
     /// When to fetch the backend clock again. Starts in the past, so the first
     /// tick syncs before it commits anything — `main.py` ran the sync in the
     /// boot sequence, ahead of the poller, for the same reason.
     next_time_sync: Instant,
-    /// The league-select session. Lives here because it stages into the
-    /// `Store`, which this task owns, and because what it chooses ends in a
-    /// configuration write and a sources rebuild ([`Poller::choose_leagues`]),
-    /// which only the owner of the `Slate` can finish.
-    menu: MenuController,
     /// When the next update check is due. A local for the same reason
     /// everything else here is one: the check borrows this task's client,
     /// buffer, store and publisher, so its schedule belongs to the task that
     /// runs it.
     ota: crate::ota::Schedule,
     buffer: ResponseBuffer,
+}
+
+/// Everything a command can change, kept apart from everything a request
+/// borrows while it is in flight. The module docs say why the line is there.
+struct Board {
+    store: &'static mut Store,
+    publisher: Publisher<'static>,
+    /// Which game the board is on, which one a person has sent it to, and
+    /// what each tick does about it: the slate, the skip and turn machines
+    /// and the loop's two clocks, with every rule that joins them.
+    course: Course,
+    /// The menu session. Lives here because it stages into the `Store`, and
+    /// because what it chooses ends in a configuration write and a change of
+    /// sources ([`Board::save`]), which only the owner of the slate can
+    /// finish.
+    menu: MenuController,
+    /// The knob's position as last read from [`KNOB`]; the next one read is
+    /// measured against it.
+    knob: Position,
+    /// The configured leagues are no longer the slate's, and the loop should
+    /// tick as soon as it can to install them. Installed between ticks
+    /// ([`Poller::install_sources`]): a refresh pass in flight walks the
+    /// sources by index, and would file one league's games under another if
+    /// the list changed beneath it.
+    sources_changed: bool,
 }
 
 /// The poll loop. Station mode only, as `main.py`'s task table has it.
@@ -326,29 +393,31 @@ pub async fn run(
     publisher: Publisher<'static>,
     stack: Stack<'static>,
 ) -> ! {
-    // The first read of the league list. It is read again on
-    // `Command::SourcesChanged` — a settings save, or the device's own menu —
-    // so a change lands within a tick rather than at the next reboot. What
-    // keeps it from being re-read every tick like the cadence is that
-    // installing it drops every cached game (`Poller::reload_sources`).
+    // The first read of the league list. It is read again when
+    // `Board::sources_changed` says so — a settings save, or the device's own
+    // menu — so a change lands within a tick rather than at the next reboot.
+    // What keeps it from being re-read every tick like the cadence is that
+    // installing it drops every cached game (`Poller::install_sources`).
     let LeagueSources { sources, dropped } = crate::config::with(DeviceConfig::league_sources);
     let mut poller = Poller {
-        store,
-        publisher,
+        board: Board {
+            store,
+            publisher,
+            course: Course::new(),
+            menu: MenuController::new(),
+            knob: Position::new(),
+            sources_changed: false,
+        },
         client: ApiClient::new(stack),
-        slate: Slate::new(),
         crests: CrestDirectory::new(),
         warm: WarmIndex::new(),
         failures: FailureTracker::new(),
-        skips: SkipMachine::new(),
         etags: [const { None }; MAX_SOURCES],
-        last_rotation_ms: None,
         next_time_sync: Instant::now(),
-        menu: MenuController::new(),
         ota: crate::ota::Schedule::new(),
         buffer: [0; poll::RESPONSE_BYTES],
     };
-    poller.slate.set_sources(&sources);
+    poller.board.course.set_sources(&sources);
     log_sources(&sources, dropped);
 
     loop {
@@ -361,8 +430,10 @@ pub async fn run(
             poller.check_for_update(&cadence).await;
         }
 
+        poller.install_sources();
+
         let now = Instant::now().as_millis();
-        let outcome = poller.tick(&cadence, now).await;
+        let outcome = poller.tick(&cadence).await;
         // Fixed here, before the warmer runs: the poll interval has always been
         // measured from the end of the tick, and warming spends the front of
         // that window rather than adding to it. A board that warms therefore
@@ -404,13 +475,13 @@ pub async fn run(
                     poller.check_for_update(&cadence).await;
                 }
                 if let Some(screen) = failure.screen {
-                    screen.commit(poller.store);
-                    poller.publisher.publish(poller.store.snapshot());
+                    screen.commit(poller.board.store);
+                    poller.board.publish();
                 }
             }
         }
 
-        poller.sleep_until(deadline).await;
+        poller.board.sleep_until(deadline).await;
     }
 }
 
@@ -437,16 +508,25 @@ fn log_sources(sources: &[LeagueId], dropped: usize) {
     }
 }
 
+/// The configuration as a menu session a knob opens reads it.
+fn menu_settings() -> Settings {
+    crate::config::with(|config| Settings {
+        leagues: config.enabled_leagues(),
+        brightness: config.display.brightness,
+    })
+}
+
 impl Poller {
     /// Run one OTA check, lending it everything it needs.
     ///
     /// The borrows are split out of `self` by hand because the check needs four
     /// disjoint fields at once and `&mut self` would lend all of them together.
+    /// The board is among them, which is why a check is the one wait in this
+    /// loop that does not listen.
     async fn check_for_update(&mut self, cadence: &Cadence) {
         let Poller {
+            board,
             client,
-            store,
-            publisher,
             buffer,
             ota,
             ..
@@ -456,110 +536,181 @@ impl Poller {
                 client,
                 buffer,
                 base_url: cadence.base_url.as_str(),
-                store,
-                publisher,
+                store: &mut *board.store,
+                publisher: &mut board.publisher,
             },
             ota,
         )
         .await;
     }
 
+    /// Install the configured leagues if a command said they changed, and
+    /// start over on them.
+    ///
+    /// Compared before anything moves, here as well as where the command was
+    /// heard: two saves can land inside one tick and the second can undo the
+    /// first. When the list did change, everything kept per source goes with
+    /// it — the ETags are indexed by source and the indices just moved — and
+    /// the course starts over, which is what makes the next tick fetch every
+    /// list unconditionally, exactly as the first tick after boot does. The
+    /// crest pool stays: its keys are league and team, not source index.
+    fn install_sources(&mut self) {
+        if !core::mem::take(&mut self.board.sources_changed) {
+            return;
+        }
+        let LeagueSources { sources, dropped } = crate::config::with(DeviceConfig::league_sources);
+        if sources.as_slice() == self.board.course.slate().sources() {
+            return;
+        }
+        self.board.course.set_sources(&sources);
+        self.etags = [const { None }; MAX_SOURCES];
+        // Every record was keyed to a source index that no longer names the
+        // same league; the slate is empty now, so this drops them all.
+        self.warm.prune(self.board.course.slate());
+        crate::debug!("poll: sources changed");
+        log_sources(&sources, dropped);
+    }
+
     /// One tick. `poller.py:394-437`, including the `finally`.
-    async fn tick(&mut self, cadence: &Cadence, now: Millis) -> Result<(), PollError> {
+    async fn tick(&mut self, cadence: &Cadence) -> Result<(), PollError> {
         // Before anything commits: a pregame card built without the offset
         // shows no start time, and the first tick is the one most likely to
         // build one.
         if Instant::now() >= self.next_time_sync {
-            let delay =
-                timesync::sync(&mut self.client, &mut self.buffer, &cadence.base_url).await;
+            let delay = self
+                .board
+                .hear(pin!(timesync::sync(
+                    &mut self.client,
+                    &mut self.buffer,
+                    &cadence.base_url
+                )))
+                .await;
             self.next_time_sync = Instant::now() + delay;
         }
         // After the sync, so the first tick after boot already knows the date.
         crate::event::refresh(timesync::local_clock());
 
-        let skip = self.skips.consume();
-        let result = self.tick_inner(cadence, now, skip).await;
+        let result = self.tick_inner(cadence).await;
         // Every exit path — success, empty slate, 404, or a failed request —
-        // releases the spinner the consumed skip was holding, so the toast's
-        // lifetime is exactly the work it announced.
-        if self.skips.finish() {
-            self.store.clear_toast_if_sticky(Instant::now().as_millis());
-            self.publish();
+        // releases the spinner the skip or the rested turn this tick took was
+        // holding, so the toast's lifetime is exactly the work it announced.
+        if self.board.course.finish() {
+            self.board
+                .store
+                .clear_toast_if_sticky(Instant::now().as_millis());
+            self.board.publish();
         }
         result
     }
 
-    async fn tick_inner(
-        &mut self,
-        cadence: &Cadence,
-        now: Millis,
-        skip: Option<SkipKind>,
-    ) -> Result<(), PollError> {
-        let rotation_due = self
-            .last_rotation_ms
-            .is_some_and(|last| now.saturating_sub(last) >= cadence.rotation_ms);
+    /// The tick proper: ask the course what this tick is for, make the
+    /// requests that takes, and tell it what came back.
+    ///
+    /// Every decision is the course's, and its docs give the order
+    /// ([`Course`]); `scoreboard-model`'s tests drive it through the same
+    /// calls with a stand-in for the network. What is here is the requests,
+    /// and nothing between two of them that is not a question to the course.
+    async fn tick_inner(&mut self, cadence: &Cadence) -> Result<(), PollError> {
+        // The time as it is now, after the clock sync and not as it was when
+        // the loop decided to tick: the sync is a request, and a skip can be
+        // pressed or a knob can come to rest while it is out. Whatever has
+        // been asked for by now is this tick's.
+        let now = Instant::now().as_millis();
+        let plan = self.board.course.begin(now, cadence.rotation_ms);
 
         // Animation restamps are the store's, under the view-identity rule, so
-        // rotating needs no flag here.
-        if self.last_rotation_ms.is_none() {
-            self.refresh_lists(cadence, true).await?;
-            self.last_rotation_ms = Some(now);
-        } else if skip == Some(SkipKind::League) {
-            self.refresh_lists(cadence, false).await?;
-            self.slate.advance_league();
-            self.last_rotation_ms = Some(now);
-        } else if skip == Some(SkipKind::Game) || (rotation_due && !self.slate.locked()) {
-            self.refresh_lists(cadence, false).await?;
-            self.slate.advance();
-            self.last_rotation_ms = Some(now);
-        }
-
-        if self.slate.is_empty() {
-            // A non-empty slate always yields at least one rotation entry, so
-            // only a genuinely empty merged slate reaches here.
-            //
-            // `poller.py` committed this every tick. Committing only on the
-            // transition is the same screen and one fewer redraw: `no_games` is
-            // a static mode, so an unconditional commit would wake core 1 out
-            // of its skip once a poll interval to draw the identical frame.
-            if self.store.mode() != Mode::NoGames {
-                self.store.set_mode(Mode::NoGames);
-                self.publish();
+        // moving the board needs no flag here.
+        if let Some(lists) = plan.lists() {
+            let passed = self.refresh_lists(cadence, lists).await;
+            let Some(settled) = self.board.course.listed(plan, passed.is_ok(), now) else {
+                // The plan needed the lists and every one of them failed.
+                return passed;
+            };
+            match settled {
+                Settled::Absent => {
+                    crate::debug!("poll: the pinned game is in no list; its pin holds it");
+                }
+                Settled::Released => {
+                    crate::debug!("poll: the pinned game has been gone too long; rotation resumes");
+                }
+                Settled::Stayed | Settled::AtTop => {}
             }
-            return Ok(());
+            let slate = self.board.course.slate();
+            // The warmer's records are keyed to games, so the games that just
+            // left the day take theirs with them. Games that only left the
+            // *rotation* — every pregame, the moment one game goes live — keep
+            // theirs, which is what stops a first pitch costing a re-probe of
+            // the whole slate.
+            self.warm.prune(slate);
+            if passed.is_ok() {
+                // `poller.py:472-475` logged the merged-slate total alone.
+                // Both numbers now: how many games the day lists, which is
+                // what a knob walks, and how many of them the rotation visits.
+                crate::debug!(
+                    "poll: lists refreshed, sources {}, games {}, rotating {}",
+                    slate.sources().len(),
+                    slate.games(),
+                    slate.rotating()
+                );
+            } else {
+                // The pinned board's own pass, which its game's poll does not
+                // wait on. Each league's failure has been logged already.
+                crate::debug!("poll: no list could be had; the pinned game is polled all the same");
+            }
         }
 
-        self.poll_current(cadence).await
+        match self.board.course.target() {
+            Target::NoGames => {
+                // `poller.py` committed this every tick. Committing only on
+                // the transition is the same screen and one fewer redraw:
+                // `no_games` is a static mode, so an unconditional commit
+                // would wake core 1 out of its skip once a poll interval to
+                // draw the identical frame.
+                if self.board.store.mode() != Mode::NoGames {
+                    self.board.store.set_mode(Mode::NoGames);
+                    self.board.publish();
+                }
+                Ok(())
+            }
+            Target::Turning => Ok(()),
+            Target::Game(_) => self.poll_current(cadence).await,
+        }
     }
 
-    /// Refresh every source's list and rebuild the rotation.
+    /// Fetch every source's list into the slate, as the plan asked for them.
+    /// What the board does about the result is the course's
+    /// ([`Course::listed`]).
     ///
     /// **A single source failing keeps its cached slate** — a dead league feed
-    /// must not blank the others — and the tick only counts as failed when
+    /// must not blank the others — and the pass only counts as failed when
     /// every source failed (`poller.py:439-475`).
-    async fn refresh_lists(&mut self, cadence: &Cadence, initial: bool) -> Result<(), PollError> {
+    async fn refresh_lists(&mut self, cadence: &Cadence, lists: Lists) -> Result<(), PollError> {
         let Poller {
+            board,
             client,
-            slate,
             etags,
-            warm,
             buffer,
             ..
         } = self;
 
         let mut failures = 0usize;
         let mut last_error = None;
-        let sources = slate.sources().len();
+        let sources = board.course.slate().sources().len();
         for (index, etag_slot) in etags.iter_mut().enumerate().take(sources) {
-            let key = slate.sources()[index].key.clone();
+            let key = board.course.slate().sources()[index].key.clone();
             let request = url(&cadence.base_url, format_args!("/{}/games", key.as_str()));
             let outcome = match request {
                 Ok(url) => {
                     // The conditional request goes out on every refresh but the
                     // first. The stored value is the header verbatim, quotes
                     // included: the backend compares strings.
-                    let conditional = if initial { None } else { etag_slot.as_deref() };
-                    client.game_list(&url, conditional, &mut buffer[..]).await
+                    let conditional = match lists {
+                        Lists::All => None,
+                        Lists::Changed => etag_slot.as_deref(),
+                    };
+                    board
+                        .hear(pin!(client.game_list(&url, conditional, &mut buffer[..])))
+                        .await
                 }
                 Err(error) => Err(error),
             };
@@ -575,7 +726,7 @@ impl Poller {
                 }
                 Ok(fetched) => {
                     let etag = fetched.etag;
-                    let mut update = slate.update_source(index as u8);
+                    let mut update = board.course.update_source(index as u8);
                     match WireFeed.list(fetched.body, &mut update) {
                         Ok(()) => *etag_slot = etag,
                         Err(error) => {
@@ -609,21 +760,6 @@ impl Poller {
         if sources > 0 && failures == sources {
             return Err(last_error.expect("a failure recorded an error"));
         }
-        slate.rebuild();
-        // The warmer's records are keyed to games, so the games that just left
-        // the day take theirs with them. Games that only left the *rotation* —
-        // every pregame, the moment one game goes live — keep theirs, which is
-        // what stops a first pitch costing a re-probe of the whole slate.
-        warm.prune(slate);
-        // `poller.py:472-475`, minus the merged-slate total: `Slate` counts the
-        // rotation, and the difference between the two numbers was only ever
-        // "how many games the live-first rule filtered out", which the rotation
-        // length says more directly.
-        crate::debug!(
-            "poll: lists refreshed, sources {}, rotation {}",
-            sources,
-            slate.len()
-        );
         Ok(())
     }
 
@@ -634,8 +770,22 @@ impl Poller {
     /// flip mid-view rather than waiting for the next rotation. It does not
     /// flicker, because the store restamps the animation clock only when the
     /// displayed `(mode, game id)` changes.
+    ///
+    /// The board listens through all three of its requests, so a knob can move
+    /// it off this game while they are out. Each answer is therefore put to
+    /// the course before anything is done with it, and one that arrives for a
+    /// game the board has left is dropped: committing it would paint the game
+    /// the person just turned away from.
     async fn poll_current(&mut self, cadence: &Cadence) -> Result<(), PollError> {
-        let Some(entry) = self.slate.current() else {
+        let Poller {
+            board,
+            client,
+            crests,
+            warm,
+            buffer,
+            ..
+        } = self;
+        let Target::Game(entry) = board.course.target() else {
             return Ok(());
         };
         // Copied out so the slate is free for the rest of the tick; the commit
@@ -650,26 +800,38 @@ impl Poller {
             format_args!("/{}/games/{}", league.key.as_str(), game_id.as_str()),
         )?;
 
-        let Poller {
-            client,
-            store,
-            publisher,
-            crests,
-            warm,
-            buffer,
-            ..
-        } = self;
         // A decoded game and a crest are live at the same time, so the one
         // receive buffer is split for this phase. `split_at_mut` is what proves
         // the crest fetch cannot overwrite the game being committed — the rule
         // `api_client.py` stated in a docstring ("the parse must not await").
         let (detail_buffer, logo_buffer) = buffer.split_at_mut(poll::DETAIL_BYTES);
 
-        let Some(payload) = client.game_detail(&detail_url, detail_buffer).await? else {
-            // A 404 means the game left today's scoreboard between the list
-            // refresh and this fetch. Skip the slot; the next rotation picks up
-            // a fresh list.
-            defmt::debug!("poll: {=str} is gone (404)", detail_url.as_str());
+        // A request that fails leaves here by the `?`, and what that means for
+        // a game a knob chose is `Course::answered`'s to say: the choice
+        // stands and the next poll asks again.
+        let fetched = board
+            .hear(pin!(client.game_detail(&detail_url, detail_buffer)))
+            .await?;
+        let answer = match fetched {
+            Some(_) => Answer::Found,
+            // A 404 means the backend's scoreboard does not have the game:
+            // it has left the day, or it is one the backend leaves out for a
+            // while, as it does a baseball game that rain has stopped.
+            None => Answer::Gone,
+        };
+        let (Verdict::Keep, Some(payload)) = (
+            board.course.answered(source, game_id.as_str(), answer),
+            fetched,
+        ) else {
+            defmt::debug!(
+                "poll: {=str} dropped: {=str}",
+                detail_url.as_str(),
+                match answer {
+                    Answer::Found => "the board moved on while it was out",
+                    Answer::Gone => "gone (404)",
+                }
+            );
+            board.answered_with_nothing_to_show();
             return Ok(());
         };
         let detail = WireFeed
@@ -687,24 +849,41 @@ impl Poller {
         warm.learned(source, game_id.as_str(), away, home);
         let base = cadence.base_url.as_str();
         let key = league.key.as_str();
-        let logos = Logos {
-            away: crests.get(base, key, away, client, &mut *logo_buffer).await,
-            home: crests.get(base, key, home, client, &mut *logo_buffer).await,
-        };
+        // One statement each: a pinned request lives to the end of the
+        // statement that made it, and the second fetch needs back what the
+        // first one borrowed.
+        let away = board
+            .hear(pin!(crests.get(base, key, away, client, &mut *logo_buffer)))
+            .await;
+        let home = board
+            .hear(pin!(crests.get(base, key, home, client, &mut *logo_buffer)))
+            .await;
+        let logos = Logos { away, home };
+        if !board.course.on(source, game_id.as_str()) {
+            // Nothing is wasted: both crests are in the pool for the next time
+            // the board is on this game.
+            defmt::debug!(
+                "poll: the board moved on while {=str}'s crests were fetched",
+                game_id.as_str()
+            );
+            board.answered_with_nothing_to_show();
+            return Ok(());
+        }
 
         // The config→snapshot seam: UI colours are model state, so whoever owns
         // the snapshot applies them, before its next commit.
         if let Some(colors) = settings::take_ui_colors() {
-            store.set_ui_colors(colors);
+            board.store.set_ui_colors(colors);
         }
-        store.commit_detail(
+        board.store.commit_detail(
             &league,
             &detail,
             logos,
             Instant::now().as_millis(),
             timesync::local_clock(),
         );
-        publisher.publish(store.snapshot());
+        board.publish();
+        board.course.committed(source, game_id.as_str());
         // After the publish: these two slots are now the ones core 1 draws
         // from, and must not be evicted until a later commit replaces them.
         crests.hold(logos);
@@ -738,23 +917,24 @@ impl Poller {
     async fn warm_crests(&mut self, cadence: &Cadence, deadline: Instant) {
         for _ in 0..WARM_FETCHES {
             // Both checks between fetches, not only before the first. The
-            // command check is the latency bound — a press that landed while a
-            // logo was in flight is answered when that one lands, not when the
+            // board's is the latency bound — a press or a turn that wants the
+            // tick loop gets it when the logo in flight lands, not when the
             // batch ends — and the deadline is what makes "the warmer spends
             // the front of the window" true rather than approximately true.
             // Nothing stops `poll_interval_seconds` being configured at 1 s,
             // and six fetches would not fit in that.
-            if !COMMANDS.is_empty() || Instant::now() >= deadline {
+            if self.board.wants_tick() || Instant::now() >= deadline {
                 return;
             }
             let Poller {
+                board,
                 client,
-                slate,
                 crests,
                 warm,
                 buffer,
                 ..
             } = self;
+            let slate = board.course.slate();
             let Some(step) = warm.next(slate, |league, abbreviation| {
                 crests.holds(league, abbreviation)
             }) else {
@@ -773,15 +953,16 @@ impl Poller {
 
             match step {
                 Step::Probe { .. } => {
-                    let teams = Self::probe(
-                        client,
-                        buffer,
-                        cadence.base_url.as_str(),
-                        league_key.as_str(),
-                        sport,
-                        game_id.as_str(),
-                    )
-                    .await;
+                    let teams = board
+                        .hear(pin!(Self::probe(
+                            client,
+                            buffer,
+                            cadence.base_url.as_str(),
+                            league_key.as_str(),
+                            sport,
+                            game_id.as_str(),
+                        )))
+                        .await;
                     match teams {
                         Some((away, home)) => {
                             warm.learned(source, game_id.as_str(), away.as_str(), home.as_str())
@@ -790,14 +971,14 @@ impl Poller {
                     }
                 }
                 Step::Crest { abbreviation, .. } => {
-                    let outcome = crests
-                        .prefetch(
+                    let outcome = board
+                        .hear(pin!(crests.prefetch(
                             cadence.base_url.as_str(),
                             league_key.as_str(),
                             abbreviation.as_str(),
                             client,
                             &mut buffer[..],
-                        )
+                        )))
                         .await;
                     match outcome {
                         Warm::Cached => {}
@@ -860,11 +1041,37 @@ impl Poller {
         set_plain(&mut teams.1, home);
         Some(teams)
     }
+}
+
+impl Board {
+    /// Wait for a request, applying every command and every turn of the knob
+    /// that arrives while it is out.
+    ///
+    /// The request is borrowed pinned, not taken by value: a future passed
+    /// into an `async fn` by value is stored in that function's state as well
+    /// as its caller's, and the requests are the largest things in this task's
+    /// arena (BUDGET.md, the 2026-08-17 addendum, measured the same shape in
+    /// the HTTP server).
+    ///
+    /// Polled in this order on purpose. The request first, so an answer that
+    /// is ready is taken before more input is applied to a board it may be
+    /// about to repaint. Then the knob before the queue, because the driver
+    /// reads the encoder before the switch: a turn and a press from the same
+    /// 50 ms read reach the menu in the order the driver saw them.
+    async fn hear<T>(&mut self, mut request: Pin<&mut impl Future<Output = T>>) -> T {
+        loop {
+            match select3(request.as_mut(), KNOB.wait(), COMMANDS.receive()).await {
+                Either3::First(answer) => return answer,
+                Either3::Second(position) => self.turned(position),
+                Either3::Third(command) => self.apply(command),
+            }
+        }
+    }
 
     /// The interruptible sleep between ticks.
     ///
-    /// `asyncio.wait_for(self._wake.wait(), poll_interval_seconds)`, plus one
-    /// thing MicroPython did not need. Two rules:
+    /// `asyncio.wait_for(self._wake.wait(), poll_interval_seconds)`, plus two
+    /// things MicroPython did not need. Three rules:
     ///
     /// * **Only some commands wake the loop.** `skip()` and `skip_league()` set
     ///   `self._wake` because the whole point is to advance *now*;
@@ -878,180 +1085,248 @@ impl Poller {
     ///   poll interval — 30 s by default, three times the timeout. Without the
     ///   cap a user who walked away would leave the menu on the panel until the
     ///   next poll.
+    /// * **A turning knob sets the next tick, and the poll interval waits for
+    ///   it.** The tick is due when the knob has rested ([`Due::At`]), not
+    ///   before: a poll that came round mid-turn would fetch a game the hand
+    ///   is passing over.
     ///
     /// The deadline is passed in rather than derived here because the warmer
     /// runs between the tick and this, and spends part of the same window.
     async fn sleep_until(&mut self, deadline: Instant) {
         loop {
-            // Drained before the select, not only inside it. On a short poll
-            // interval the warmer can have consumed the whole window, and an
-            // expired timer wins the race below every time — so without this a
-            // press delivered during warming would wait out another whole tick.
-            while let Ok(command) = COMMANDS.try_receive() {
-                if self.apply(command) == Wake::Now {
-                    return;
-                }
+            // Asked on every pass and not only when a timer fires: whatever
+            // ended the last wait, a tick or a request before it may have
+            // outlasted the menu's patience.
+            let now = Instant::now();
+            self.menu_timeout(now.as_millis());
+            if self.sources_changed {
+                return;
             }
-            let wake_at = match self.menu.deadline_ms() {
-                Some(menu_ms) => deadline.min(Instant::from_millis(menu_ms)),
-                None => deadline,
+            let due = match self.course.due() {
+                Due::Now => return,
+                Due::At(rested_ms) => Instant::from_millis(rested_ms),
+                Due::Later => deadline,
             };
-            match select(Timer::at(wake_at), COMMANDS.receive()).await {
-                Either::First(()) => {
-                    let now = Instant::now();
-                    if self.menu_timeout(now.as_millis()) || now >= deadline {
-                        return;
-                    }
-                }
-                Either::Second(command) => {
-                    if self.apply(command) == Wake::Now {
-                        return;
-                    }
-                    if Instant::now() >= deadline {
-                        return;
-                    }
-                }
+            if now >= due {
+                return;
+            }
+            let until = match self.menu.deadline_ms() {
+                Some(menu_ms) => due.min(Instant::from_millis(menu_ms)),
+                None => due,
+            };
+            // One input at most, then round again: what it changed — a skip
+            // armed, the knob's rest, the menu's deadline — is what the top of
+            // this loop reads.
+            match select3(Timer::at(until), KNOB.wait(), COMMANDS.receive()).await {
+                Either3::First(()) => {}
+                Either3::Second(position) => self.turned(position),
+                Either3::Third(command) => self.apply(command),
             }
         }
     }
 
-    /// Apply the menu's inactivity timeout. Returns whether the loop should
-    /// tick now.
-    fn menu_timeout(&mut self, now_ms: Millis) -> bool {
-        let was_open = self.menu.active();
+    /// Whether something is waiting on the tick loop: a skip is armed, a knob
+    /// is turning and will want its game fetched the moment it stops, or the
+    /// leagues changed and are waiting to be installed.
+    fn wants_tick(&self) -> bool {
+        self.sources_changed || self.course.due() != Due::Later
+    }
+
+    /// Apply the menu's inactivity timeout.
+    fn menu_timeout(&mut self, now_ms: Millis) {
+        if !self.menu.active() {
+            return;
+        }
         let action = self.menu.check_timeout(self.store, now_ms);
-        if was_open && !self.menu.active() {
-            // The close is staged in the store and reaches the panel only when
-            // published — however the session ended. An exit that changed
-            // nothing used to skip this and leave the menu drawn until the
-            // next tick, up to a poll interval later.
-            self.publish();
+        if self.menu.active() {
+            return;
         }
-        match action {
-            Action::LeaguesChosen(mask) => {
-                crate::debug!("menu: input timeout, applying");
-                self.choose_leagues(mask) == Wake::Now
-            }
-            _ => false,
-        }
+        // Closed, and what a close leaves to do is the same whoever closed it:
+        // publish, so the menu leaves the panel — an exit that changed nothing
+        // used to skip that and stay drawn until the next tick — and save
+        // whatever was chosen.
+        crate::debug!("menu: input timeout, applying");
+        self.act(action);
     }
 
-    fn apply(&mut self, command: Command) -> Wake {
-        match command {
+    fn apply(&mut self, command: Command) {
+        let now = Instant::now().as_millis();
+        let action = match command {
             Command::ColorsChanged => {
                 if let Some(colors) = settings::take_ui_colors() {
                     self.store.set_ui_colors(colors);
                     self.publish();
                     crate::debug!("poll: ui colours applied");
                 }
-                Wake::Later
+                return;
             }
-            Command::SourcesChanged => self.reload_sources(),
-            Command::Press(button, press) => self.route(button, press),
-        }
+            Command::SourcesChanged => {
+                self.sources_edited();
+                return;
+            }
+            // The controller is the single dispatch point for the controls
+            // whether or not the menu is open — `menu.py`'s arrangement, and
+            // the reason the open/closed question is asked in exactly one
+            // place.
+            Command::Press(button, press) => {
+                let enabled = crate::config::with(DeviceConfig::enabled_leagues);
+                self.menu.press(button, press, enabled, self.store, now)
+            }
+            Command::KnobPress(press) => {
+                self.menu
+                    .knob(Knob::Press(press), menu_settings(), self.store, now)
+            }
+        };
+        self.act(action);
     }
 
-    /// Re-read the configured leagues and, if the list changed, start over on
-    /// it. Returns whether the loop should tick now.
-    ///
-    /// Compared before anything moves: the settings page resends the whole
-    /// `sports` section whenever one switch in it was touched, and a save that
-    /// leaves the list as it was must not blank the slate, drop the ETags and
-    /// restart the rotation for nothing. When it did change, everything kept
-    /// per source goes with it — the ETags are indexed by source and the
-    /// indices just moved — and `last_rotation_ms = None` is what makes the
-    /// next tick fetch every list unconditionally, exactly as the first tick
-    /// after boot does. The crest pool stays: its keys are league and team,
-    /// not source index.
-    fn reload_sources(&mut self) -> Wake {
-        let LeagueSources { sources, dropped } = crate::config::with(DeviceConfig::league_sources);
-        if sources.as_slice() == self.slate.sources() {
-            return Wake::Later;
+    /// The knob is at `position`: hand the controller however far that is from
+    /// where it was last read.
+    fn turned(&mut self, position: i32) {
+        let clicks = self.knob.follow(position);
+        if clicks == 0 {
+            return;
         }
-        self.slate.set_sources(&sources);
-        self.etags = [const { None }; MAX_SOURCES];
-        self.last_rotation_ms = None;
-        // Every record was keyed to a source index that no longer names the
-        // same league; the slate is empty now, so this drops them all.
-        self.warm.prune(&self.slate);
-        crate::debug!("poll: sources changed");
-        log_sources(&sources, dropped);
-        Wake::Now
-    }
-
-    /// Write the menu's choice into the configuration and bring the poller in
-    /// line with it: the settings page's path, entered from the other end.
-    ///
-    /// The order is `put_config`'s. The running configuration changes under
-    /// the lock; the flash write happens outside it (`config::persist` — the
-    /// lock is a critical section and a flash write parks core 1, BACKLOG
-    /// 113); and only then are the sources rebuilt, so the list this loop
-    /// polls is never newer than the one a reboot would read.
-    fn choose_leagues(&mut self, mask: u16) -> Wake {
-        let Ok(changed) = crate::config::with_mut(|config| {
-            Ok::<bool, core::convert::Infallible>(config.set_enabled_leagues(mask))
-        });
-        if !changed {
-            // The menu compared against the mask it opened with; a settings
-            // save that landed mid-session can have written the same thing
-            // first, and its own command rebuilt the sources already.
-            crate::debug!("menu: leagues unchanged, the configuration already agrees");
-            return Wake::Later;
-        }
-        if !crate::config::persist() {
-            crate::error!("menu: the league choice was applied but not saved");
-        }
-        crate::debug!("menu: leagues chosen, mask {:#x}", mask);
-        self.reload_sources()
-    }
-
-    /// Hand a press to the menu controller and act on what it hands back.
-    ///
-    /// The controller is the single dispatch point for both buttons whether or
-    /// not the menu is open — `menu.py`'s arrangement, and the reason the
-    /// open/closed question is asked in exactly one place.
-    fn route(&mut self, button: MenuButton, press: Press) -> Wake {
         let now = Instant::now().as_millis();
-        let enabled = crate::config::with(DeviceConfig::enabled_leagues);
-        match self.menu.press(button, press, enabled, self.store, now) {
+        let action = self
+            .menu
+            .knob(Knob::Turn(clicks), menu_settings(), self.store, now);
+        self.act(action);
+    }
+
+    /// Do what the menu controller handed back.
+    fn act(&mut self, action: Action) {
+        match action {
             // `Handled` means the controller staged a menu change into the
             // store — open, cursor, toggle, a timeout restamp, or a close that
-            // left the leagues as they were. None of it reaches the panel until
+            // left everything as it was. None of it reaches the panel until
             // the store crosses the channel, so publish unconditionally: the
             // one arm that didn't left the menu running invisibly while every
             // button drove it (found on the first hardware unit with buttons).
-            Action::Handled => {
-                self.publish();
-                Wake::Later
-            }
+            Action::Handled => self.publish(),
             Action::Skip => self.skip(SkipKind::Game),
             Action::SkipLeague => self.skip(SkipKind::League),
-            Action::ToggleLock => {
-                let locked = self.slate.toggle_lock();
-                // Non-sticky, deliberately: a lock toast fired mid-skip has to
-                // survive the skip tick's `clear_toast_if_sticky` teardown.
-                self.store.set_toast(
-                    if locked {
-                        scoreboard_model::ToastKind::Lock
-                    } else {
-                        scoreboard_model::ToastKind::Unlock
-                    },
-                    false,
-                    now,
-                );
+            Action::ToggleLock => self.toggle_lock(),
+            Action::Turn(clicks) => self.walk(clicks),
+            Action::Brightness(level) => {
+                // Into the running configuration and nowhere else: the
+                // brightness loop reads the setting there every 200 ms and is
+                // the one owner of the panel's level, so this is the whole of
+                // showing it. Flash waits for the session to close.
+                let Ok(()) = crate::config::with_mut(|config| {
+                    config.display.brightness = level;
+                    Ok::<(), core::convert::Infallible>(())
+                });
+                // The row's new number is staged like any other menu change.
+                // Nothing is logged here: a turn across the range is twenty
+                // of these, and the save at the close names where it ended.
                 self.publish();
-                crate::debug!("poll: rotation lock {}", locked);
-                // `toggle_lock` did not set `self._wake`: the current game keeps
-                // polling either way and there is nothing for a tick to do.
-                Wake::Later
             }
-            Action::LeaguesChosen(mask) => {
+            Action::Save(changes) => {
                 // The close is staged like every other menu change: publish
                 // first, so the menu leaves the panel before the flash write
                 // and the refetch that follow it.
                 self.publish();
-                self.choose_leagues(mask)
+                self.save(changes);
             }
+        }
+    }
+
+    /// A settings save says the `sports` section was written. Note it for the
+    /// loop if the leagues it names are not the slate's.
+    ///
+    /// Compared before anything is asked for: the settings page resends the
+    /// whole section whenever one switch in it was touched, and a save that
+    /// leaves the list as it was must not blank the slate, drop the ETags and
+    /// restart the rotation for nothing.
+    fn sources_edited(&mut self) {
+        let LeagueSources { sources, .. } = crate::config::with(DeviceConfig::league_sources);
+        if sources.as_slice() != self.course.slate().sources() {
+            self.sources_changed = true;
+        }
+    }
+
+    /// Write what a closed menu session chose into the configuration and keep
+    /// it: the settings page's path, entered from the other end.
+    ///
+    /// The order is `put_config`'s. The running configuration changes under
+    /// the lock; the flash write happens outside it (`config::persist` — the
+    /// lock is a critical section and a flash write parks core 1, BACKLOG
+    /// 113); and only then is the loop told about the sources, so the list it
+    /// polls is never newer than the one a reboot would read. One write for
+    /// the whole session, however many rows it touched.
+    fn save(&mut self, changes: Changes) {
+        let Ok(leagues_changed) = crate::config::with_mut(|config| {
+            if let Some(level) = changes.brightness {
+                config.display.brightness = level;
+            }
+            Ok::<bool, core::convert::Infallible>(
+                changes
+                    .leagues
+                    .is_some_and(|mask| config.set_enabled_leagues(mask)),
+            )
+        });
+        if changes.leagues.is_some() && !leagues_changed {
+            // The menu compared against the mask it opened with; a settings
+            // save that landed mid-session can have written the same thing
+            // first, and its own command told the loop already.
+            crate::debug!("menu: leagues unchanged, the configuration already agrees");
+        }
+        if !leagues_changed && changes.brightness.is_none() {
+            return;
+        }
+        if !crate::config::persist() {
+            crate::error!("menu: the choice was applied but not saved");
+        }
+        if let Some(level) = changes.brightness {
+            crate::debug!("menu: brightness {} saved", level);
+        }
+        if let (Some(mask), true) = (changes.leagues, leagues_changed) {
+            crate::debug!("menu: leagues chosen, mask {:#x}", mask);
+            self.sources_edited();
+        }
+    }
+
+    /// Pin the board to its game, or release it.
+    fn toggle_lock(&mut self) {
+        let now = Instant::now().as_millis();
+        let locked = self.course.toggle_pin();
+        // Non-sticky, deliberately: a lock toast fired mid-skip has to
+        // survive the skip tick's `clear_toast_if_sticky` teardown.
+        self.store.set_toast(
+            if locked {
+                scoreboard_model::ToastKind::Lock
+            } else {
+                scoreboard_model::ToastKind::Unlock
+            },
+            false,
+            now,
+        );
+        self.publish();
+        crate::debug!("poll: rotation lock {}", locked);
+        // `toggle_lock` did not set `self._wake`: the current game keeps
+        // polling either way and there is nothing for a tick to do.
+    }
+
+    /// A knob turned with the menu closed: walk the day and pin the board
+    /// where the walk stops.
+    ///
+    /// The board's place moves now, click by click, and nothing is fetched.
+    /// The fetch belongs to the tick that follows the knob's rest
+    /// ([`Course::turn`]), so a turn of eight clicks is one request and not
+    /// eight; what the hand gets at once is the spinner, the same answer a
+    /// skip gives. It stays up from the first click until the tick that
+    /// fetched the game the knob stopped on is over.
+    fn walk(&mut self, clicks: i32) {
+        let now = Instant::now().as_millis();
+        match self.course.turn(clicks, now) {
+            Turned::Began => {
+                self.store
+                    .set_toast(scoreboard_model::ToastKind::Spinner, true, now);
+                self.publish();
+            }
+            // The spinner is already up, or there are no games to turn to.
+            Turned::Continued | Turned::Nowhere => {}
         }
     }
 
@@ -1060,36 +1335,42 @@ impl Poller {
     /// The accept/reject decision lives here rather than in the input task
     /// because it is about the poller's state, and `poller.py`'s `skip()` made
     /// it in the same place; the machine underneath is host-tested in
-    /// `scoreboard-model`. A rejected press does **not** wake the loop — there
-    /// is no work to do, and waking would turn a burst of presses into a burst
-    /// of polls.
-    fn skip(&mut self, kind: SkipKind) -> Wake {
-        match self.press(kind) {
-            SkipVerdict::Armed => Wake::Now,
-            SkipVerdict::Rejected => Wake::Later,
-        }
-    }
-
-    fn press(&mut self, kind: SkipKind) -> SkipVerdict {
+    /// `scoreboard-model`. An armed skip is what wakes the loop
+    /// ([`Course::due`]); a rejected press does not — there is no work to do,
+    /// and waking would turn a burst of presses into a burst of polls.
+    fn skip(&mut self, kind: SkipKind) {
         let now = Instant::now().as_millis();
-        let verdict = self.skips.request(kind);
-        match verdict {
+        match self.course.skip(kind) {
             // The sticky spinner is owned by the tick that consumes this, and
             // torn down on every path out of it.
             SkipVerdict::Armed => {
                 self.store
-                    .set_toast(scoreboard_model::ToastKind::Spinner, true, now)
+                    .set_toast(scoreboard_model::ToastKind::Spinner, true, now);
             }
             // Rejected, not queued: dim the visible toast one cycle so the
             // press is acknowledged without advancing the rotation twice.
             SkipVerdict::Rejected => self.store.pulse_toast(now),
         }
         self.publish();
-        verdict
+    }
+
+    /// The backend answered this poll, and the answer is putting nothing on
+    /// the panel: its game is not on the backend's scoreboard, or the board
+    /// left that game while the request was out.
+    ///
+    /// If the error screen is up, this is what takes it down. The backend
+    /// can be reached again, the loop is about to count this poll as the end
+    /// of the outage, and no game is coming to replace the screen: a pin
+    /// holding a game through a rain delay gets a 404 at every poll for as
+    /// long as the delay lasts. What goes back up is the game screen the
+    /// error went up over ([`Store::lift_error`]).
+    fn answered_with_nothing_to_show(&mut self) {
+        if self.store.lift_error() {
+            self.publish();
+        }
     }
 
     fn publish(&mut self) {
         self.publisher.publish(self.store.snapshot());
     }
 }
-

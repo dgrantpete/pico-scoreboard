@@ -3,8 +3,8 @@
 
 use crate::color::UiColors;
 use crate::snapshot::{
-    ERROR_LINES, LogoRef, MenuRow, Millis, Mode, PlayView, ScoreboardSnapshot, SetupReason,
-    TOAST_DISPLAY_MS, ToastKind,
+    ERROR_LINES, LogoRef, MenuMark, MenuRow, Millis, Mode, PlayView, ScoreboardSnapshot,
+    SetupReason, TOAST_DISPLAY_MS, ToastKind,
 };
 use crate::text::{Text, set_capped, set_folded, set_line, set_plain, write_text};
 
@@ -19,8 +19,8 @@ pub struct Logos {
 #[derive(Debug, Clone, Copy)]
 pub struct MenuRowInput<'a> {
     pub label: &'a str,
-    pub checked: bool,
-    /// Index of the league this row stands for, into [`crate::feed::LEAGUES`].
+    pub mark: MenuMark,
+    /// Which item this row stands for: see [`MenuRow::source`].
     pub source: u8,
 }
 
@@ -59,6 +59,11 @@ pub struct Store {
     /// The goal lamp's per-side high-water marks for the hockey game on
     /// screen (NHL.md §3.7) — the same kind of guard, for the same reason.
     lamp: crate::sports::LampWatch,
+    /// The game screen the error screen went up over, while it is up. The
+    /// error screen changes the mode and its own lines and nothing else, so
+    /// everything that game screen was drawn from is still here, and this is
+    /// the one thing needed to put it back ([`Store::lift_error`]).
+    under_error: Option<Mode>,
 }
 
 impl Default for Store {
@@ -74,6 +79,7 @@ impl Store {
             startup_phase: true,
             prev_soccer_clock: None,
             lamp: crate::sports::LampWatch::new(),
+            under_error: None,
         }
     }
 
@@ -237,6 +243,13 @@ impl Store {
     /// Error screen. The title caps at 12 glyphs and each line at 25; lines
     /// past the fourth are dropped.
     pub fn set_error(&mut self, title: &str, lines: &[&str]) {
+        // Only on the way up. The poller commits this screen again at every
+        // failed poll, to keep its minutes counting, and those land on the
+        // error screen itself.
+        if self.snapshot.mode != Mode::Error {
+            let over = self.snapshot.mode;
+            self.under_error = over.is_game().then_some(over);
+        }
         self.snapshot.mode = Mode::Error;
         let error = &mut self.snapshot.error;
         if title.is_empty() {
@@ -251,6 +264,33 @@ impl Store {
             let _ = error.lines.push(text);
         }
         self.commit();
+    }
+
+    /// Take the error screen down and put back the game screen it went up
+    /// over. Returns whether it did, which is whether anything changed.
+    ///
+    /// For a poll that was answered and has nothing of its own to put on the
+    /// panel: the game it asked about is not on the backend's scoreboard, or
+    /// the board moved off it while the request was out. The answer shows
+    /// that whatever put the error screen up is over, and nothing else is
+    /// coming to take it down. A game that commits takes it down by itself.
+    ///
+    /// Only a game's screen is put back. Over the boot screen, the setup
+    /// screen or an update's progress bar the error stays, as it always has:
+    /// none of those is a screen to return to.
+    ///
+    /// The animation clock is left alone. It is the same game on the same
+    /// screen, which by the view-identity rule is not a restart.
+    pub fn lift_error(&mut self) -> bool {
+        if self.snapshot.mode != Mode::Error {
+            return false;
+        }
+        let Some(mode) = self.under_error.take() else {
+            return false;
+        };
+        self.snapshot.mode = mode;
+        self.commit();
+        true
     }
 
     /// OTA download progress. Called once per percent change.
@@ -323,12 +363,12 @@ impl Store {
         self.commit();
     }
 
-    // -- League menu -------------------------------------------------------
+    // -- Menu --------------------------------------------------------------
 
     /// Publish the menu's visible window, opening it if it was closed.
     ///
     /// The marquee restamps only when the highlighted *item* changes — a
-    /// different row, a different league under the same row (the window
+    /// different row, a different item under the same row (the window
     /// scrolled), or a fresh open — so toggling a checkbox never restarts an
     /// in-progress scroll.
     pub fn set_menu(
@@ -360,7 +400,7 @@ impl Store {
         for row in rows.iter().take(crate::snapshot::MENU_ROWS) {
             let mut published = MenuRow::new();
             set_folded(&mut published.label, row.label);
-            published.checked = row.checked;
+            published.mark = row.mark;
             published.source = row.source;
             let _ = menu.rows.push(published);
         }

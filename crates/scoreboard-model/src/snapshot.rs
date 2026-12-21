@@ -173,6 +173,32 @@ impl Mode {
             Mode::Idle | Mode::NoGames | Mode::Error | Mode::Startup | Mode::Updating
         )
     }
+
+    /// A game's own screen, as against one the board shows about itself.
+    ///
+    /// Written out mode by mode so that a new one has to be put on one side
+    /// or the other: this is what decides whether a screen is worth putting
+    /// back when the error screen comes down ([`crate::Store::lift_error`]).
+    pub const fn is_game(self) -> bool {
+        match self {
+            Mode::Idle
+            | Mode::Startup
+            | Mode::NoGames
+            | Mode::Setup
+            | Mode::Error
+            | Mode::Updating => false,
+            Mode::MlbLive
+            | Mode::Pregame
+            | Mode::Final
+            | Mode::SoccerLive
+            | Mode::SoccerFinal
+            | Mode::BasketballLive
+            | Mode::BasketballFinal
+            | Mode::FootballLive
+            | Mode::HockeyLive
+            | Mode::HockeyFinal => true,
+        }
+    }
 }
 
 /// Which sport a shared screen (pregame, line-score final) is showing —
@@ -979,14 +1005,28 @@ impl ToastView {
     }
 }
 
-/// One visible row of the league menu.
+/// What a menu row shows besides its label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuMark {
+    /// A checkbox ahead of the label, ticked or not: a league that is on or
+    /// off.
+    Checkbox(bool),
+    /// A number at the right-hand end of the label's window: a setting with a
+    /// range. `adjusting` while a knob is turning it, which the row shows by
+    /// moving its highlight from the whole row onto the number.
+    Value { value: u8, adjusting: bool },
+}
+
+/// One visible row of the menu.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MenuRow {
     pub label: Text<MENU_LABEL>,
-    pub checked: bool,
-    /// Index of the league this row stands for (into [`crate::feed::LEAGUES`]),
-    /// stable across scrolls — the marquee restamps when the highlighted *item*
-    /// changes, not when the cursor lands on the same item at a different row.
+    pub mark: MenuMark,
+    /// Which item this row stands for, stable across scrolls — the marquee
+    /// restamps when the highlighted *item* changes, not when the cursor lands
+    /// on the same item at a different row. A league's is its index into
+    /// [`crate::feed::LEAGUES`]; a row that is not a league has one past the
+    /// last of those.
     pub source: u8,
 }
 
@@ -994,13 +1034,13 @@ impl MenuRow {
     pub const fn new() -> Self {
         Self {
             label: Text::new(),
-            checked: false,
+            mark: MenuMark::Checkbox(false),
             source: 0,
         }
     }
 }
 
-/// The league-select overlay. When active it *is* the frame — the renderer's
+/// The menu overlay. When active it *is* the frame — the renderer's
 /// mode dispatch is preempted entirely, so toasts and poll commits continue
 /// underneath, invisible, with no special-casing.
 ///

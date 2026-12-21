@@ -72,7 +72,7 @@ use embassy_executor::Executor;
 use embassy_rp::multicore::{Stack, spawn_core1};
 use embassy_rp::watchdog::Watchdog;
 use hub75::display::{FrameBytes, Hub75Display};
-use hub75::driver::{Config, Hub75Driver};
+use hub75::driver::{Config, Hub75Driver, Pins};
 use hub75::geometry::RGB888_FRAME_BYTES;
 use scoreboard_model::{SnapshotChannel, Store};
 use static_cell::{ConstStaticCell, StaticCell};
@@ -84,6 +84,94 @@ use static_cell::{ConstStaticCell, StaticCell};
 // cannot both exist and why the release one does not log.
 #[cfg(debug_assertions)]
 use panic_probe as _;
+
+/// A bench build for a board wired differently from [`Pins::SCOREBOARD`]: the
+/// panel's four base pins, `data,clock,oe,address`, from the build's
+/// `SCOREBOARD_BENCH_PINS`. `None` in every ordinary build.
+///
+/// ```text
+/// SCOREBOARD_BENCH_PINS=0,6,8,9 cargo build --release --features diag
+/// ```
+///
+/// It says where the panel is and nothing about anything else, so a build that
+/// sets it starts **neither the buttons nor the light sensor**: their GPIOs
+/// (10 and 22, 0 and 1) are fixed in this file, and on a board with another
+/// wiring those pins belong to something else — the panel's own lines, on the
+/// one this was written for. The panel pins are the only ones such an image
+/// drives, unless [`BENCH_KNOB`] adds the knob's.
+///
+/// A stopgap with one job, bringing up a newly wired board, until the device
+/// reads its wiring from a stored description instead of from this file.
+const BENCH_PANEL_PINS: Option<Pins> = match option_env!("SCOREBOARD_BENCH_PINS") {
+    Some(list) => Some(Pins::from_list(list)),
+    None => None,
+};
+
+/// The bench board's rotary encoder: channel A, channel B and the push switch
+/// on GPIO 18, 19 and 20, from the build's `SCOREBOARD_BENCH_KNOB`. `false` in
+/// every ordinary build.
+///
+/// ```text
+/// SCOREBOARD_BENCH_PINS=0,6,8,9 SCOREBOARD_BENCH_KNOB=18,19,20 cargo build --release --features diag
+/// ```
+///
+/// The value is checked rather than read. A pin here is a type, taken out of
+/// `Peripherals` by name, so the one wiring this stopgap can drive is the one
+/// written into it; any other list is refused at compile time rather than
+/// built into an image that listens on the wrong pins. It needs
+/// [`BENCH_PANEL_PINS`] as well, because the buttons' pins are free for the
+/// panel only on a board that says where its panel is.
+///
+/// The same stopgap as [`BENCH_PANEL_PINS`], with the same end: a stored
+/// description of the wiring.
+const BENCH_KNOB: bool = match option_env!("SCOREBOARD_BENCH_KNOB") {
+    Some(list) => {
+        assert!(
+            same_text(list, "18,19,20"),
+            "SCOREBOARD_BENCH_KNOB: the only wiring this stopgap has is 18,19,20 (channel A, channel B, switch)"
+        );
+        true
+    }
+    None => false,
+};
+
+/// `==` on two strings, for the constants above: `str`'s own is not `const`.
+const fn same_text(left: &str, right: &str) -> bool {
+    let (left, right) = (left.as_bytes(), right.as_bytes());
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut index = 0;
+    while index < left.len() {
+        if left[index] != right[index] {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+// A published image goes to every unit, and every unit but the one on the
+// bench is wired as `Pins::SCOREBOARD` with two buttons. `publish-fw` is the
+// only thing that stamps a version, so anything it built must not carry either
+// override.
+const _: () = {
+    let version = env!("FW_VERSION").as_bytes();
+    let unpublished =
+        version.len() >= 3 && version[0] == b'd' && version[1] == b'e' && version[2] == b'v';
+    assert!(
+        BENCH_PANEL_PINS.is_none() || unpublished,
+        "SCOREBOARD_BENCH_PINS is set in a published build"
+    );
+    assert!(
+        !BENCH_KNOB || unpublished,
+        "SCOREBOARD_BENCH_KNOB is set in a published build"
+    );
+    assert!(
+        !BENCH_KNOB || BENCH_PANEL_PINS.is_some(),
+        "SCOREBOARD_BENCH_KNOB needs SCOREBOARD_BENCH_PINS: the knob is on the bench board"
+    );
+};
 
 /// Core 1's stack.
 ///
@@ -263,7 +351,28 @@ fn main() -> ! {
     }
 
     let pac = rp235x_pac::Peripherals::take().expect("rp235x-pac peripherals already taken");
-    let driver = Hub75Driver::new(pac.PIO0, pac.DMA, Config::defaults(system_clock_hz));
+    let panel = Config {
+        pins: match BENCH_PANEL_PINS {
+            Some(pins) => pins,
+            None => Pins::SCOREBOARD,
+        },
+        ..Config::defaults(system_clock_hz)
+    };
+    if let Some(pins) = BENCH_PANEL_PINS {
+        crate::error!(
+            "bench build: panel on data {} clock {} oe {} address {}; {}, light sensor not started",
+            pins.data_base,
+            pins.clock_base,
+            pins.output_enable,
+            pins.address_base,
+            if BENCH_KNOB {
+                "knob on 18, 19 and 20"
+            } else {
+                "buttons not started"
+            }
+        );
+    }
+    let driver = Hub75Driver::new(pac.PIO0, pac.DMA, panel);
     defmt::info!(
         "scoreboard-app {=str} up ({=str} image): sys {} Hz, panel refresh {} Hz",
         ota::VERSION,
@@ -300,7 +409,7 @@ fn main() -> ! {
 
     // The radio's silicon, decided here so the resource map lives in one place.
     // PIO2 is RP2350-only, which is what lets the panel keep PIO0 whole and
-    // leaves PIO1 for the button driver. DMA CH0 is low on purpose: hub75 owns
+    // leaves PIO1 for the controls. DMA CH0 is low on purpose: hub75 owns
     // 12-15 through the other PAC and neither side can see the other's claim,
     // so the two ranges are kept apart by convention and by `net`'s module
     // docs, which is the only mechanism available.
@@ -313,18 +422,32 @@ fn main() -> ! {
         clk: peripherals.PIN_29,
     };
 
-    // Everything the boot hands to whichever provisioning arm wins. The buttons
+    // Everything the boot hands to whichever provisioning arm wins. The controls
     // and the watchdog are both *after the network phase* by design — the
-    // buttons because there is no poller to send presses to in setup mode, and
+    // controls because there is no poller to send presses to in setup mode, and
     // the watchdog because arming it around a blocking Wi-Fi join would reset
     // the device mid-join. `main.py` ordered both the same way. Under a
     // bootloader that ordering leaves the 8 s watchdog unfed for the whole
     // network phase — `supervise::boot_feeder`, spawned below, is the bridge.
     let deferred = net::Deferred {
-        inputs: inputs::InputPeripherals {
-            pio: peripherals.PIO1,
-            a: peripherals.PIN_10,
-            b: peripherals.PIN_22,
+        inputs: match (BENCH_PANEL_PINS.is_some(), BENCH_KNOB) {
+            // Every unit but the bench board: two buttons.
+            (false, _) => Some(inputs::InputPeripherals {
+                pio: peripherals.PIO1,
+                controls: inputs::Controls::Buttons {
+                    a: peripherals.PIN_10,
+                    b: peripherals.PIN_22,
+                },
+            }),
+            (true, true) => Some(inputs::InputPeripherals {
+                pio: peripherals.PIO1,
+                controls: inputs::Controls::Knob {
+                    a: peripherals.PIN_18,
+                    b: peripherals.PIN_19,
+                    switch: peripherals.PIN_20,
+                },
+            }),
+            (true, false) => None,
         },
         watchdog,
         system_clock_hz,
@@ -361,13 +484,19 @@ fn main() -> ! {
         spawner.spawn(defmt::unwrap!(supervise::liveness(stack_probe, core0_stack)));
         spawner.spawn(defmt::unwrap!(supervise::reboot_on_request()));
         // Both modes, always: a setup screen in a dark room should dim too, and
-        // an absent sensor is a supported configuration either way.
-        spawner.spawn(defmt::unwrap!(brightness::auto_brightness(
-            brightness::SensorPeripherals {
+        // an absent sensor is a supported configuration either way. Except on
+        // a bench board with another wiring, where GPIO 0 and 1 are not the
+        // sensor's: the loop runs there without a sensor, so the brightness
+        // setting still moves the panel.
+        let light_sensor = if BENCH_PANEL_PINS.is_none() {
+            Some(brightness::SensorPeripherals {
                 i2c: peripherals.I2C0,
                 sda: peripherals.PIN_0,
                 scl: peripherals.PIN_1,
-            }
-        )));
+            })
+        } else {
+            None
+        };
+        spawner.spawn(defmt::unwrap!(brightness::auto_brightness(light_sensor)));
     });
 }

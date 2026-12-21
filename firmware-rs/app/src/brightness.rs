@@ -33,12 +33,23 @@
 //!   which evicts the 200-slot ring log in ten minutes and takes the history
 //!   worth reading with it. Here the first failure is logged, the recovery is
 //!   logged, and the thousands of attempts in between are silent.
+//!
+//! # A board built without a sensor is a different case
+//!
+//! Everything above is about a sensor that should be there. A board with none
+//! wired has no room for the setting to be a bias on, so there the setting is
+//! the level itself, through
+//! [`SetBrightness`](scoreboard_input::brightness::SetBrightness): 100 is
+//! full and 50 is half as bright to the eye. Under the bias, everything from
+//! 50 up is full on such a board, and a brightness control whose top half does
+//! nothing is what its one way of setting brightness — the menu's row — would
+//! have been.
 
 use embassy_rp::i2c::{self, Async, I2c};
 use embassy_rp::peripherals::{I2C0, PIN_0, PIN_1};
 use embassy_rp::{Peri, bind_interrupts};
 use embassy_time::{Duration, Ticker};
-use scoreboard_input::brightness::{AutoBrightness, TICK_MS};
+use scoreboard_input::brightness::{AutoBrightness, SetBrightness, TICK_MS};
 
 use crate::display_core1::BRIGHTNESS;
 use crate::veml7700::Veml7700;
@@ -59,6 +70,14 @@ pub struct SensorPeripherals {
     pub i2c: Peri<'static, I2C0>,
     pub sda: Peri<'static, PIN_0>,
     pub scl: Peri<'static, PIN_1>,
+}
+
+/// What turns the setting into a duty cycle on this board, chosen once.
+enum Chain {
+    /// A sensor is fitted, answering or not: the setting biases the room.
+    Room(AutoBrightness),
+    /// No sensor is fitted: the setting is the level.
+    Setting(SetBrightness),
 }
 
 /// What was last said about the sensor, so only changes are said again.
@@ -129,36 +148,59 @@ impl LightSensor {
 }
 
 /// Read ambient light and drive the panel. Runs in both modes, always.
+///
+/// `fitted` is `None` on a board that has no light sensor wired. The loop
+/// still runs there, because it is the only writer of [`BRIGHTNESS`]: without
+/// it the brightness setting would move nothing. No bus is opened and nothing
+/// is reported as failed, since nothing has.
 #[embassy_executor::task]
-pub async fn auto_brightness(p: SensorPeripherals) -> ! {
-    let mut config = i2c::Config::default();
-    config.frequency = BUS_FREQUENCY_HZ;
-    let mut bus = I2c::new_async(p.i2c, p.scl, p.sda, Irqs, config);
+pub async fn auto_brightness(fitted: Option<SensorPeripherals>) -> ! {
+    let mut light = match fitted {
+        Some(p) => {
+            let mut config = i2c::Config::default();
+            config.frequency = BUS_FREQUENCY_HZ;
+            let mut bus = I2c::new_async(p.i2c, p.scl, p.sda, Irqs, config);
 
-    // One attempt before the loop, so a working sensor is reported at boot
-    // rather than three seconds into it.
-    let sensor = Veml7700::init(&mut bus).await.ok();
-    let mut light = LightSensor {
-        bus,
-        sensor,
-        // Start ready to retry: with no sensor at boot the first tick tries
-        // again rather than waiting out a full retry window.
-        retry_ticks: RETRY_TICKS,
-        reported: Reported::Unknown,
+            // One attempt before the loop, so a working sensor is reported at
+            // boot rather than three seconds into it.
+            let sensor = Veml7700::init(&mut bus).await.ok();
+            Some(LightSensor {
+                bus,
+                sensor,
+                // Start ready to retry: with no sensor at boot the first tick
+                // tries again rather than waiting out a full retry window.
+                retry_ticks: RETRY_TICKS,
+                reported: Reported::Unknown,
+            })
+        }
+        None => {
+            crate::debug!("brightness: no light sensor on this board; the setting alone drives the panel");
+            None
+        }
     };
 
     let preference = crate::config::with(|config| config.display.brightness);
-    let mut auto = AutoBrightness::new(preference);
+    let mut chain = if light.is_some() {
+        Chain::Room(AutoBrightness::new(preference))
+    } else {
+        Chain::Setting(SetBrightness::new(preference))
+    };
     crate::debug!("brightness: auto-brightness up, preference {}", preference);
 
     let mut ticker = Ticker::every(Duration::from_millis(TICK_MS));
     loop {
-        let lux = light.read_lux().await;
+        let lux = match light.as_mut() {
+            Some(light) => light.read_lux().await,
+            None => None,
+        };
         // Re-read every tick, so a `PUT /api/config` moves the panel without a
         // reboot — which is what `poller.py` and this loop both got for free
         // from holding the `Config` object the API route mutated.
         let preference = crate::config::with(|config| config.display.brightness);
-        let duty = auto.tick(lux, preference);
+        let duty = match &mut chain {
+            Chain::Room(auto) => auto.tick(lux, preference),
+            Chain::Setting(set) => set.tick(preference),
+        };
         BRIGHTNESS.store(AutoBrightness::quantize(duty), core::sync::atomic::Ordering::Relaxed);
         ticker.next().await;
     }

@@ -31,6 +31,17 @@
 //! the perceptual middle, where "half as bright" means what a person means by
 //! it.
 //!
+//! # A board with no sensor is not a board whose sensor is missing
+//!
+//! Two different devices give this chain no readings. One was built with a
+//! sensor that is absent or has failed: its owner's setting was a bias against
+//! a room, and [`AutoBrightness`] keeps it one, against the room it assumes
+//! ([`BRIGHT_ROOM`]). The other was built without a sensor at all, and for it
+//! a bias is the wrong reading of the same number: there is no room to bias,
+//! and half the setting's travel — everything from 50 up — saturates at full
+//! and does nothing. [`SetBrightness`] is that board's chain: the setting is
+//! the level.
+//!
 //! # Why `f32`
 //!
 //! The RP2350's FPU is single precision, so `f32` is what the arithmetic costs
@@ -262,6 +273,53 @@ impl AutoBrightness {
     /// `display_core1::BRIGHTNESS` carries.
     pub fn quantize(duty: f32) -> u8 {
         (duty.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+    }
+}
+
+/// The chain for a board with no light sensor fitted: the setting is the
+/// level, and the level is perceptual.
+///
+/// `100` is full, `0` is the floor, and the steps between are equal to the
+/// eye rather than to the duty cycle, because [`perceptual_to_duty`] is still
+/// what turns the level into light: 75 is 45 % duty, 50 is 17 %, 25 is 6 %.
+///
+/// The level still ramps, so a change glides instead of snapping, but at one
+/// pace in both directions: [`RAMP_UP_STEP`]. The slow fall exists so that
+/// nobody sees a room's dusk in the panel. Here the only thing that ever
+/// moves the level is a person moving the setting, and they are watching for
+/// it — a quarter of the range is two ticks, not ten.
+#[derive(Debug, Clone, Copy)]
+pub struct SetBrightness {
+    /// Perceptual brightness, post-ramp.
+    brightness: f32,
+}
+
+impl SetBrightness {
+    /// Start at the setting, with nothing to ramp from.
+    pub fn new(setting: u8) -> SetBrightness {
+        SetBrightness {
+            brightness: Self::level(setting),
+        }
+    }
+
+    /// One tick. Returns the panel duty cycle.
+    pub fn tick(&mut self, setting: u8) -> f32 {
+        let target = Self::level(setting);
+        let delta = (target - self.brightness).clamp(-RAMP_UP_STEP, RAMP_UP_STEP);
+        // Land exactly once within a step, as [`ramp`] does, so a settled
+        // panel is not rewritten forever over a rounding error.
+        self.brightness = if delta.abs() < RAMP_UP_STEP {
+            target
+        } else {
+            self.brightness + delta
+        };
+        perceptual_to_duty(self.brightness)
+    }
+
+    /// The setting, `0..=100`, as a perceptual level. A value past 100 is
+    /// full: the configuration does not bound the field.
+    fn level(setting: u8) -> f32 {
+        (setting as f32 / 100.0).clamp(0.0, 1.0)
     }
 }
 
@@ -649,6 +707,76 @@ mod tests {
             after_lights_on > 0.0,
             "the panel sat still for a tick after the lights came on"
         );
+    }
+
+    #[test]
+    fn with_no_sensor_fitted_the_setting_is_the_level() {
+        for (setting, level) in [
+            (100u8, 1.0),
+            (75, 0.75),
+            (50, 0.5),
+            (25, 0.25),
+            (0, 0.0),
+            (255, 1.0),
+        ] {
+            let mut set = SetBrightness::new(setting);
+            assert_close_at(
+                set.tick(setting),
+                perceptual_to_duty(level),
+                format_args!("setting {setting}"),
+            );
+        }
+        // Four settings a quarter of the range apart are four different
+        // panels, which they are not under the bias a sensor's setting is:
+        // there 100, 75 and 50 are all full.
+        assert_close(settle(None, 75), settle(None, 100));
+        assert_close(settle(None, 50), settle(None, 100));
+        let panels = [100u8, 75, 50, 25]
+            .map(|setting| AutoBrightness::quantize(SetBrightness::new(setting).tick(setting)));
+        assert_eq!(panels, [255, 115, 43, 17], "each one dimmer than the last");
+    }
+
+    #[test]
+    fn the_knobs_twenty_settings_are_nineteen_panels_and_never_out_of_order() {
+        // 5 to 100 in fives, which is what a knob turns the setting through.
+        // Every click up is a brighter panel but the first: 5 and 10 are both
+        // the duty floor's 13 of 255, because the cube leaves the bottom of
+        // the range less than one step of the panel's own.
+        let mut panels = [0u8; 20];
+        for (index, panel) in panels.iter_mut().enumerate() {
+            let setting = 5 * (index as u8 + 1);
+            *panel = AutoBrightness::quantize(SetBrightness::new(setting).tick(setting));
+        }
+        assert_eq!(
+            panels,
+            [
+                13, 13, 14, 15, 17, 19, 23, 28, 35, 43, 53, 65, 79, 96, 115, 137, 162, 189, 220,
+                255
+            ]
+        );
+    }
+
+    #[test]
+    fn a_changed_setting_glides_at_one_pace_in_both_directions() {
+        let mut set = SetBrightness::new(100);
+        // Down a quarter of the range: two ticks, the second landing exactly.
+        assert_close(set.tick(75), perceptual_to_duty(1.0 - RAMP_UP_STEP));
+        assert_close(set.tick(75), perceptual_to_duty(0.75));
+        assert_close(set.tick(75), perceptual_to_duty(0.75));
+        // And back up the same way.
+        assert_close(set.tick(100), perceptual_to_duty(0.75 + RAMP_UP_STEP));
+        assert_close(set.tick(100), perceptual_to_duty(1.0));
+
+        // The whole range, either way, in the eight ticks a brighten takes.
+        for (from, to) in [(100u8, 0u8), (0, 100)] {
+            let mut set = SetBrightness::new(from);
+            let mut ticks = 1;
+            while (set.tick(to) - perceptual_to_duty(to as f32 / 100.0)).abs() > EPSILON {
+                ticks += 1;
+                assert!(ticks < 100, "the ramp never arrived");
+            }
+            assert_eq!(ticks, 8, "{from} -> {to}");
+        }
     }
 
     #[test]

@@ -8,7 +8,7 @@
 //! a firmware bug hides in, so they live where a desktop can run them (SPEC §2's
 //! crate-boundary rule).
 //!
-//! Four things, then:
+//! Six things, then:
 //!
 //! - [`PollError`] and [`friendly`] — `_friendly_error`'s mapping onto the four
 //!   lines the panel has room for.
@@ -17,7 +17,14 @@
 //!   sleep is always `poll_interval_seconds`. A scoreboard that has been failing
 //!   for an hour should recover within one interval of the backend returning,
 //!   not within an hour.
-//! - [`SkipMachine`] — the arm/reject/in-flight rules a button press meets.
+//! - [`SkipMachine`] — the arm/reject/in-flight rules a button press meets,
+//!   and [`TurnSettle`], a knob's counterpart: when a turn has stopped and is
+//!   owed a fetch.
+//! - [`Pacer`] — what a tick does to the slate before it polls: refresh the
+//!   lists, move the board, both, or neither.
+//! - [`Course`] — those three and the [`Slate`](crate::Slate) put together:
+//!   every decision the poll loop makes between two requests, so that the
+//!   loop itself is requests and nothing else.
 //! - [`gate`] and [`setup_retry`] — when the device may conclude its network
 //!   is gone and reset itself to rejoin: the watchdog's verdict in station
 //!   mode, over [`LinkClock`]'s evidence, and setup mode's retry of a
@@ -28,7 +35,9 @@
 
 use scoreboard_wire::DecodeError;
 
-use crate::snapshot::{ERROR_LINES, LINE, Millis, SetupReason};
+use crate::feed::LeagueId;
+use crate::slate::{Entry, Settled, Slate, SourceUpdate};
+use crate::snapshot::{ERROR_LINES, GAME_ID, LINE, Millis, SetupReason};
 use crate::store::Store;
 use crate::text::{Text, set_capped, set_line, set_plain, write_args};
 
@@ -784,5 +793,678 @@ impl SkipMachine {
 
     pub const fn armed(&self) -> bool {
         self.requested.is_some()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The knob's turns
+// ---------------------------------------------------------------------------
+
+/// How long a knob must rest before the board fetches the game it stopped on.
+///
+/// A turn of several clicks arrives a click or two at a time, and each one has
+/// already moved the board's place in the day. Fetching on every one would be
+/// a request per click for games the hand is passing over; waiting for the
+/// knob to stop makes it one request per gesture. 300 ms is longer than the
+/// gap between clicks of a knob that is being turned and shorter than the
+/// pause a person leaves when they have arrived.
+pub const TURN_SETTLE_MS: Millis = 300;
+
+/// A knob's turns, between the hand and the fetch.
+///
+/// The counterpart of [`SkipMachine`], and different in the two ways a knob is
+/// different from a button. A turn is never rejected: every click has already
+/// moved the board, so there is nothing to refuse, only a fetch to put off.
+/// And the fetch waits for the knob to stop ([`TURN_SETTLE_MS`]) where a
+/// press is acted on at once.
+///
+/// Like a skip, a turn owns the sticky spinner from its first click until the
+/// tick that fetched the game it stopped on is over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TurnSettle {
+    /// When the newest click arrived, while its fetch is still owed.
+    turned_ms: Option<Millis>,
+    /// A tick is fetching the game the knob stopped on.
+    in_flight: bool,
+}
+
+impl TurnSettle {
+    pub const fn new() -> TurnSettle {
+        TurnSettle {
+            turned_ms: None,
+            in_flight: false,
+        }
+    }
+
+    /// The knob moved the board. Returns whether this click begins a gesture,
+    /// which is the caller's cue to show the spinner; the clicks that follow
+    /// it find the spinner already up.
+    pub fn turned(&mut self, now_ms: Millis) -> bool {
+        let begins = self.idle();
+        self.turned_ms = Some(now_ms);
+        begins
+    }
+
+    /// Whether a turn is still waiting for its fetch. While it is, nothing
+    /// else should fetch the game under the knob: the hand may not be done.
+    pub const fn pending(&self) -> bool {
+        self.turned_ms.is_some()
+    }
+
+    /// Whether the knob is at rest with nothing owed: no turn waiting and no
+    /// fetch for one in flight. The next click begins a gesture.
+    pub const fn idle(&self) -> bool {
+        self.turned_ms.is_none() && !self.in_flight
+    }
+
+    /// When the knob will have rested long enough, or `None` when no turn is
+    /// waiting.
+    pub const fn deadline_ms(&self) -> Option<Millis> {
+        match self.turned_ms {
+            Some(turned) => Some(turned + TURN_SETTLE_MS),
+            None => None,
+        }
+    }
+
+    /// The top of a tick. Returns whether the knob has rested and this tick is
+    /// the one that fetches the game it stopped on.
+    pub fn begin(&mut self, now_ms: Millis) -> bool {
+        let rested = self
+            .deadline_ms()
+            .is_some_and(|deadline| now_ms >= deadline);
+        if rested {
+            self.turned_ms = None;
+            self.in_flight = true;
+        }
+        rested
+    }
+
+    /// The tick is over, however it ended. Returns whether the spinner comes
+    /// down now: a fetch was in flight, and the knob has not moved again since
+    /// it began. If it has, the spinner stays for the fetch that turn is owed.
+    pub fn finish(&mut self) -> bool {
+        core::mem::take(&mut self.in_flight) && self.turned_ms.is_none()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// What a tick does before it polls
+// ---------------------------------------------------------------------------
+
+/// How often a pinned board refreshes its games lists.
+///
+/// An unpinned board refreshes them every time it rotates, because the fresh
+/// lists decide where it rotates to. A pinned board is not going anywhere, so
+/// it needs them for less: to learn that its own game has left them, which is
+/// what starts its pin counting ([`PIN_ABSENCE_MS`]), and to keep the order a
+/// knob walks from going stale. Neither is worth a request per league every
+/// rotation, and the first has a faster road as well ([`Pacer::game_gone`]).
+pub const PINNED_LIST_REFRESH_MS: Millis = 5 * 60 * 1_000;
+
+/// How long a pin holds a game that no list names before it lets go.
+///
+/// A game drops out of its league's list without being over: the backend
+/// leaves a baseball game out for as long as rain has stopped it, and a list
+/// that will not decode names no game at all. A pin that let go at the first
+/// such list would not be there when play resumed, so it holds, on the last
+/// screen the game had, and the game's detail is still asked for at every
+/// poll. Three hours is longer than a rain delay lasts and shorter than a
+/// night: a game that has really gone — yesterday's final, once its league's
+/// day has rolled over — does not keep the board until somebody notices.
+pub const PIN_ABSENCE_MS: Millis = 3 * 60 * 60 * 1_000;
+
+/// What a tick does to the slate before it polls the game on the board.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Plan {
+    /// Fetch every list from scratch: the first tick, and the first after the
+    /// configured leagues change.
+    Start,
+    /// Refresh the lists, then move as the button asked.
+    Skip(SkipKind),
+    /// Fetch the game a knob stopped on. The lists are left alone: the knob
+    /// has already moved the board, and the person is waiting for the game.
+    Jump,
+    /// Refresh the lists, then step to the next game: the rotation's own
+    /// move, when the dwell is up and the board is not pinned.
+    Rotate,
+    /// Refresh the lists and stay: a pinned board's lists, on their own
+    /// timer.
+    Refresh,
+    /// Leave the slate as it is.
+    Poll,
+}
+
+/// How a plan wants the games lists fetched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lists {
+    /// Every list, whatever the backend said last time.
+    All,
+    /// Only the lists that have changed since they were last fetched.
+    Changed,
+}
+
+impl Plan {
+    /// Whether this plan begins with a pass over the games lists, and which
+    /// kind.
+    pub const fn lists(self) -> Option<Lists> {
+        match self {
+            Plan::Start => Some(Lists::All),
+            Plan::Skip(_) | Plan::Rotate | Plan::Refresh => Some(Lists::Changed),
+            Plan::Jump | Plan::Poll => None,
+        }
+    }
+}
+
+/// Whether the game on the board has gone missing from the backend, and what
+/// has been done about it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Absence {
+    /// Its detail was found the last time it was asked for.
+    #[default]
+    None,
+    /// Its detail was not found, and the lists have not been fetched since:
+    /// they still name a game the backend no longer has.
+    Unchecked,
+    /// Not found, and the lists have been fetched since without settling it:
+    /// they name it still, or could not be had. Asking them again every tick
+    /// would learn nothing new, so they go back to their own timer.
+    Checked,
+}
+
+/// When the board last moved to a game and when its lists were last fetched:
+/// the two clocks a tick's [`Plan`] is read from.
+///
+/// They were one clock while the lists were only ever refreshed in order to
+/// rotate, and that left a pinned board holding the lists it was pinned with
+/// (BACKLOG 133): games started and finished unnoticed, and a pinned game
+/// that left the day kept the panel, on its last screen, for as long as
+/// nobody touched the board.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Pacer {
+    /// When the board last moved to a game. `None` until the lists have been
+    /// fetched for the first time.
+    moved_ms: Option<Millis>,
+    listed_ms: Millis,
+    absence: Absence,
+}
+
+impl Pacer {
+    pub const fn new() -> Pacer {
+        Pacer {
+            moved_ms: None,
+            listed_ms: 0,
+            absence: Absence::None,
+        }
+    }
+
+    /// Decide this tick's plan.
+    ///
+    /// `skip` and `jump` are what [`SkipMachine::consume`] and
+    /// [`TurnSettle::begin`] handed this tick; `pinned` is the slate's lock.
+    /// A request from a person comes before anything the clocks ask for, and
+    /// a pinned board never rotates, however long it has dwelt.
+    pub fn plan(
+        &self,
+        now_ms: Millis,
+        rotation_ms: Millis,
+        skip: Option<SkipKind>,
+        jump: bool,
+        pinned: bool,
+    ) -> Plan {
+        let Some(moved_ms) = self.moved_ms else {
+            return Plan::Start;
+        };
+        if let Some(kind) = skip {
+            return Plan::Skip(kind);
+        }
+        if jump {
+            return Plan::Jump;
+        }
+        if !pinned {
+            return if now_ms.saturating_sub(moved_ms) >= rotation_ms {
+                Plan::Rotate
+            } else {
+                Plan::Poll
+            };
+        }
+        if self.absence == Absence::Unchecked
+            || now_ms.saturating_sub(self.listed_ms) >= PINNED_LIST_REFRESH_MS
+        {
+            Plan::Refresh
+        } else {
+            Plan::Poll
+        }
+    }
+
+    /// A pass over the lists is done with. Their clock starts over, and a
+    /// missing game has had the one early look it is owed
+    /// ([`Pacer::game_gone`]).
+    ///
+    /// Whether to call this for a pass that got nothing is the caller's rule:
+    /// leaving it uncalled is what makes the next tick try the same plan
+    /// again.
+    pub fn listed(&mut self, now_ms: Millis) {
+        self.listed_ms = now_ms;
+        if self.absence == Absence::Unchecked {
+            self.absence = Absence::Checked;
+        }
+    }
+
+    /// The board moved to a game, by whichever road: the dwell starts over,
+    /// and whatever was known about the last game's absence goes with it.
+    pub fn moved(&mut self, now_ms: Millis) {
+        self.moved_ms = Some(now_ms);
+        self.absence = Absence::None;
+    }
+
+    /// The detail of the game on the board was not found, so the lists that
+    /// still name it are behind. A pinned board's next tick refreshes them
+    /// without waiting out [`PINNED_LIST_REFRESH_MS`], and that refresh is
+    /// what finds out whether the game has left them too, which is when its
+    /// pin starts counting ([`PIN_ABSENCE_MS`]). An unpinned board is left to
+    /// its next rotation, which refreshes them anyway.
+    ///
+    /// **Once for each absence.** A game can stay listed while its detail
+    /// answers 404 poll after poll, and a refresh for every one of those would
+    /// be every league's list at every poll for a board that is showing
+    /// nothing new. After the one early pass the lists keep their timer, until
+    /// the game is found again ([`Pacer::game_found`]) or the board moves.
+    pub fn game_gone(&mut self) {
+        if self.absence == Absence::None {
+            self.absence = Absence::Unchecked;
+        }
+    }
+
+    /// The detail of the game on the board was found: whatever absence it had
+    /// is over, and the next one is owed its own early look.
+    pub fn game_found(&mut self) {
+        self.absence = Absence::None;
+    }
+
+    /// The configured leagues changed: the next tick starts over, as the
+    /// first one after boot does.
+    pub fn restart(&mut self) {
+        *self = Pacer::new();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The board's course
+// ---------------------------------------------------------------------------
+
+/// What a turn of a knob did to the board.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Turned {
+    /// Nothing: no league lists a game, so there is nowhere to go and nothing
+    /// to pin.
+    Nowhere,
+    /// The board moved, and this click begins a gesture: the caller shows the
+    /// spinner.
+    Began,
+    /// The board moved, and the spinner is already up for the clicks before
+    /// this one.
+    Continued,
+}
+
+/// What a tick fetches, once its plan has been carried out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target<'a> {
+    /// No league lists a game: the `no games` screen.
+    NoGames,
+    /// Nothing. A knob is still turning, and fetching now would fetch a game
+    /// the hand is passing over; the tick its rest brings fetches the one it
+    /// stops on.
+    Turning,
+    /// This game's detail.
+    Game(Entry<'a>),
+}
+
+/// What the backend said about the game a tick asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Answer {
+    Found,
+    /// A 404: the game has left the backend's scoreboard.
+    Gone,
+}
+
+/// Whether an answer is still wanted by the time it arrives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// The board is on this game and the game was found: go on to commit it.
+    Keep,
+    /// Do nothing with it. The board has left the game — it was listening
+    /// while the request was out, and a knob moved it — or the game was not
+    /// found.
+    Drop,
+}
+
+/// How soon the next tick is wanted, as far as a person's input decides it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Due {
+    /// As soon as the tick in flight is over.
+    Now,
+    /// When a turning knob will have rested.
+    At(Millis),
+    /// Nobody is waiting: the poll interval decides.
+    Later,
+}
+
+/// The board's course through the day: the game it is on, the game a person
+/// has sent it to, and what each tick does about the difference.
+///
+/// This is the poll loop with the network taken out. The loop in the firmware
+/// makes the requests, draws the toasts and publishes; every decision in
+/// between is one of these methods, so that the tests drive the code the
+/// device runs and not a copy of it. One tick is, in order:
+///
+/// 1. [`begin`](Course::begin), which says what the tick is for: a [`Plan`].
+/// 2. If the plan wants the lists ([`Plan::lists`]), the loop fetches them
+///    into [`update_source`](Course::update_source) and reports how that went
+///    to [`listed`](Course::listed), which settles the board against them.
+/// 3. [`target`](Course::target) names the game to fetch, if any.
+/// 4. The answer goes to [`answered`](Course::answered) before anything is
+///    done with it, [`on`](Course::on) is asked again after the crests, and a
+///    commit is reported to [`committed`](Course::committed).
+/// 5. [`finish`](Course::finish), on every way out.
+///
+/// A press or a turn can arrive between any two of those, because the loop
+/// listens while its requests are out. That is why each answer is judged
+/// against where the board is when it arrives, and why nothing here assumes
+/// the board is where the tick left it.
+#[derive(Debug, Clone)]
+pub struct Course {
+    slate: Slate,
+    skips: SkipMachine,
+    turns: TurnSettle,
+    pacer: Pacer,
+    /// The game on the panel: the last one committed. `None` until the first
+    /// commit, and again after a change of leagues.
+    shown: Option<(u8, Text<GAME_ID>)>,
+    /// Since when the pinned game has been absent: in no list, and its detail
+    /// not found. `None` while the board is on a game that is there. The pin
+    /// is released when this is [`PIN_ABSENCE_MS`] old.
+    absent_since: Option<Millis>,
+}
+
+impl Default for Course {
+    fn default() -> Course {
+        Course::new()
+    }
+}
+
+impl Course {
+    pub const fn new() -> Course {
+        Course {
+            slate: Slate::new(),
+            skips: SkipMachine::new(),
+            turns: TurnSettle::new(),
+            pacer: Pacer::new(),
+            shown: None,
+            absent_since: None,
+        }
+    }
+
+    /// The slate, to read: its sources, its games, its pin.
+    pub fn slate(&self) -> &Slate {
+        &self.slate
+    }
+
+    /// Install the configured leagues and start over on them, as the first
+    /// tick after boot does. See [`Slate::set_sources`] for what is dropped.
+    pub fn set_sources(&mut self, sources: &[LeagueId]) {
+        self.slate.set_sources(sources);
+        self.pacer.restart();
+        self.shown = None;
+        self.absent_since = None;
+    }
+
+    /// Open one league's list for the entries a refresh pass decodes. See
+    /// [`Slate::update_source`].
+    pub fn update_source(&mut self, source: u8) -> SourceUpdate<'_> {
+        self.slate.update_source(source)
+    }
+
+    // -- A person's input, taken whenever it arrives -----------------------
+
+    /// A button asked the rotation to advance. Armed, it is the next tick's
+    /// plan, and that tick is wanted now ([`Course::due`]).
+    pub fn skip(&mut self, kind: SkipKind) -> SkipVerdict {
+        self.skips.request(kind)
+    }
+
+    /// A knob turned `clicks` with the menu closed: walk the day and pin the
+    /// board where the walk stops. Nothing is fetched until the knob rests.
+    ///
+    /// **A gesture counts from the game on the panel**, which is the game the
+    /// person is counting from. The board's place can be ahead of it — a
+    /// rotation has stepped and its fetch is still out, or a fetch failed and
+    /// the panel kept what it had — and a click counted from there lands one
+    /// game past the one that was meant. The clicks that follow the first
+    /// count from where the gesture has got to, which no panel shows yet.
+    pub fn turn(&mut self, clicks: i32, now_ms: Millis) -> Turned {
+        if self.turns.idle()
+            && let Some((source, id)) = self.shown.as_ref()
+        {
+            // A game that has left the day cannot be counted from; the
+            // board's own place is the next best thing.
+            let _ = self.slate.seat(*source, id);
+        }
+        if !self.slate.turn(clicks) {
+            return Turned::Nowhere;
+        }
+        if !self.slate.held() {
+            // Turned off a game its pin was holding: that absence is no
+            // longer the board's, and the next one starts its own count.
+            self.absent_since = None;
+        }
+        if self.turns.turned(now_ms) {
+            Turned::Began
+        } else {
+            Turned::Continued
+        }
+    }
+
+    /// Pin the board to its game, or release it. Returns whether it is pinned
+    /// now.
+    pub fn toggle_pin(&mut self) -> bool {
+        self.slate.toggle_lock()
+    }
+
+    /// How soon the next tick is wanted.
+    ///
+    /// Read from what is owed and not from a flag raised when it was asked
+    /// for: a skip that is armed wants a tick, and stops wanting one the
+    /// moment a tick takes it, whenever in that tick's life it arrived.
+    pub fn due(&self) -> Due {
+        if self.skips.armed() {
+            Due::Now
+        } else if let Some(rested_ms) = self.turns.deadline_ms() {
+            Due::At(rested_ms)
+        } else {
+            Due::Later
+        }
+    }
+
+    // -- One tick -----------------------------------------------------------
+
+    /// The top of a tick: take whatever a person has asked for, and say what
+    /// this tick does about it.
+    pub fn begin(&mut self, now_ms: Millis, rotation_ms: Millis) -> Plan {
+        let skip = self.skips.consume();
+        let jump = self.turns.begin(now_ms);
+        let plan = self
+            .pacer
+            .plan(now_ms, rotation_ms, skip, jump, self.slate.locked());
+        if plan == Plan::Jump {
+            self.pacer.moved(now_ms);
+        }
+        plan
+    }
+
+    /// The pass over the lists is done: settle the board against them and
+    /// make the plan's move. `fetched` is whether the pass got anything — it
+    /// did not if every league's list failed.
+    ///
+    /// Returns `None` when the tick ends here, as a failed one: the plan
+    /// needed the lists and is still owed, so the next tick makes it again.
+    /// **Not so for [`Plan::Refresh`]**, the pinned board's own pass. Its game
+    /// is polled whether or not the lists could be had — they were only ever
+    /// for the order a knob walks and for noticing the game has gone — and
+    /// the next try waits out the lists' timer like any other, because lists
+    /// that cannot be had this tick will not be had by asking every tick.
+    ///
+    /// The move itself waited for this. The pass was on the network with the
+    /// board listening, so the board is read as it is now: a rotation does
+    /// not step a board that was pinned or turned meanwhile, and no step is
+    /// made from a game that has left the day, because settling has already
+    /// put the board on another one ([`Settled::AtTop`]).
+    ///
+    /// **A pinned game that no list names is held, not dropped**
+    /// ([`Settled::Absent`]): the board stays on it, its detail is still this
+    /// tick's fetch and every tick's after, and the panel keeps its last
+    /// screen until one of those is found. What ends the hold is the game
+    /// coming back, the board being turned or skipped off it, the pin being
+    /// released by hand, or [`PIN_ABSENCE_MS`] of unbroken absence, which is
+    /// checked here: on a pass over the lists, the one place that can say the
+    /// game is still not in them. A pass that fetched nothing cannot say it,
+    /// so a pin is not released into an outage; it waits for the first pass
+    /// that works. The release is reported as [`Settled::Released`].
+    pub fn listed(&mut self, plan: Plan, fetched: bool, now_ms: Millis) -> Option<Settled> {
+        // Even after a pass that got nothing: a league whose list arrived and
+        // did not decode has had its entries replaced by whatever did.
+        let mut settled = self.slate.rebuild();
+        if !fetched && plan != Plan::Refresh {
+            return None;
+        }
+        self.pacer.listed(now_ms);
+        // Still on its game, listed or held: a step has somewhere to step
+        // from.
+        let on_its_game = matches!(settled, Settled::Stayed | Settled::Absent);
+        match plan {
+            Plan::Start => self.pacer.moved(now_ms),
+            Plan::Skip(kind) => {
+                if on_its_game {
+                    match kind {
+                        SkipKind::Game => self.slate.advance(),
+                        SkipKind::League => self.slate.advance_league(),
+                    }
+                }
+                self.pacer.moved(now_ms);
+            }
+            Plan::Rotate => {
+                if on_its_game && !self.slate.locked() {
+                    self.slate.advance();
+                }
+                self.pacer.moved(now_ms);
+            }
+            Plan::Refresh => {
+                if !on_its_game {
+                    // The board is on another game, which gets a dwell of its
+                    // own.
+                    self.pacer.moved(now_ms);
+                }
+            }
+            Plan::Jump | Plan::Poll => {}
+        }
+
+        // Read from where the board has ended up, not from what settling
+        // said: a skip can have just stepped it off the game it was holding.
+        if self.slate.held() {
+            let since = *self.absent_since.get_or_insert(now_ms);
+            if fetched && now_ms.saturating_sub(since) >= PIN_ABSENCE_MS {
+                self.slate.release();
+                self.absent_since = None;
+                self.pacer.moved(now_ms);
+                settled = Settled::Released;
+            }
+        } else {
+            self.absent_since = None;
+        }
+        Some(settled)
+    }
+
+    /// What this tick fetches.
+    pub fn target(&self) -> Target<'_> {
+        match self.slate.current() {
+            None => Target::NoGames,
+            Some(_) if self.turns.pending() => Target::Turning,
+            Some(entry) => Target::Game(entry),
+        }
+    }
+
+    /// The detail request for this game has come back.
+    ///
+    /// A game that is not found has left the backend's scoreboard, for good
+    /// or for the length of a rain delay. Nothing is committed, so the panel
+    /// keeps what it has; the lists are marked behind ([`Pacer::game_gone`]),
+    /// and a pinned board goes on asking at every poll, which is how play
+    /// that resumes is picked up without anyone touching the board.
+    ///
+    /// **A pin does not stay on a game the panel has never shown.** A knob
+    /// stops on a game the lists still name and the backend no longer has; a
+    /// skip moves a pinned board onto one. Holding that game would leave the
+    /// panel on the game before it, which nothing would be polling: a score
+    /// that has stopped, with no sign that it has, for as long as the pin
+    /// held. So the pin goes back to the game on the panel, which is polled
+    /// again from the next tick, and what a pin holds through an absence is
+    /// only ever a game whose last screen is the one that is up.
+    ///
+    /// A game that is found is there, whatever the lists say, so a found
+    /// detail ends an absence as surely as a list naming the game does.
+    ///
+    /// A request that *failed* does not come here. The tick fails, the
+    /// spinner comes down with it, and the board stays where the person put
+    /// it: the game is asked for again at the next poll, as after a failed
+    /// skip or any other failed poll. Asking sooner would be asking a network
+    /// that has just said no, and going back to the old game would throw away
+    /// a choice the person would only have to make again. A turn made in the
+    /// meantime counts from the game still on the panel.
+    pub fn answered(&mut self, source: u8, id: &str, answer: Answer) -> Verdict {
+        if !self.slate.shows(source, id) {
+            return Verdict::Drop;
+        }
+        match answer {
+            Answer::Found => {
+                self.pacer.game_found();
+                self.absent_since = None;
+                Verdict::Keep
+            }
+            Answer::Gone => {
+                self.pacer.game_gone();
+                if self.slate.locked()
+                    && let Some((source, shown)) = self.shown.as_ref()
+                {
+                    // Nothing changes when the game that is gone is the one
+                    // on the panel: the pin is on it already. Refused only by
+                    // a slate too full to hold a game no list names, and then
+                    // the pin stays where it was put.
+                    let _ = self.slate.pin_to(*source, shown);
+                }
+                Verdict::Drop
+            }
+        }
+    }
+
+    /// Whether the board is still on this game: asked again once its crests
+    /// are in, which is two more requests the board listened through.
+    pub fn on(&self, source: u8, id: &str) -> bool {
+        self.slate.shows(source, id)
+    }
+
+    /// This game is on the panel now.
+    pub fn committed(&mut self, source: u8, id: &str) {
+        let mut shown = Text::new();
+        set_plain(&mut shown, id);
+        self.shown = Some((source, shown));
+    }
+
+    /// The tick is over, however it ended. Returns whether the spinner comes
+    /// down: a skip or a rested turn owned it for exactly this tick.
+    pub fn finish(&mut self) -> bool {
+        // Both are asked, never one or the other: each has an in-flight mark
+        // to clear.
+        let skipped = self.skips.finish();
+        let jumped = self.turns.finish();
+        skipped || jumped
     }
 }

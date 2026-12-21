@@ -442,7 +442,7 @@ fn equal_ignoring_case(left: &[u8], right: &[u8]) -> bool {
 mod tests {
     use super::*;
 
-    const NAME: &str = "scoreboard-rs";
+    const NAME: &str = "scoreboard";
     const ADDRESS: [u8; 4] = [192, 168, 50, 57];
 
     /// Fixtures are built in a `heapless::Vec` rather than a `Vec`: the crate
@@ -574,7 +574,7 @@ mod tests {
         let mut out = [0u8; MAX_RESPONSE];
         assert!(
             responder()
-                .answer(&query(&["Scoreboard-RS", "LOCAL"], 1, 1, 0), PORT, &mut out)
+                .answer(&query(&["Scoreboard", "LOCAL"], 1, 1, 0), PORT, &mut out)
                 .is_some()
         );
     }
@@ -583,7 +583,7 @@ mod tests {
     fn the_answer_uses_our_spelling_not_the_askers() {
         let mut out = [0u8; MAX_RESPONSE];
         responder()
-            .answer(&query(&["SCOREBOARD-RS", "local"], 1, 1, 0), PORT, &mut out)
+            .answer(&query(&["SCOREBOARD", "local"], 1, 1, 0), PORT, &mut out)
             .unwrap();
         assert_eq!(
             &out[13..13 + NAME.len()],

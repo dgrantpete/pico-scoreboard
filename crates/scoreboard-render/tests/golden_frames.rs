@@ -48,7 +48,7 @@ use std::path::{Path, PathBuf};
 use hub75::display::{FrameBytes, Hub75Display};
 use hub75::geometry::{HEIGHT, RGB888_FRAME_BYTES, WIDTH};
 use hub75::sim::SimulatorSink;
-use scoreboard_model::snapshot::LogoRef;
+use scoreboard_model::snapshot::{LogoRef, MenuMark};
 use scoreboard_model::{
     LeagueId, LocalClock, Logos as CommitLogos, MenuRowInput, Millis, Mode, Rgb888, SetupReason,
     Sport, Store, ToastKind, UiColors, WireFeed,
@@ -278,17 +278,59 @@ fn publish_screen(store: &mut Store, name: &str, now_ms: Millis) {
                 .enumerate()
                 .map(|(index, (label, checked))| MenuRowInput {
                     label,
-                    checked,
+                    mark: MenuMark::Checkbox(checked),
                     source: index as u8,
                 })
                 .collect();
             store.set_menu(&rows, MENU_HIGHLIGHT, MENU_THUMB_Y, MENU_THUMB_H, now_ms);
         }
+        // The menu as a knob opens it: a brightness row, which has a number
+        // and no checkbox, above the first four leagues, with the cursor on
+        // the row under it so both a highlighted and a plain label are in the
+        // frame.
+        "menu_knob" => publish_knob_menu(store, 75, false, 1, now_ms),
+        // The same menu with the knob handed to the brightness row: the
+        // cursor is on it, and its bar has moved onto the number, which is
+        // the default 100 and so the widest it gets.
+        "menu_knob_adjusting" => publish_knob_menu(store, 100, true, 0, now_ms),
         other => panic!(
             "the manifest names the static screen {other:?}, which this test \
              does not know how to publish — add it here"
         ),
     }
+}
+
+/// Publish the menu a knob opens, scrolled to the top: the brightness row at
+/// `brightness`, being adjusted or not, and the first four leagues.
+fn publish_knob_menu(
+    store: &mut Store,
+    brightness: u8,
+    adjusting: bool,
+    highlight: i8,
+    now_ms: Millis,
+) {
+    store.set_mode(Mode::Idle);
+    let mut rows = vec![MenuRowInput {
+        label: "BRIGHTNESS",
+        mark: MenuMark::Value {
+            value: brightness,
+            adjusting,
+        },
+        source: 10,
+    }];
+    rows.extend(
+        ["MLB", "NBA", "NCAA BASKETBALL", "NHL"]
+            .iter()
+            .zip([true, false, true, true])
+            .enumerate()
+            .map(|(index, (label, checked))| MenuRowInput {
+                label,
+                mark: MenuMark::Checkbox(checked),
+                source: index as u8,
+            }),
+    );
+    // Eleven rows scrolled to the top: `thumb::compute(11, 0)`.
+    store.set_menu(&rows, highlight, 1, 22, now_ms);
 }
 
 /// One frame, `offset` ms after the commit.

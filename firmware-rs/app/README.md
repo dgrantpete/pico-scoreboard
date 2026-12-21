@@ -43,10 +43,10 @@ src/
 Two subsystems keep their decisions in host-tested crates and leave only the
 hardware here. The portal's pure half — DNS answer construction and the
 `Host`-header check — is `crates/scoreboard-portal`. The input half — the button
-debounce **program itself**, the timestamp reconstruction, the short/long fold,
-the league menu session and the brightness curve — is
-`crates/scoreboard-input`, where the PIO program is replayed against
-`tools/pio_sim.py`'s scenarios by a cycle-accurate interpreter.
+and encoder **programs themselves**, the timestamp reconstruction, the short/long
+fold, the count-to-click fold, the league menu session and the brightness curve —
+is `crates/scoreboard-input`, where the PIO programs run on a cycle-accurate model
+of a state machine with the pins driven by the tests.
 
 `ota.rs` from SPEC §2's tree is the remaining Phase 4 task and lands beside
 these.

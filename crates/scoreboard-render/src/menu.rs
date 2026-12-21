@@ -1,10 +1,10 @@
-//! The league-select menu — a pure reader of the snapshot's menu view.
+//! The menu — a pure reader of the snapshot's menu view.
 //!
 //! `MenuController` (core 0) owns the whole session: the item list, the working
 //! checkbox flags, the cursor, and the timeout. Everything drawn here was
-//! decided there — the visible five-row window, the highlight index, and the
-//! scrollbar thumb's y and height. This renderer draws two rectangles verbatim
-//! and never computes scroll geometry.
+//! decided there — the visible five-row window, what each row is marked with,
+//! the highlight index, and the scrollbar thumb's y and height. This renderer
+//! draws two rectangles verbatim and never computes scroll geometry.
 //!
 //! # The menu *is* the frame
 //!
@@ -29,6 +29,7 @@ use crate::geometry::{HEIGHT, WIDTH};
 use crate::time::WallMs;
 use crate::{BLACK, generated};
 use scoreboard_model::ScoreboardSnapshot;
+use scoreboard_model::snapshot::MenuMark;
 
 // Geometry, inset 1 px from every panel edge: the edge pixels on this panel are
 // unreliable, so nothing draws in row 0, row 63, column 0 or column 127.
@@ -60,6 +61,24 @@ const BAR_X: i32 = 125;
 const LABEL_X: i32 = 12;
 const LABEL_WIDTH: i32 = 112;
 
+/// A value row's number: the last four glyph cells of the label window, with
+/// the number right-aligned in them. Its label has the ten cells before.
+const VALUE_WIDTH: i32 = 32;
+const VALUE_X: i32 = LABEL_X + LABEL_WIDTH - VALUE_WIDTH;
+/// The box behind a number that is being adjusted. It ends where the highlight
+/// bar ends and begins one pixel into the number's cells, which leaves two
+/// dark columns between it and the last letter of the label: the same ink on
+/// both sides of a single dark column reads as one shape on this panel.
+const VALUE_BOX_X: i32 = VALUE_X + 1;
+const VALUE_BOX_WIDTH: i32 = HIGHLIGHT_X + HIGHLIGHT_WIDTH - VALUE_BOX_X;
+
+const _: () = {
+    // The number's cells end inside the box, and the box ends short of the
+    // scrollbar, as the bar it stands in for does.
+    assert!(VALUE_X + VALUE_WIDTH <= VALUE_BOX_X + VALUE_BOX_WIDTH);
+    assert!(VALUE_BOX_X + VALUE_BOX_WIDTH <= BAR_X);
+};
+
 /// The cursor value that means the DONE footer rather than a list row.
 const DONE_HIGHLIGHT: i8 = -1;
 
@@ -74,14 +93,31 @@ pub fn render(canvas: &mut Canvas<'_>, snapshot: &ScoreboardSnapshot, now: WallM
     for (index, row) in menu.rows.iter().enumerate() {
         let y = TOP + index as i32 * ROW_HEIGHT;
         let selected = index as i8 == menu.highlight;
-        if selected {
+        // The cursor is a bar across its row, until the row's number is being
+        // adjusted: then the bar is on the number alone and the label is
+        // drawn plain. Where the bar is says what a turn of the knob will
+        // move, and it says it by shape, not by a change of colour.
+        let adjusting = matches!(
+            row.mark,
+            MenuMark::Value {
+                adjusting: true,
+                ..
+            }
+        );
+        let barred = selected && !adjusting;
+        if barred {
             canvas.fill_rect(HIGHLIGHT_X, y, HIGHLIGHT_WIDTH, ROW_HEIGHT, color);
         }
-        let foreground = if selected { BLACK } else { color };
+        let foreground = if barred { BLACK } else { color };
 
-        canvas.rect(CHECKBOX_X, y + 1, CHECKBOX_SIZE, CHECKBOX_SIZE, color);
-        if row.checked {
-            canvas.fill_rect(CHECKBOX_X + 2, y + 3, 3, 3, color);
+        // A value row leaves the checkbox's columns dark and keeps its label
+        // where every other row's is, so the labels stay in one column and
+        // nothing that cannot be ticked looks as if it could be.
+        if let MenuMark::Checkbox(checked) = row.mark {
+            canvas.rect(CHECKBOX_X, y + 1, CHECKBOX_SIZE, CHECKBOX_SIZE, color);
+            if checked {
+                canvas.fill_rect(CHECKBOX_X + 2, y + 3, 3, 3, color);
+            }
         }
 
         // Non-highlighted rows draw at offset 0 and clip inside their window:
@@ -100,6 +136,24 @@ pub fn render(canvas: &mut Canvas<'_>, snapshot: &ScoreboardSnapshot, now: WallM
             Style::new(&generated::UNSCII_8, foreground),
             Scroll::DEFAULT,
         );
+
+        if let MenuMark::Value { value, .. } = row.mark {
+            let ink = if adjusting {
+                canvas.fill_rect(VALUE_BOX_X, y, VALUE_BOX_WIDTH, ROW_HEIGHT, color);
+                BLACK
+            } else {
+                foreground
+            };
+            font::integer(
+                canvas,
+                u16::from(value),
+                VALUE_X,
+                y + 1,
+                VALUE_WIDTH,
+                Align::Right,
+                Style::new(&generated::UNSCII_8, ink),
+            );
+        }
     }
 
     if menu.thumb_y >= 0 {

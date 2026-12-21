@@ -15,7 +15,7 @@
 //! | Silicon | Owner | Enforced by |
 //! |---|---|---|
 //! | PIO0 | `hub75`, via `rp235x-pac` | `main`'s `_owned_by_hub75` binding |
-//! | PIO1 | the button driver (task #12) | unclaimed; reserved here in writing |
+//! | PIO1 | [`crate::inputs`]: two buttons (15 of 32 instruction words), or a knob and its switch (25) | the handle moves into `inputs::InputPeripherals` in `main` |
 //! | **PIO2** | **cyw43's `PioSpi`, SM0, IRQ0** | [`Irqs`] and `Peripherals` below |
 //! | DMA CH0 | **cyw43's `PioSpi`** | [`Peripherals::dma`] |
 //! | DMA CH12–15 | `hub75` | `hub75::driver`'s public channel constants |
@@ -145,9 +145,11 @@ pub struct NetPeripherals {
 /// [`crate::supervise::boot_feeder`]'s to bridge — it starts with the executor
 /// and retires the moment the arm that wins spawns the real task here.
 pub struct Deferred {
-    pub inputs: crate::inputs::InputPeripherals,
+    /// `None` on a bench board with no controls wired — see `BENCH_PANEL_PINS`
+    /// and `BENCH_KNOB` in `main`.
+    pub inputs: Option<crate::inputs::InputPeripherals>,
     pub watchdog: embassy_rp::watchdog::Watchdog,
-    /// For the button driver's PIO clock divider, settled by
+    /// For the button program's PIO clock divider, settled by
     /// `embassy_rp::init`.
     pub system_clock_hz: u32,
 }
@@ -282,10 +284,12 @@ pub async fn bringup(
             // Station mode only, as `main.py`'s task table has it: every action
             // a press can produce belongs to the poller, and in setup mode
             // there is no poller to receive one.
-            spawner.spawn(defmt::unwrap!(crate::inputs::run(
-                deferred.inputs,
-                deferred.system_clock_hz
-            )));
+            if let Some(inputs) = deferred.inputs {
+                spawner.spawn(defmt::unwrap!(crate::inputs::run(
+                    inputs,
+                    deferred.system_clock_hz
+                )));
+            }
             arm_watchdog(spawner, deferred.watchdog, true);
 
             let address = wifi::address_text(ip);
