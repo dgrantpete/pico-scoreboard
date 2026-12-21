@@ -87,7 +87,8 @@
 //! # The OTA check is a phase of this loop, not a task of its own
 //!
 //! [`crate::ota`]'s module docs carry the argument; the consequence here is one
-//! branch at the top of the loop. While an update runs, this loop is not
+//! branch at the top of the loop, and a second in the failure arm for the check
+//! a new error screen owes. While an update runs, this loop is not
 //! polling — which is what stops a game commit painting over the progress bar,
 //! and is the same arrangement `main.py` got for free from a synchronous
 //! download freezing its event loop.
@@ -391,6 +392,17 @@ pub async fn run(
                     describe(&error)
                 );
                 FAILURE_STREAK.store(failure.streak, Ordering::Relaxed);
+                // Run here rather than left to the schedule, which is not
+                // consulted again until the sleep below has run its interval.
+                // And ahead of the screen that prompts it, for the reason the
+                // scheduled check goes ahead of the tick: an update that
+                // installs takes the panel from the last score to the progress
+                // bar, and one whose download fails hands it to the error
+                // screen rather than leaving a stalled bar up until the next
+                // poll.
+                if failure.owes_update_check() {
+                    poller.check_for_update(&cadence).await;
+                }
                 if let Some(screen) = failure.screen {
                     screen.commit(poller.store);
                     poller.publisher.publish(poller.store.snapshot());

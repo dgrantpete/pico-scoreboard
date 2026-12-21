@@ -224,7 +224,7 @@ pub const SILENCE_INTERVALS: u32 = 3;
 ///   any rotation more than twice the poll interval read as a dead link on
 ///   every day without a game, and all winter on an MLB-only unit.
 /// - **No sports enabled.** The only requests left are the daily clock sync and
-///   the daily update check.
+///   the hourly update check.
 /// - **No usable `api.url`.** [`Transport::BadUrl`] is decided before anything
 ///   touches the network.
 ///
@@ -629,6 +629,33 @@ pub struct Failure {
     /// *every* failure from there on, not only the fifth, so the "failing for
     /// N m" line keeps counting.
     pub screen: Option<ErrorScreen>,
+}
+
+impl Failure {
+    /// Whether this failure owes an update check now, without waiting for the
+    /// scheduled one.
+    ///
+    /// The screen going up is this image admitting it can no longer make sense
+    /// of its backend, and one cause of that cures itself: the backend has
+    /// moved to a route or a wire version only a newer image speaks, and that
+    /// image is already published. Left to the schedule, such a unit shows its
+    /// error for up to an hour with the fix one request away.
+    ///
+    /// Every cause counts, not only [`PollError::Decode`]. A removed route
+    /// arrives as a 404, so the device cannot tell a backend that has outgrown
+    /// it from one that is simply down — and asking when it is simply down
+    /// costs one small request that fails or answers "current".
+    ///
+    /// Once per outage, by keying on the streak *reaching* [`MAX_FAILURES`]
+    /// rather than on a screen being present: every later failure of the same
+    /// streak carries a screen and owes nothing, and only a success, which
+    /// takes the streak back to zero, lets one be owed again. What the check
+    /// answered is deliberately not an input. A unit that is current, has
+    /// updates switched off or could not reach the manifest either would
+    /// otherwise ask again on every failed poll that followed.
+    pub const fn owes_update_check(&self) -> bool {
+        self.streak == MAX_FAILURES
+    }
 }
 
 impl FailureTracker {

@@ -3449,6 +3449,106 @@ fn the_error_screen_reaches_the_panel_under_the_api_error_title() {
     assert_eq!(snapshot.error.lines[0].as_str(), "Timeout");
 }
 
+// -- The update check a new error screen owes -----------------------------
+
+/// Fail `polls` times and say which of them owed an update check, by streak.
+fn checks_owed(tracker: &mut FailureTracker, polls: u32, error: &PollError) -> Vec<u32> {
+    (0..polls)
+        .map(|_| tracker.record_failure(0, error))
+        .filter(poll::Failure::owes_update_check)
+        .map(|failure| failure.streak)
+        .collect()
+}
+
+#[test]
+fn the_failure_that_puts_the_screen_up_owes_one_update_check() {
+    let mut tracker = FailureTracker::new();
+    let mut screens = 0;
+    for _ in 0..MAX_FAILURES {
+        let failure = tracker.record_failure(0, &PollError::Timeout);
+        screens += u32::from(failure.screen.is_some());
+        // Not before the screen, and with its first appearance.
+        assert_eq!(
+            failure.owes_update_check(),
+            screens == 1,
+            "streak {}",
+            failure.streak
+        );
+    }
+    assert_eq!(screens, 1);
+}
+
+/// The no-loop rule. The check's answer never reaches the tracker, so whatever
+/// it was — current, disabled, a dev build, an error — the polls that go on
+/// failing behind it carry a screen and owe nothing.
+#[test]
+fn a_screen_that_stays_up_does_not_ask_again() {
+    let mut tracker = FailureTracker::new();
+    assert_eq!(
+        checks_owed(&mut tracker, MAX_FAILURES, &PollError::Timeout),
+        vec![MAX_FAILURES]
+    );
+    // A day of failed polls at the default interval.
+    for _ in 0..2_880 {
+        let failure = tracker.record_failure(0, &PollError::Timeout);
+        assert!(failure.screen.is_some(), "the screen left the panel");
+        assert!(
+            !failure.owes_update_check(),
+            "asked again at streak {}",
+            failure.streak
+        );
+    }
+}
+
+#[test]
+fn recovering_and_failing_again_asks_again() {
+    let mut tracker = FailureTracker::new();
+    assert_eq!(
+        checks_owed(&mut tracker, MAX_FAILURES + 3, &PollError::Timeout),
+        vec![MAX_FAILURES]
+    );
+    assert_eq!(tracker.record_success(), Some(MAX_FAILURES + 3));
+    assert_eq!(
+        checks_owed(&mut tracker, MAX_FAILURES + 3, &PollError::Timeout),
+        vec![MAX_FAILURES],
+        "a second outage is a second chance that the fix has been published"
+    );
+}
+
+/// A backend restart or a Wi-Fi hiccup, however often it repeats: the screen
+/// never went up, so nothing was owed.
+#[test]
+fn a_streak_that_recovers_before_the_screen_owes_nothing() {
+    let mut tracker = FailureTracker::new();
+    for _ in 0..10 {
+        assert!(checks_owed(&mut tracker, MAX_FAILURES - 1, &PollError::Timeout).is_empty());
+        tracker.record_success();
+    }
+}
+
+/// A removed route is a 404 and an outgrown wire version is a decode error;
+/// both are the backend having moved on, and the device cannot tell either
+/// from an ordinary outage.
+#[test]
+fn every_cause_of_the_screen_owes_the_check_not_only_a_decode_error() {
+    let undecodable = mlb::decode(&[9, 1]).expect_err("version 9 is not the wire format");
+    for error in [
+        PollError::Decode(undecodable),
+        PollError::http(404, "not_found"),
+        PollError::http(503, "upstream_unavailable"),
+        PollError::Timeout,
+        PollError::Transport(Transport::Dns),
+        PollError::Transport(Transport::BadUrl),
+    ] {
+        let mut tracker = FailureTracker::new();
+        assert_eq!(
+            checks_owed(&mut tracker, MAX_FAILURES + 2, &error),
+            vec![MAX_FAILURES],
+            "{error:?}"
+        );
+    }
+}
+
 // -- The skip machine -----------------------------------------------------
 
 #[test]
@@ -3848,12 +3948,12 @@ mod health_gate {
         assert!(run.starved.is_none(), "starved at {:?}", run.starved);
     }
 
-    /// QUIET CASE 2: no sports enabled. The clock sync and the update check
-    /// are daily, so after boot nothing is asked for hours.
+    /// QUIET CASE 2: no sports enabled. The clock sync is daily and the update
+    /// check hourly, so nothing is asked for an hour at a time.
     #[test]
     fn no_sports_enabled_is_quiet_not_dead() {
         let run = run(6 * 3_600, INTERVAL, |t| {
-            (t == 0).then_some(Request::Answered { rtt: 1 })
+            (t % 3_600 == 0).then_some(Request::Answered { rtt: 1 })
         });
         assert!(run.longest_quiet > LIMIT);
         assert!(run.starved.is_none(), "starved at {:?}", run.starved);

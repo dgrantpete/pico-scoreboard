@@ -959,7 +959,7 @@ the firmware* and not yet closed end to end on this LAN.
 
 | MicroPython | Here | Status |
 |---|---|---|
-| daily check, hourly after failure, 120 s settle | same intervals, same settle | **ported** |
+| daily check, hourly after failure, 120 s settle | hourly whatever the last check answered, same settle, and one check when the error screen first goes up | **ported**, then **Deviation** (2026-12-20) — see the post-parity register |
 | `POST /api/check-update` → status string | same six statuses, same SPA contract | **ported**, asynchronously — the handler signals the poll loop and waits, because the client and the display state are poller task locals |
 | progress screen, commit per percent change | `scoreboard_ota::Progress`, host-tested | **ported** |
 | 5→1 restart countdown | same | **ported** |
@@ -1261,3 +1261,33 @@ rows. NCAA men's basketball (13 golden cases, 52 frames) has no MicroPython
 counterpart: no frozen decoder has ever polled `/basketball/mens-college-basketball`,
 so none of its bytes are frozen. The gift fleet's `/basketball/nba` v2
 bytes are byte-identical.
+
+## Update checks are hourly, and a new error screen asks for one, 2026-12-20
+
+**Was:** `ota_check_task`'s cadence, ported as it stood: 120 s after boot, a
+day after a check that worked, an hour after one that failed, and on demand
+from the settings page. Nothing the poller saw could bring a check forward,
+so a unit whose backend had started serving something its image could not
+read showed `API ERROR` until its next daily check, with the image that could
+read it already published.
+
+**Is:** an hour between checks whatever the last one answered, and one check
+outside the schedule: the failed poll that puts the error screen up runs it
+on the spot, just ahead of painting the screen, so an update that installs
+goes from the last score to the progress bar and a download that fails hands
+the panel to the error screen. `Failure::owes_update_check` in
+`scoreboard_model::poll` decides it, host-tested. It is true only as the
+streak reaches `MAX_FAILURES`, which makes it once per outage and never again
+until a poll has succeeded; it holds for every cause of the screen, because a
+removed route arrives as a 404 rather than a decode error; and what the check
+answered is not an input, so "current", "disabled" or an error cannot ask for
+another. The schedule re-arms from that check as from any other. A unit with
+updates off, or on a `dev` build, still sends nothing:
+`scoreboard_ota::decide::before_asking` refuses both before a socket is
+opened, whichever way the check was started. The price is 23 more requests a
+day from each unit, each one `GET /fw/manifest`, about a kilobyte in all.
+The settings page's Automatic Updates row says "hourly" where it said "daily".
+
+**Unchanged:** the 120 s settle, the on-demand path, the attempt record and
+its three tries, and everything from the manifest onwards. The frozen
+MicroPython keeps its daily check.

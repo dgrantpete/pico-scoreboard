@@ -149,7 +149,7 @@ before the executor starts.
 - [ ] **`POST /api/check-update` now answers `error`**, not `updating`, with
       "this version was installed once and rolled back". This is the attempt
       record doing its job; without it the device would reinstall the bad image
-      tomorrow, and the day after, forever.
+      at its next check, and the one after, forever.
 - [ ] Publishing a *different* version unblocks it immediately
 
 ## 3. Power-loss, three times

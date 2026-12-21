@@ -87,6 +87,31 @@ impl Decision {
     }
 }
 
+/// What can be answered before the backend is asked anything: `Some` is a
+/// refusal that needs no manifest, `None` means go and fetch one.
+///
+/// The app consults this before it opens a socket, so a device with updates
+/// switched off, or a locally-built image, puts nothing on the wire however
+/// the check was started — by the schedule, from the settings page, or by the
+/// poll loop when its error screen first goes up
+/// (`scoreboard_model::poll::Failure::owes_update_check`). The last is why it
+/// lives here, where a desktop tests it, rather than as two `if`s beside the
+/// socket: a bench unit on a dev build meets failing polls as a matter of
+/// routine, and "a failed poll made it ask" must not be able to regress
+/// unseen.
+///
+/// [`decide`] starts from the same two answers, so no manifest can turn a
+/// refusal made here into anything else.
+pub fn before_asking(enabled: bool, running: &str) -> Option<Decision> {
+    if !enabled {
+        return Some(Decision::Disabled);
+    }
+    if is_dev_build(running) {
+        return Some(Decision::DevBuild);
+    }
+    None
+}
+
 /// The whole decision, in the order the reasons stop mattering.
 ///
 /// `enabled` first because a device with updates switched off should not even
@@ -95,11 +120,8 @@ impl Decision {
 /// version from the published one, so the compare would always say "install"
 /// and always be wrong.
 pub fn decide(manifest: &Manifest, local: &Local<'_>) -> Decision {
-    if !local.enabled {
-        return Decision::Disabled;
-    }
-    if is_dev_build(local.running) {
-        return Decision::DevBuild;
+    if let Some(refusal) = before_asking(local.enabled, local.running) {
+        return refusal;
     }
     if manifest.version == local.running {
         return Decision::Current;
@@ -198,6 +220,42 @@ mod tests {
         let mut it = local("dev", None);
         it.enabled = false;
         assert_eq!(decide(&offering("v2"), &it), Decision::Disabled);
+    }
+
+    /// The check the poll loop owes its error screen goes through the same
+    /// door as every other, and this is the door: no request leaves for either.
+    #[test]
+    fn a_disabled_device_and_a_dev_build_are_refused_before_anything_is_asked() {
+        assert_eq!(
+            before_asking(false, "2026.08.08-a1b2c3d"),
+            Some(Decision::Disabled)
+        );
+        assert_eq!(before_asking(true, "dev"), Some(Decision::DevBuild));
+        assert_eq!(before_asking(true, "dev-a1b2c3d"), Some(Decision::DevBuild));
+        assert_eq!(before_asking(false, "dev"), Some(Decision::Disabled));
+    }
+
+    #[test]
+    fn a_published_image_with_updates_on_goes_and_asks() {
+        assert_eq!(before_asking(true, "2026.08.08-a1b2c3d"), None);
+    }
+
+    #[test]
+    fn no_manifest_overturns_a_refusal_made_before_asking() {
+        for (enabled, running) in [(false, "v1"), (false, "dev"), (true, "dev"), (true, "v1")] {
+            for offered in ["v1", "v2"] {
+                let mut it = local(running, None);
+                it.enabled = enabled;
+                let decided = decide(&offering(offered), &it);
+                match before_asking(enabled, running) {
+                    Some(refusal) => assert_eq!(decided, refusal),
+                    None => assert!(
+                        !matches!(decided, Decision::Disabled | Decision::DevBuild),
+                        "{decided:?} needed no manifest and was not refused before one"
+                    ),
+                }
+            }
+        }
     }
 
     #[test]

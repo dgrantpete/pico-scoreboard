@@ -105,8 +105,8 @@ impl SignatureError {
 /// image signed with 64 zero bytes, which is a signature anybody can produce.
 /// That key is a source-file constant and there is no plausible path that
 /// zeroes it, so this is defence against a corruption rather than against an
-/// attacker — but the check costs one curve comparison per update, runs at most
-/// once a day, and turns "the trust root failed open" into "the trust root
+/// attacker — but the check costs one curve comparison per update, runs once
+/// per download, and turns "the trust root failed open" into "the trust root
 /// failed closed". A signature `tools/fwsign.py` produced with a real key
 /// passes strict verification unchanged.
 pub fn verify(

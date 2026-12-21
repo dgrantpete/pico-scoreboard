@@ -47,16 +47,22 @@ the frontend actually changed, not that somebody rebuilt it.
 
 | | |
 |---|---|
-| SHA-1 | `4fe0dc2c2918a3aad708f205847b13d808b39581` |
-| ETag (first 8 bytes) | `4fe0dc2c2918a3aa` |
-| Size | 55,681 B |
-| Built | 2026-11-08, `bun 1.3.6`, in the same commit as the frontend change it carries |
+| SHA-1 | `36696dee87c19291690ee6b23f45f3beab5c89ec` |
+| ETag (first 8 bytes) | `36696dee87c19291` |
+| Size | 55,805 B |
+| Built | 2026-12-20, `bun 1.3.6`, in the same commit as the frontend change it carries |
 
-The Sports card says that league changes apply right away and that the
+The Advanced card says updates are checked hourly, as the firmware does from
+the same change. The artifact before it, 55,804 B (`5b1f14c9…`, committed
+2026-11-09 in 8c36af7 without this table being updated; the tree before this
+change rebuilt to it byte for byte), turned the Sports card's NBA switch into
+a Basketball Leagues group with NCAA men's beside it. The artifact before
+that, 55,681 B (`4fe0dc2c…`), had the Sports card say that league changes
+apply right away and that the
 board's own menu (hold B) switches the same leagues, and saving the card no
 longer raises the reboot dialog — the poller rebuilds its sources on every
 save of the `sports` section, and the menu writes that section too. The
-artifact before it, 55,650 B (`11d9453e…`, in the same change as this one,
+artifact before it, 55,650 B (`11d9453e…`, in the same change as that one,
 never committed on its own), lost the Screen Layouts card: the per-screen
 layout pickers and the divider-lines switch went with the firmware's layout
 variants, and the scroll-speed select moved into a new Appearance card

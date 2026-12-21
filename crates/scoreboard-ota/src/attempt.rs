@@ -1,4 +1,4 @@
-//! The record that stops one bad image being installed every day forever.
+//! The record that stops one bad image being installed at every check, forever.
 //!
 //! # The loop this exists to break
 //!

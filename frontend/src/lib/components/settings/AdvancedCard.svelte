@@ -59,7 +59,7 @@
 				<div class="label-group">
 					<span class="label-text">Automatic Updates</span>
 					<p class="text-sm text-muted">
-						Check daily for scoreboard app updates and install them
+						Check hourly for scoreboard app updates and install them
 						automatically. The device restarts briefly when an update is
 						applied.
 					</p>

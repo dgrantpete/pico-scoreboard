@@ -74,11 +74,21 @@ use install::{fetch_manifest, install};
 /// [`scoreboard_ota::decide::Decision::DevBuild`] for what that buys.
 pub const VERSION: &str = env!("FW_VERSION");
 
-/// How long between checks when the last one was fine. `main.py`'s daily tick.
-const HEALTHY_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
-/// And after one that failed. Also `main.py`'s: a transient network problem
-/// should not cost a day.
-const RETRY_INTERVAL: Duration = Duration::from_secs(60 * 60);
+/// How long between checks, whatever the last one answered.
+///
+/// `main.py` waited a day after a check that worked and this hour only after
+/// one that failed. The day went because of what it costs when the backend
+/// starts serving something the running image cannot read: the fix is already
+/// published, and the unit shows its error screen until a check finds it. The
+/// poll loop asks at once when that screen first goes up
+/// ([`scoreboard_model::poll::Failure::owes_update_check`]), but that reaches
+/// only a breakage that fails every poll and a manifest that answers on the
+/// first try. This is the bound for the rest — a check that landed while the
+/// backend was mid-deploy, one league that stopped decoding while the others
+/// carry on — and it is how long a backend change has to wait before it can
+/// assume the fleet took the release that came before it. Against that, a
+/// check is one request and about a kilobyte.
+const CHECK_INTERVAL: Duration = Duration::from_secs(60 * 60);
 /// Boot traffic settles before the first check, so an update does not compete
 /// with provisioning, the first poll and somebody opening the settings page.
 /// `main.py` waited the same two minutes.
@@ -301,11 +311,7 @@ pub async fn check(cx: Context<'_>, schedule: &mut Schedule) {
     let answer = run(cx).await;
     // Re-arm before answering, so a handler that immediately asks again cannot
     // land between the two and be dropped.
-    schedule.arm(if answer.status == "error" {
-        RETRY_INTERVAL
-    } else {
-        HEALTHY_INTERVAL
-    });
+    schedule.arm(CHECK_INTERVAL);
     // Unless the health gate confirmed while this check was in flight — its
     // `Idle` must win, or the resumed Trial would have no one left to clear it.
     if CONFIRMED_THIS_BOOT.load(Ordering::Relaxed) {
@@ -348,13 +354,13 @@ async fn run(cx: Context<'_>) -> Answer {
 
     // Cheap refusals first, before a socket is opened: a device with updates
     // switched off, or a locally-built image, has no business asking.
-    if !enabled {
-        crate::debug!("ota: checks disabled by configuration");
-        return Answer::of("disabled");
-    }
-    if scoreboard_ota::is_dev_build(VERSION) {
-        crate::debug!("ota: this is a dev build; a check would roll it back");
-        return Answer::of("dev_deploy");
+    if let Some(refusal) = scoreboard_ota::decide::before_asking(enabled, VERSION) {
+        if refusal == Decision::DevBuild {
+            crate::debug!("ota: this is a dev build; a check would roll it back");
+        } else {
+            crate::debug!("ota: checks disabled by configuration");
+        }
+        return Answer::of(refusal.status());
     }
 
     set_state(State::Checking);

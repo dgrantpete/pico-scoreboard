@@ -120,8 +120,8 @@ mod integrated {
             }
             Some(BootState::Revert) => {
                 // The image that failed is the one the record names. Marking it
-                // is what stops the next check downloading it again tomorrow,
-                // and the day after.
+                // is what stops the next check downloading it again, and the
+                // one after that.
                 match crate::storage::load_ota_attempt() {
                     Some(mut record) => {
                         crate::error!(
