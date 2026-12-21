@@ -1,0 +1,24 @@
+[package]
+name = "scoreboard-hardware"
+version = "0.1.0"
+edition = "2024"
+description = "The hardware description: the JSON a unit learns its wiring from, and the checks that turn it into pins the firmware may drive"
+
+[dependencies]
+# Pre-1.0 ecosystem: pinned exactly (SPEC.md §14). `serde` is the one 1.0
+# dependency, so it takes a caret.
+#
+# NO-ALLOC WATCH (SPEC.md §10): the same three crates, at the same versions
+# and features, that `scoreboard-config` reads the stored configuration with.
+# `serde`'s `std` and `alloc` are both off, which is why the `"type"` field of
+# a tagged item is read by this crate's own code and not by serde's derive:
+# see `format`'s module docs.
+heapless = { version = "=0.9.3", features = ["serde"] }
+serde = { version = "1.0", default-features = false, features = ["derive"] }
+serde-json-core = "=0.6.0"
+
+[dev-dependencies]
+# The backend's JSON reader, standing in for the backend: `tests/format.rs`
+# holds it and the device's reader to the same answer on every document.
+# Host-only test tooling, as in `scoreboard-espn`; never shipped.
+serde_json = "1"

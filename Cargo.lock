@@ -2148,6 +2148,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "scoreboard-hardware"
+version = "0.1.0"
+dependencies = [
+ "heapless 0.9.3",
+ "serde",
+ "serde-json-core",
+ "serde_json",
+]
+
+[[package]]
 name = "scoreboard-input"
 version = "0.1.0"
 dependencies = [
