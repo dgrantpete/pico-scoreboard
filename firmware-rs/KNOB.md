@@ -146,9 +146,22 @@ knob.** No backend change. The gesture table for both kinds of unit is in
 - A turn is fetched once, when the knob has rested 300 ms
   (`poll::TURN_SETTLE_MS`). Until then each click moves the board's place
   and the spinner is up. A turn does not refresh the lists.
+- A poll that falls due while the knob is turning waits for the knob to
+  rest, but only until the turn is five seconds old
+  (`poll::TURN_HOLD_MS`, `Course::wake`). After that the board polls on its
+  own clock through the turn, asking for the game it is on at that moment,
+  and the turn is still fetched when it rests. A hand never gets that far;
+  an encoder whose contacts chatter never rests, and without the limit it
+  would stop the polls and the update check for good.
+- A tick whose fetch was held back for a turn that began while it was in
+  flight is no poll: it neither ends a run of failed polls nor adds to one
+  (`poll::Tick::HeldBack`).
 - A turn counts from the game on the panel. The board's place can be a game
   ahead of it, while a rotation's fetch is out or after a fetch that failed,
   and a click counted from there would land one game past the one meant.
+  Once the panel has gone to `no games` there is no such game: the next
+  turn counts from the board's place, and a pin is not sent back to the
+  game that was up before the day emptied (`Course::target`).
 - If the fetch for the game a knob stopped on fails, the choice stands, the
   spinner comes down and the next poll asks again: what a failed skip does,
   and every failed poll. If it answers 404 the game is not on the backend
@@ -224,7 +237,7 @@ been gone for three hours. And when the game on the panel drops out of the
 rotation or leaves the day, the next rotation or skip lands on the
 rotation's first game, where it used to land on its second (BACKLOG 137).
 
-**Evidence.** Host tests: `scoreboard-model` 264 (the slate's order, turns,
+**Evidence.** Host tests: `scoreboard-model` 272 (the slate's order, turns,
 pins and held games; `TurnSettle`; `Pacer`; `Course`, driven tick by tick
 against a stand-in backend, through a rain delay, an outage and the three
 hours; and the error screen coming down, in the store and beside the
@@ -236,7 +249,7 @@ positive turn goes). Two golden screens were
 added, `menu_knob` and `menu_knob_adjusting`, and no existing frame changed.
 The default image, the boot-integrated image and the bench knob image build,
 and clippy is clean on stable and on 1.100.1. The poller's task arena is
-16,992 B, up 120, and a snapshot is 3,776 B, up 8, for the number a menu row
+17,000 B, up 128, and a snapshot is 3,776 B, up 8, for the number a menu row
 can now show. Not covered by any host test: `Board::hear` itself, that the
 firmware makes `Course`'s calls in the order the tests do, and its two
 calls of `Store::lift_error`.

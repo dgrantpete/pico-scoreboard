@@ -142,7 +142,7 @@ use scoreboard_input::menu::{
 };
 use scoreboard_model::poll::{
     self, Answer, Course, Due, FailureTracker, Health, Lists, PollError, SkipKind, SkipVerdict,
-    Target, Turned, Verdict,
+    Target, Tick, Turned, Verdict, Wake,
 };
 use scoreboard_model::prefetch::{Step, WarmIndex};
 use scoreboard_model::slate::{MAX_SOURCES, Settled};
@@ -440,7 +440,11 @@ pub async fn run(
         // polls at exactly the cadence a board that does not warm polls at.
         let deadline = Instant::now() + cadence.poll_interval;
         match outcome {
-            Ok(()) => {
+            // No poll, so neither kind of poll: the failure count, the last
+            // good poll's time and the screen are all as they were. Nor is
+            // there anything to warm for, with a turn waiting on the loop.
+            Ok(Tick::HeldBack) => {}
+            Ok(Tick::Polled) => {
                 if let Some(streak) = poller.failures.record_success() {
                     // ERROR level, as `poller.py:362-365` had it: a recovery is
                     // the line you go looking for after the fact, so it has to
@@ -572,7 +576,7 @@ impl Poller {
     }
 
     /// One tick. `poller.py:394-437`, including the `finally`.
-    async fn tick(&mut self, cadence: &Cadence) -> Result<(), PollError> {
+    async fn tick(&mut self, cadence: &Cadence) -> Result<Tick, PollError> {
         // Before anything commits: a pregame card built without the offset
         // shows no start time, and the first tick is the one most likely to
         // build one.
@@ -594,13 +598,16 @@ impl Poller {
         // Every exit path — success, empty slate, 404, or a failed request —
         // releases the spinner the skip or the rested turn this tick took was
         // holding, so the toast's lifetime is exactly the work it announced.
-        if self.board.course.finish() {
+        let finished = self.board.course.finish();
+        if finished.spinner_down {
             self.board
                 .store
                 .clear_toast_if_sticky(Instant::now().as_millis());
             self.board.publish();
         }
-        result
+        // Whether a tick that did not fail was a poll at all is the course's
+        // to say: it knows if the fetch was held back for a knob.
+        result.map(|()| finished.tick)
     }
 
     /// The tick proper: ask the course what this tick is for, make the
@@ -672,6 +679,9 @@ impl Poller {
                 }
                 Ok(())
             }
+            // Nothing is fetched under a knob that began to turn while this
+            // tick was in flight; its own tick is moments away. The course
+            // reports this one as no poll at all (`Tick::HeldBack`).
             Target::Turning => Ok(()),
             Target::Game(_) => self.poll_current(cadence).await,
         }
@@ -1086,9 +1096,13 @@ impl Board {
     ///   cap a user who walked away would leave the menu on the panel until the
     ///   next poll.
     /// * **A turning knob sets the next tick, and the poll interval waits for
-    ///   it.** The tick is due when the knob has rested ([`Due::At`]), not
+    ///   it, for five seconds.** The tick is due when the knob has rested, not
     ///   before: a poll that came round mid-turn would fetch a game the hand
-    ///   is passing over.
+    ///   is passing over. A knob that does not rest holds the poll back only
+    ///   until its turn is [`poll::TURN_HOLD_MS`] old; then the loop goes
+    ///   round on its poll interval regardless, which is the update check at
+    ///   its top as well as the poll. When to wake is the course's whole
+    ///   decision ([`Course::wake`]), so that it is tested.
     ///
     /// The deadline is passed in rather than derived here because the warmer
     /// runs between the tick and this, and spends part of the same window.
@@ -1102,10 +1116,9 @@ impl Board {
             if self.sources_changed {
                 return;
             }
-            let due = match self.course.due() {
-                Due::Now => return,
-                Due::At(rested_ms) => Instant::from_millis(rested_ms),
-                Due::Later => deadline,
+            let due = match self.course.wake(deadline.as_millis()) {
+                Wake::Now => return,
+                Wake::At(wake_ms) => Instant::from_millis(wake_ms),
             };
             if now >= due {
                 return;

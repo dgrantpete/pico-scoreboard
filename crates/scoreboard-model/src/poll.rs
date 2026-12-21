@@ -810,6 +810,31 @@ impl SkipMachine {
 /// pause a person leaves when they have arrived.
 pub const TURN_SETTLE_MS: Millis = 300;
 
+/// How long a turn that has not stopped may hold a poll back, counted from
+/// its first click.
+///
+/// A poll that falls due while a knob is turning waits for the knob to rest,
+/// so that the board fetches the game the hand stops on and not one it is
+/// passing. That is right for a hand, which stops. It must not be
+/// open-ended: an encoder whose contacts have started to chatter never
+/// rests, and a board that waited for it would stop polling and stop
+/// checking for updates, on a unit that cannot be opened and has only an
+/// update to mend it. Five seconds is longer than a hand keeps a knob moving
+/// without a third of a second's pause (a lap of a full day's games takes
+/// less), so a person never sees a poll cut into a turn. After it the turn
+/// holds nothing back: polls run on their own clock, through it, and it is
+/// fetched whenever it does rest.
+pub const TURN_HOLD_MS: Millis = 5_000;
+
+/// A turn that is waiting for its fetch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Waiting {
+    /// When its first click arrived.
+    began_ms: Millis,
+    /// When its newest did.
+    turned_ms: Millis,
+}
+
 /// A knob's turns, between the hand and the fetch.
 ///
 /// The counterpart of [`SkipMachine`], and different in the two ways a knob is
@@ -822,17 +847,21 @@ pub const TURN_SETTLE_MS: Millis = 300;
 /// tick that fetched the game it stopped on is over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TurnSettle {
-    /// When the newest click arrived, while its fetch is still owed.
-    turned_ms: Option<Millis>,
+    /// The turn whose fetch is still owed.
+    waiting: Option<Waiting>,
     /// A tick is fetching the game the knob stopped on.
     in_flight: bool,
+    /// The tick in flight began with a turn that had outrun
+    /// [`TURN_HOLD_MS`], and polls through it.
+    through: bool,
 }
 
 impl TurnSettle {
     pub const fn new() -> TurnSettle {
         TurnSettle {
-            turned_ms: None,
+            waiting: None,
             in_flight: false,
+            through: false,
         }
     }
 
@@ -841,41 +870,70 @@ impl TurnSettle {
     /// it find the spinner already up.
     pub fn turned(&mut self, now_ms: Millis) -> bool {
         let begins = self.idle();
-        self.turned_ms = Some(now_ms);
+        let began_ms = match self.waiting {
+            Some(waiting) => waiting.began_ms,
+            None => now_ms,
+        };
+        self.waiting = Some(Waiting {
+            began_ms,
+            turned_ms: now_ms,
+        });
         begins
     }
 
-    /// Whether a turn is still waiting for its fetch. While it is, nothing
-    /// else should fetch the game under the knob: the hand may not be done.
+    /// Whether a turn is still waiting for its fetch.
     pub const fn pending(&self) -> bool {
-        self.turned_ms.is_some()
+        self.waiting.is_some()
+    }
+
+    /// Whether a turn is holding back the fetch of the tick in flight. While
+    /// it is, nothing should fetch the game under the knob: the hand may not
+    /// be done. A turn that had outrun [`TURN_HOLD_MS`] when the tick began
+    /// holds nothing.
+    pub const fn holding(&self) -> bool {
+        self.waiting.is_some() && !self.through
     }
 
     /// Whether the knob is at rest with nothing owed: no turn waiting and no
     /// fetch for one in flight. The next click begins a gesture.
     pub const fn idle(&self) -> bool {
-        self.turned_ms.is_none() && !self.in_flight
+        self.waiting.is_none() && !self.in_flight
     }
 
     /// When the knob will have rested long enough, or `None` when no turn is
     /// waiting.
     pub const fn deadline_ms(&self) -> Option<Millis> {
-        match self.turned_ms {
-            Some(turned) => Some(turned + TURN_SETTLE_MS),
+        match self.waiting {
+            Some(waiting) => Some(waiting.turned_ms + TURN_SETTLE_MS),
+            None => None,
+        }
+    }
+
+    /// Until when the turn that is waiting may hold a poll back, or `None`
+    /// when none is. It does not move with the turn's later clicks.
+    pub const fn held_until_ms(&self) -> Option<Millis> {
+        match self.waiting {
+            Some(waiting) => Some(waiting.began_ms + TURN_HOLD_MS),
             None => None,
         }
     }
 
     /// The top of a tick. Returns whether the knob has rested and this tick is
     /// the one that fetches the game it stopped on.
+    ///
+    /// If it has not rested and has been turning for [`TURN_HOLD_MS`], the
+    /// tick is a poll all the same and the turn stays owed its own.
     pub fn begin(&mut self, now_ms: Millis) -> bool {
         let rested = self
             .deadline_ms()
             .is_some_and(|deadline| now_ms >= deadline);
         if rested {
-            self.turned_ms = None;
+            self.waiting = None;
             self.in_flight = true;
         }
+        self.through = self
+            .held_until_ms()
+            .is_some_and(|held_until| now_ms >= held_until);
         rested
     }
 
@@ -883,7 +941,8 @@ impl TurnSettle {
     /// down now: a fetch was in flight, and the knob has not moved again since
     /// it began. If it has, the spinner stays for the fetch that turn is owed.
     pub fn finish(&mut self) -> bool {
-        core::mem::take(&mut self.in_flight) && self.turned_ms.is_none()
+        self.through = false;
+        core::mem::take(&mut self.in_flight) && self.waiting.is_none()
     }
 }
 
@@ -1111,9 +1170,10 @@ pub enum Turned {
 pub enum Target<'a> {
     /// No league lists a game: the `no games` screen.
     NoGames,
-    /// Nothing. A knob is still turning, and fetching now would fetch a game
-    /// the hand is passing over; the tick its rest brings fetches the one it
-    /// stops on.
+    /// Nothing. A knob began to turn while this tick was in flight, and
+    /// fetching now would fetch a game the hand is passing over; the tick its
+    /// rest brings fetches the one it stops on. A tick that ends here was no
+    /// poll ([`Tick::HeldBack`]).
     Turning,
     /// This game's detail.
     Game(Entry<'a>),
@@ -1149,6 +1209,42 @@ pub enum Due {
     Later,
 }
 
+/// When the loop ticks next, if it hears nothing more: [`Course::wake`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wake {
+    /// As soon as it can.
+    Now,
+    /// At this time.
+    At(Millis),
+}
+
+/// What a tick that did not fail amounted to, for the count of failed polls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tick {
+    /// A poll: the tick asked for what the board wanted. The failure streak
+    /// ends here.
+    Polled,
+    /// No poll. A knob began to turn while the tick was in flight, and the
+    /// game it was about to fetch was left for the turn's own tick
+    /// ([`Target::Turning`]). It says nothing about the backend either way,
+    /// so the count of failed polls stays where it was: counted as a success
+    /// it would end an outage that has not ended, start the error screen's
+    /// minutes again from nothing and let the same outage ask for a second
+    /// update check.
+    HeldBack,
+}
+
+/// How a tick ended, as far as the course can say: [`Course::finish`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Finished {
+    /// The spinner comes down: a skip or a rested turn owned it for exactly
+    /// this tick.
+    pub spinner_down: bool,
+    /// What the tick amounted to, if nothing in it failed. A tick that
+    /// failed is a failed poll whatever this says.
+    pub tick: Tick,
+}
+
 /// The board's course through the day: the game it is on, the game a person
 /// has sent it to, and what each tick does about the difference.
 ///
@@ -1177,13 +1273,18 @@ pub struct Course {
     skips: SkipMachine,
     turns: TurnSettle,
     pacer: Pacer,
-    /// The game on the panel: the last one committed. `None` until the first
-    /// commit, and again after a change of leagues.
+    /// The game on the panel: the last one committed, for as long as the
+    /// panel is still a game's. `None` until the first commit, after a change
+    /// of leagues, and from the moment the panel goes to `no games`
+    /// ([`Course::target`]).
     shown: Option<(u8, Text<GAME_ID>)>,
     /// Since when the pinned game has been absent: in no list, and its detail
     /// not found. `None` while the board is on a game that is there. The pin
     /// is released when this is [`PIN_ABSENCE_MS`] old.
     absent_since: Option<Millis>,
+    /// The tick in flight was told [`Target::Turning`]: its fetch was held
+    /// back for a knob.
+    held_back: bool,
 }
 
 impl Default for Course {
@@ -1201,6 +1302,7 @@ impl Course {
             pacer: Pacer::new(),
             shown: None,
             absent_since: None,
+            held_back: false,
         }
     }
 
@@ -1285,11 +1387,33 @@ impl Course {
         }
     }
 
+    /// When the loop ticks next if it hears nothing more, given when its next
+    /// poll falls due.
+    ///
+    /// A turning knob sets the tick, and the poll waits for it: the tick
+    /// comes when the knob has rested, early if that is before the poll, and
+    /// late if the poll falls due mid-turn, because a poll then would fetch a
+    /// game the hand is passing over. Late has a limit. A turn holds a poll
+    /// back until it is [`TURN_HOLD_MS`] old and no longer, so a knob that
+    /// never rests cannot stop the board polling, or stop the update check
+    /// that runs at the top of every pass of the loop.
+    pub fn wake(&self, poll_ms: Millis) -> Wake {
+        match self.due() {
+            Due::Now => Wake::Now,
+            Due::Later => Wake::At(poll_ms),
+            Due::At(rested_ms) => {
+                let held_until_ms = self.turns.held_until_ms().unwrap_or(rested_ms);
+                Wake::At(rested_ms.min(poll_ms.max(held_until_ms)))
+            }
+        }
+    }
+
     // -- One tick -----------------------------------------------------------
 
     /// The top of a tick: take whatever a person has asked for, and say what
     /// this tick does about it.
     pub fn begin(&mut self, now_ms: Millis, rotation_ms: Millis) -> Plan {
+        self.held_back = false;
         let skip = self.skips.consume();
         let jump = self.turns.begin(now_ms);
         let plan = self
@@ -1384,10 +1508,25 @@ impl Course {
     }
 
     /// What this tick fetches.
-    pub fn target(&self) -> Target<'_> {
+    ///
+    /// [`Target::NoGames`] is an order as well as an answer: whoever is told
+    /// it puts the `no games` screen up. So this is where the course stops
+    /// counting any game as the one on the panel. A game last committed
+    /// before the day emptied is not a game a person is looking at, and
+    /// neither a pin nor a turn may be sent back to it.
+    ///
+    /// [`Target::Turning`] is for a turn that began while this tick was in
+    /// flight, or moments before it. A tick that began with a turn already
+    /// [`TURN_HOLD_MS`] old polls the game the board is on at this moment,
+    /// turn or no turn.
+    pub fn target(&mut self) -> Target<'_> {
+        if self.slate.current().is_none() {
+            self.shown = None;
+        }
+        self.held_back = self.slate.current().is_some() && self.turns.holding();
         match self.slate.current() {
             None => Target::NoGames,
-            Some(_) if self.turns.pending() => Target::Turning,
+            Some(_) if self.held_back => Target::Turning,
             Some(entry) => Target::Game(entry),
         }
     }
@@ -1458,13 +1597,20 @@ impl Course {
         self.shown = Some((source, shown));
     }
 
-    /// The tick is over, however it ended. Returns whether the spinner comes
-    /// down: a skip or a rested turn owned it for exactly this tick.
-    pub fn finish(&mut self) -> bool {
+    /// The tick is over, however it ended.
+    pub fn finish(&mut self) -> Finished {
         // Both are asked, never one or the other: each has an in-flight mark
         // to clear.
         let skipped = self.skips.finish();
         let jumped = self.turns.finish();
-        skipped || jumped
+        let tick = if core::mem::take(&mut self.held_back) {
+            Tick::HeldBack
+        } else {
+            Tick::Polled
+        };
+        Finished {
+            spinner_down: skipped || jumped,
+            tick,
+        }
     }
 }

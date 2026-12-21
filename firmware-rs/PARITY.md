@@ -1329,7 +1329,16 @@ meant one thing on every board: a bias on the room, measured or assumed.
   that answers 404 sends the pin back to the game on the panel, which is
   polled again from the next poll: a pin does not stay on a game the panel
   has never shown (`Course::answered`), whether a turn, a skip or a press
-  put it there.
+  put it there. The panel's game is forgotten when the panel goes to
+  `no games` (`Course::target`), so nothing is sent back to a game from
+  before the day emptied.
+* **A knob that does not rest cannot stop the polls.** A poll that falls due
+  mid-turn waits for the knob to rest, until the turn is five seconds old
+  (`poll::TURN_HOLD_MS`); after that the loop goes round on its poll
+  interval through the turn, and with it the update check at its top. When
+  the loop wakes is the course's decision (`Course::wake`). A tick whose
+  fetch was left for a turn that began while it was in flight counts as
+  neither a poll that worked nor one that failed (`poll::Tick`).
 * **Every wait on the network listens.** The poll loop's state is split into
   what a request borrows and the board a command changes, so a press or a
   turn is applied while a request is out (`poller::Board::hear`). There is

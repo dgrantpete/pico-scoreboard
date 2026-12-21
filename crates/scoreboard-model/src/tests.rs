@@ -3973,7 +3973,8 @@ fn the_snapshot_stays_inside_its_budget_line() {
 use crate::poll::{
     self, Answer, Course, DETAIL_LINE_CHARS, Due, ErrorScreen, FailureTracker, Friendly,
     MAX_FAILURES, PIN_ABSENCE_MS, PINNED_LIST_REFRESH_MS, Pacer, Plan, PollError, SkipKind,
-    SkipMachine, SkipVerdict, TURN_SETTLE_MS, Target, Transport, TurnSettle, Turned, Verdict,
+    SkipMachine, SkipVerdict, TURN_HOLD_MS, TURN_SETTLE_MS, Target, Tick, Transport, TurnSettle,
+    Turned, Verdict, Wake,
 };
 
 fn error_lines(screen: &ErrorScreen) -> Vec<String> {
@@ -4437,6 +4438,48 @@ fn a_tick_that_fetched_for_no_turn_owes_the_spinner_nothing() {
     assert!(turns.pending());
 }
 
+#[test]
+fn a_turn_holds_a_ticks_fetch_back_until_it_is_five_seconds_old_and_no_longer() {
+    let mut turns = TurnSettle::new();
+    assert_eq!(turns.held_until_ms(), None);
+    assert!(!turns.holding());
+
+    // A knob that does not rest: a click every 200 ms.
+    let began = 1_000;
+    let mut now = began;
+    while now < began + TURN_HOLD_MS {
+        turns.turned(now);
+        assert_eq!(
+            turns.held_until_ms(),
+            Some(began + TURN_HOLD_MS),
+            "counted from the first click, whatever follows it"
+        );
+        // A tick that comes round meanwhile is not this turn's fetch, and
+        // fetches nothing else either.
+        assert!(!turns.begin(now + 100));
+        assert!(turns.holding(), "at {now} ms");
+        assert!(!turns.finish());
+        now += 200;
+    }
+
+    // Five seconds on it is still turning, and holds nothing back.
+    turns.turned(now);
+    assert!(!turns.begin(now + 100), "it has not rested");
+    assert!(!turns.holding());
+    assert!(turns.pending(), "and is still owed a fetch of its own");
+    assert!(!turns.finish(), "so the spinner stays");
+
+    // When it does rest, that fetch is its own.
+    assert!(turns.begin(now + TURN_SETTLE_MS));
+    assert!(turns.finish());
+
+    // The next turn has five seconds of its own.
+    assert!(turns.turned(20_000));
+    assert_eq!(turns.held_until_ms(), Some(20_000 + TURN_HOLD_MS));
+    assert!(!turns.begin(20_100));
+    assert!(turns.holding());
+}
+
 // -- What a tick does before it polls -------------------------------------
 
 /// The shipped rotation period.
@@ -4696,6 +4739,18 @@ struct Ticked {
     failed: bool,
     /// The spinner came down at its end.
     spinner_down: bool,
+    /// What the tick amounted to, if it did not fail.
+    tick: Tick,
+}
+
+impl Ticked {
+    /// `Poller::tick`'s last act, on every way out.
+    fn end(mut self, course: &mut Course) -> Ticked {
+        let finished = course.finish();
+        self.spinner_down = finished.spinner_down;
+        self.tick = finished.tick;
+        self
+    }
 }
 
 impl Backend {
@@ -4741,6 +4796,7 @@ impl Backend {
             committed: None,
             failed: false,
             spinner_down: false,
+            tick: Tick::Polled,
         };
         if plan.lists().is_some() {
             self.list_passes += 1;
@@ -4759,13 +4815,11 @@ impl Backend {
             ticked.settled = course.listed(plan, self.lists_up, now_ms);
             if ticked.settled.is_none() {
                 ticked.failed = true;
-                ticked.spinner_down = course.finish();
-                return ticked;
+                return ticked.end(course);
             }
         }
         let Target::Game(entry) = course.target() else {
-            ticked.spinner_down = course.finish();
-            return ticked;
+            return ticked.end(course);
         };
         let (source, id) = (entry.source, entry.id.to_string());
         self.asked.push(id.clone());
@@ -4773,8 +4827,7 @@ impl Backend {
         during_detail(course);
         if !self.details_up {
             ticked.failed = true;
-            ticked.spinner_down = course.finish();
-            return ticked;
+            return ticked.end(course);
         }
         let answer = if self.gone.contains(&id.as_str()) {
             Answer::Gone
@@ -4785,8 +4838,7 @@ impl Backend {
             course.committed(source, &id);
             ticked.committed = Some(id);
         }
-        ticked.spinner_down = course.finish();
-        ticked
+        ticked.end(course)
     }
 }
 
@@ -5676,6 +5728,75 @@ fn a_knob_turned_onto_a_game_that_proves_absent_goes_back_to_the_game_on_the_pan
 }
 
 #[test]
+fn a_pin_does_not_go_back_to_a_game_the_panel_stopped_showing() {
+    let mut backend = Backend::new();
+    let mut course = under_way(&mut backend);
+
+    // The day empties. The panel goes to `no games`, and m-live, the last
+    // game committed, is on it no longer.
+    backend.lists = [vec![], vec![], vec![]];
+    backend.gone.push("m-live");
+    let ticked = backend.tick(&mut course, ROTATION_MS);
+    assert_eq!(ticked.plan, Plan::Rotate);
+    assert_eq!(ticked.asked, None);
+    assert!(course.slate().is_empty());
+
+    // Someone presses the pin on the empty board. Then a game is listed, and
+    // the first request for its detail answers 404.
+    assert!(course.toggle_pin());
+    backend.lists[0] = vec![(GameState::Live, "t")];
+    backend.gone.push("t");
+    let mut now = ROTATION_MS;
+    let ticked = loop {
+        now += POLL_MS;
+        let ticked = backend.tick(&mut course, now);
+        if ticked.asked.is_some() {
+            break ticked;
+        }
+    };
+    assert_eq!(ticked.asked.as_deref(), Some("t"));
+    assert_eq!(ticked.committed, None);
+
+    // There is no game on the panel for the pin to go back to. It stays on
+    // the game that is listed, and holds nothing.
+    assert_eq!(on_board(&course), "t");
+    assert!(course.slate().locked());
+    assert!(!course.slate().held());
+
+    // So the next poll, which finds the game, puts it on the panel.
+    backend.gone.retain(|game| *game != "t");
+    let ticked = backend.tick(&mut course, now + POLL_MS);
+    assert_eq!(ticked.asked.as_deref(), Some("t"));
+    assert_eq!(ticked.committed.as_deref(), Some("t"));
+}
+
+#[test]
+fn a_turn_after_no_games_counts_from_the_boards_place_and_not_the_game_before_them() {
+    let mut backend = Backend::new();
+    let mut course = under_way(&mut backend);
+    let (jumped, ticked) = turn_and_rest(&mut course, &mut backend, 3, 1_000);
+    assert_eq!(ticked.committed.as_deref(), Some("m-final"));
+    assert!(!course.toggle_pin());
+
+    // `No games`, and then the same day again with nothing fetched yet: the
+    // board is at the top of it, and the panel shows no game.
+    let day = core::mem::take(&mut backend.lists);
+    let emptied = jumped + ROTATION_MS;
+    backend.tick(&mut course, emptied);
+    assert!(course.slate().is_empty());
+    backend.lists = day;
+    backend.details_up = false;
+    let ticked = backend.tick(&mut course, emptied + ROTATION_MS);
+    assert!(ticked.failed);
+    assert_eq!(on_board(&course), "m-live");
+
+    // One click on is the second game of the day. Counted from m-final, the
+    // last game that was on the panel, it would be the first.
+    assert_eq!(course.turn(1, emptied + ROTATION_MS + 1_000), Turned::Began);
+    assert_eq!(on_board(&course), "n-live");
+}
+
+#[test]
 fn a_skip_that_moves_a_pinned_board_onto_a_game_that_is_gone_puts_it_back() {
     let mut backend = Backend::new();
     let mut course = under_way(&mut backend);
@@ -5947,7 +6068,18 @@ impl Panel {
     }
 
     fn tick(&mut self, backend: &mut Backend, course: &mut Course, now_ms: Millis) -> Ticked {
-        let ticked = backend.tick(course, now_ms);
+        self.tick_hearing(backend, course, now_ms, |_| {}, |_| {})
+    }
+
+    fn tick_hearing(
+        &mut self,
+        backend: &mut Backend,
+        course: &mut Course,
+        now_ms: Millis,
+        during_lists: impl FnOnce(&mut Course),
+        during_detail: impl FnOnce(&mut Course),
+    ) -> Ticked {
+        let ticked = backend.tick_hearing(course, now_ms, during_lists, during_detail);
         if let Some(id) = ticked.committed.as_deref() {
             let game = mlb_free_pregame(id, 1_721_260_000);
             self.store
@@ -5962,7 +6094,7 @@ impl Panel {
             if let Some(screen) = failure.screen {
                 screen.commit(&mut self.store);
             }
-        } else {
+        } else if ticked.tick == Tick::Polled {
             self.failures.record_success();
         }
         ticked
@@ -6094,22 +6226,282 @@ fn an_outage_on_a_board_that_is_holding_nothing_ends_with_the_next_games_commit(
 }
 
 #[test]
-fn a_tick_that_asks_the_backend_nothing_leaves_the_error_screen_up() {
+fn a_tick_whose_fetch_was_held_back_for_the_knob_leaves_the_count_of_failed_polls_alone() {
     let mut backend = Backend::new();
     let mut course = Course::new();
     course.set_sources(&sources());
     let mut panel = Panel::new();
     panel.tick(&mut backend, &mut course, 0);
-    let now = panel.outage(&mut backend, &mut course, 0, MAX_FAILURES, "m-live");
-
-    // The poll falls due while the knob is still turning: nothing is asked,
-    // so nothing has been learned about the backend.
+    let streak = MAX_FAILURES + 2;
+    let now = panel.outage(&mut backend, &mut course, 0, streak, "m-live");
+    assert_eq!(panel.checks_owed, 1);
     backend.lists_up = false;
     backend.details_up = false;
-    assert_eq!(course.turn(1, now + POLL_MS - 100), Turned::Began);
-    let ticked = panel.tick(&mut backend, &mut course, now + POLL_MS);
+
+    // The next poll's tick is on its clock sync when the knob is turned. By
+    // the time it comes to its fetch a turn is under way, and the fetch is
+    // left for the turn: the tick has asked the backend nothing.
+    let poll = now + POLL_MS;
+    assert_eq!(course.turn(1, poll), Turned::Began);
+    let ticked = panel.tick(&mut backend, &mut course, poll + 20);
     assert_eq!(ticked.asked, None);
+    assert_eq!(ticked.tick, Tick::HeldBack);
+    assert!(!ticked.failed);
+    assert_eq!(
+        panel.failures.streak(),
+        streak,
+        "neither a poll that worked nor one that failed"
+    );
     assert_eq!(panel.store.mode(), Mode::Error);
+
+    // The knob rests, and its own tick fails as every poll of this outage
+    // has. The outage goes on as one outage: the streak counts on, the
+    // screen's minutes are still counted from its first failed poll, and it
+    // owes no second update check.
+    let mut now = poll + TURN_SETTLE_MS;
+    let ticked = panel.tick(&mut backend, &mut course, now);
+    assert_eq!(ticked.plan, Plan::Jump);
+    assert!(ticked.failed);
+    assert_eq!(panel.failures.streak(), streak + 1);
+    for _ in 0..MAX_FAILURES {
+        now += POLL_MS;
+        assert!(panel.tick(&mut backend, &mut course, now).failed);
+    }
+    assert_eq!(panel.failures.streak(), streak + 1 + MAX_FAILURES);
+    let first_failure = POLL_MS;
+    let minutes = (now - first_failure) / 60_000;
+    assert_eq!(
+        panel
+            .store
+            .snapshot()
+            .error
+            .lines
+            .last()
+            .map(|line| line.as_str()),
+        Some(format!("failing for {minutes}m").as_str())
+    );
+    assert_eq!(panel.checks_owed, 1);
+}
+
+#[test]
+fn a_click_during_a_pinned_boards_failed_list_pass_does_not_end_an_outage() {
+    let mut backend = Backend::new();
+    let mut course = Course::new();
+    course.set_sources(&sources());
+    let mut panel = Panel::new();
+    panel.tick(&mut backend, &mut course, 0);
+    assert_eq!(course.turn(1, 1_000), Turned::Began);
+    let pinned = 1_000 + TURN_SETTLE_MS;
+    panel.tick(&mut backend, &mut course, pinned);
+    assert_eq!(panel.shows(), (Mode::Pregame, "n-live"));
+
+    // An outage, up to the poll before the pinned board's own look at its
+    // lists.
+    let polls = ((PINNED_LIST_REFRESH_MS - pinned) / POLL_MS) as u32;
+    let now = panel.outage(&mut backend, &mut course, pinned, polls, "n-live");
+    backend.lists_up = false;
+    backend.details_up = false;
+
+    // That look gets no list at all, which for a pinned board is not the end
+    // of the tick: its game is polled all the same. But the knob is turned
+    // while the lists are out, so the game is not polled either.
+    let now = now + POLL_MS;
+    let ticked = panel.tick_hearing(
+        &mut backend,
+        &mut course,
+        now,
+        |course| {
+            assert_eq!(course.turn(1, now), Turned::Began);
+        },
+        |_| {},
+    );
+    assert_eq!(ticked.plan, Plan::Refresh);
+    assert_eq!(ticked.asked, None);
+    assert_eq!(ticked.tick, Tick::HeldBack);
+    assert!(!ticked.failed);
+    assert_eq!(panel.failures.streak(), polls);
+    assert_eq!(panel.store.mode(), Mode::Error);
+}
+
+// -- A knob that does not rest -----------------------------------------------
+
+/// The firmware's loop, as far as the course decides it: a tick whenever
+/// [`Course::wake`] says so, as `Board::sleep_until` asks it, with the next
+/// poll due one interval after each tick. `knob` is asked every 10 ms for the
+/// clicks that arrive then. Returns each tick and when it began.
+fn run_loop(
+    course: &mut Course,
+    backend: &mut Backend,
+    poll_ms: &mut Millis,
+    from: Millis,
+    until: Millis,
+    mut knob: impl FnMut(Millis) -> i32,
+) -> Vec<(Millis, Ticked)> {
+    let mut ticks = Vec::new();
+    let mut now = from;
+    while now < until {
+        match knob(now) {
+            0 => {}
+            clicks => {
+                course.turn(clicks, now);
+            }
+        }
+        let due = match course.wake(*poll_ms) {
+            Wake::Now => true,
+            Wake::At(at_ms) => now >= at_ms,
+        };
+        if due {
+            ticks.push((now, backend.tick(course, now)));
+            *poll_ms = now + POLL_MS;
+        }
+        now += 10;
+    }
+    ticks
+}
+
+/// One click on and one click back by turns, every 100 ms: contacts that
+/// have started to chatter.
+fn chatter(now_ms: Millis) -> i32 {
+    match now_ms % 200 {
+        0 => 1,
+        100 => -1,
+        _ => 0,
+    }
+}
+
+#[test]
+fn the_loop_wakes_for_its_poll_for_a_skip_and_for_a_knob_at_rest() {
+    let mut backend = Backend::new();
+    let mut course = under_way(&mut backend);
+    assert_eq!(course.wake(POLL_MS), Wake::At(POLL_MS), "nothing heard");
+
+    course.turn(1, 10_000);
+    assert_eq!(
+        course.wake(POLL_MS),
+        Wake::At(10_000 + TURN_SETTLE_MS),
+        "a turn brings the tick forward to its rest"
+    );
+    backend.tick(&mut course, 10_000 + TURN_SETTLE_MS);
+
+    assert_eq!(course.skip(SkipKind::Game), SkipVerdict::Armed);
+    assert_eq!(course.wake(60_000), Wake::Now);
+}
+
+#[test]
+fn a_hands_turn_still_puts_a_poll_off_until_the_knob_rests() {
+    let mut backend = Backend::new();
+    let mut course = under_way(&mut backend);
+    let mut poll_ms = POLL_MS;
+
+    // Two seconds of turning, a click every 150 ms, begun a second before
+    // the poll falls due.
+    let began = POLL_MS - 1_000;
+    let last_click = began + 1_950;
+    let ticks = run_loop(
+        &mut course,
+        &mut backend,
+        &mut poll_ms,
+        10,
+        POLL_MS + 20_000,
+        |now| i32::from(now >= began && now <= last_click && (now - began).is_multiple_of(150)),
+    );
+
+    // One tick: the knob's own, when it rested, and not the poll in the
+    // middle of the turn, which would have fetched a game being passed over.
+    assert_eq!(ticks.len(), 1);
+    let (at, ticked) = &ticks[0];
+    assert_eq!(*at, last_click + TURN_SETTLE_MS);
+    assert_eq!(ticked.plan, Plan::Jump);
+    assert!(ticked.committed.is_some());
+    assert!(ticked.spinner_down);
+    assert_eq!(
+        poll_ms,
+        at + POLL_MS,
+        "and the poll interval runs from there"
+    );
+}
+
+#[test]
+fn a_knob_that_never_rests_does_not_stop_the_board_polling() {
+    let mut backend = Backend::new();
+    let mut course = under_way(&mut backend);
+    let mut poll_ms = POLL_MS;
+
+    // It starts two seconds before a poll falls due and goes on for ten
+    // minutes without a third of a second's pause.
+    let began = POLL_MS - 2_000;
+    let stopped = began + 600_000;
+    let ticks = run_loop(
+        &mut course,
+        &mut backend,
+        &mut poll_ms,
+        10,
+        stopped,
+        |now| if now >= began { chatter(now) } else { 0 },
+    );
+
+    // The first poll waits for the turn's five seconds to be up, which puts
+    // it three seconds late. After that the turn holds nothing: a poll every
+    // interval, each one asking for the game the board is on at that moment.
+    let times: Vec<Millis> = ticks.iter().map(|(at, _)| *at).collect();
+    assert_eq!(times[0], began + TURN_HOLD_MS);
+    assert!(
+        times.windows(2).all(|pair| pair[1] - pair[0] == POLL_MS),
+        "{times:?}"
+    );
+    assert_eq!(times.len(), 20, "ten minutes of polls");
+    for (at, ticked) in &ticks {
+        assert!(ticked.asked.is_some(), "nothing asked at {at} ms");
+        assert_eq!(ticked.tick, Tick::Polled);
+        assert!(!ticked.failed);
+        assert_ne!(ticked.plan, Plan::Jump, "the knob has not rested");
+        assert!(!ticked.spinner_down, "and its turn is still owed a fetch");
+    }
+    assert!(
+        ticks.iter().any(|(_, ticked)| ticked.committed.is_some()),
+        "and what is found reaches the panel"
+    );
+
+    // It stops. The turn settles as any turn does: one fetch of the game it
+    // stopped on, and the spinner comes down.
+    let ticks = run_loop(
+        &mut course,
+        &mut backend,
+        &mut poll_ms,
+        stopped,
+        stopped + 1_000,
+        |_| 0,
+    );
+    assert_eq!(ticks.len(), 1);
+    let (at, ticked) = &ticks[0];
+    assert_eq!(
+        *at,
+        stopped - 100 + TURN_SETTLE_MS,
+        "300 ms after the last click"
+    );
+    assert_eq!(ticked.plan, Plan::Jump);
+    assert_eq!(ticked.committed.as_deref(), Some(on_board(&course)));
+    assert!(ticked.spinner_down);
+}
+
+#[test]
+fn a_tick_that_begins_with_a_young_turn_under_way_leaves_its_fetch_to_the_turn() {
+    let mut backend = Backend::new();
+    let mut course = under_way(&mut backend);
+
+    // The poll's tick is on its clock sync when the knob is turned: by the
+    // time it would fetch, a turn is 20 ms old.
+    assert_eq!(course.turn(1, POLL_MS), Turned::Began);
+    let ticked = backend.tick(&mut course, POLL_MS + 20);
+    assert_eq!(ticked.plan, Plan::Poll);
+    assert_eq!(ticked.asked, None, "nothing is fetched under a moving knob");
+    assert_eq!(ticked.tick, Tick::HeldBack);
+    assert!(!ticked.spinner_down);
+
+    let ticked = backend.tick(&mut course, POLL_MS + TURN_SETTLE_MS);
+    assert_eq!(ticked.plan, Plan::Jump);
+    assert_eq!(ticked.tick, Tick::Polled);
+    assert_eq!(ticked.committed.as_deref(), Some("n-live"));
 }
 
 #[test]

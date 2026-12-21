@@ -1519,3 +1519,64 @@ reviewed change.
     a board says it by which channel it calls `a` and which `b` (to be
     proven on the bench: that the swap reverses the count and does nothing
     else), or the encoder gets a member for it in a new format version.
+141. **A pinned game whose detail comes and goes gets a list pass every
+    second poll (review, 2026-12-21; needs a backend that flaps).** A 404
+    for the pinned game brings the pinned board's next look at its lists
+    forward, once for each absence (`poll::Pacer::game_gone`), and a detail
+    that is found ends the absence (`game_found`). A game that answers 404,
+    found, 404, found is a new absence every second poll, so the lists are
+    fetched every second poll in place of every five minutes: one request
+    per league each time. Nothing does this today; a backend that drops a
+    game on alternate reads would. Give the early look a floor of its own,
+    so that it comes at most once in some span however often the absence
+    starts over.
+142. **A pinned board with no games never shows the error screen (review,
+    2026-12-21).** A pinned board's own look at its lists does not end the
+    tick when every list fails, so that its game is polled all the same
+    (`poll::Course::listed`, the `Refresh` plan). With no game there is
+    nothing to poll either: the tick ends at `no games`
+    (`Poller::tick_inner`) and counts as a poll that worked. Through an
+    outage of any length such a board fails no poll, so the failure streak
+    stays at nothing, the panel goes on saying `no games`, and the update
+    check an error screen owes is never asked for. An unpinned board is not
+    affected: its failed list pass fails the tick, and the pass stays due.
+    A board gets here by a press of the pin with no game on it, or by a
+    change of leagues while pinned (BACKLOG 136). A pinned board with no
+    game should take a failed pass as an unpinned one does.
+143. **The model tests' stand-in for the firmware treats a list that will
+    not decode differently from the firmware (review, 2026-12-21).** In
+    `Poller::refresh_lists` a list that does not decode is a failed source,
+    and a pass in which every source failed is a failed pass. The tests'
+    driver (`Backend::tick_hearing` in `crates/scoreboard-model/src/tests.rs`,
+    its `garbled` league) empties that league and still reports the pass as
+    fetched. With two leagues and one of them sound the two agree. With one
+    league configured they do not: the firmware's pass has failed, a failed
+    pass releases no pin (`Course::listed`), and so the release after three
+    hours that `a_list_that_does_not_decode_and_a_detail_that_is_gone_run_the_same_clock`
+    shows does not happen on such a board, which holds its game for as long
+    as the list will not decode and the detail answers 404. Make the driver
+    count sources as the firmware does, and then decide whether three hours
+    of a list that will not decode should release a pin on a board with one
+    league.
+144. **An update whose download fails during a hold leaves its progress bar
+    up, or the error screen over it, for as long as the hold lasts (review,
+    2026-12-21).** The bar is taken down by the next game committed, which
+    on most boards is the tick that follows the check. A pin holding an
+    absent game commits nothing: its polls answer 404. The 404
+    takes down an error screen only when a game's screen is under it
+    (`Store::lift_error`, `Mode::is_game`), and a progress bar is not one,
+    so neither the bar nor an error screen that went up over the bar is
+    lifted. The game's last screen is still in the store. Remember the
+    game screen an update's bar goes up over as the error screen's is
+    remembered, and put it back when the download has failed.
+145. **Two gaps in the model tests (review, 2026-12-21).** (a) The tests'
+    driver has a place for input while the lists are out and while the
+    detail is out, and none between `Course::answered` and `Course::on`,
+    which in the firmware is while the two crests are fetched. So `on`
+    answering `false`, a board moved off its game during the crest fetches,
+    is never run by a test; it needs a third slot in
+    `Backend::tick_hearing`. (b) `every_mode_is_a_games_screen_or_the_boards_own`
+    restates `Mode::is_game` arm for arm and would pass for any body copied
+    into it. The match in `is_game` is already exhaustive, which is the
+    protection that matters; replace the test with one that shows what the
+    answer is for, or drop it.
