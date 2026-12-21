@@ -465,7 +465,14 @@ async fn catch_all<State, R: io::Read, W: picoserve::response::ResponseWriter<Er
     request: picoserve::request::Request<'_, R>,
     response_writer: W,
 ) -> Result<ResponseSent, W::Error> {
-    let host = picoserve::from_request_parts!(state, request, response_writer, HostCheck);
+    // Called directly rather than through `picoserve::from_request_parts!`:
+    // the macro's other arm turns a rejection into a response, `HostCheck`
+    // cannot reject, and rustc 1.100 refuses the arm as unreachable code.
+    let Ok(host) = <HostCheck as picoserve::extract::FromRequestParts<State>>::from_request_parts(
+        state,
+        &request.parts,
+    )
+    .await;
 
     let connection = request.body_connection.finalize().await?;
     match host.redirect() {
