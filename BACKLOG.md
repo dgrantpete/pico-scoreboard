@@ -1388,3 +1388,134 @@ reviewed change.
     against the newest play's `wallclock`. Check hockey's and football's
     flash sources for the same shape first, since the rule should be one
     rule. The decision is the owner's.
+131. **`POST /api/check-update` can answer with the previous check's result
+    (found 2026-12-20, releasing 2026.12.21-9c34c54).** `ota::check` signals
+    `ANSWERED` at the end of every check, scheduled ones included, and
+    nothing clears it. The handler in `http/routes.rs` calls
+    `request_check()` and then `wait_for_answer()`, which returns at once
+    with whatever the last check left behind, so the settings page's button
+    reports an earlier answer while the check it asked for has not yet run.
+    Checks are hourly since that release, so a stale answer is nearly always
+    waiting; it reads right only because the answer is usually still
+    "current", and it is wrong exactly when it matters, just after a
+    publish. Clear `ANSWERED` before asking, or signal it only for a check
+    somebody requested, and mind the `REQUESTED.reset()` ordering `check`
+    already documents. Read in the code, not reproduced on a device.
+132. **`panic-probe` reads as an unused dependency in release builds (found
+    2026-12-20).** cargo 1.100 warns `unused dependency` on
+    `firmware-rs/app/Cargo.toml`, because `main.rs` names the crate only
+    under `#[cfg(debug_assertions)]`. It is a warning in CI's app clippy
+    steps, not an error, and CI's `-D warnings` does not reach cargo's own
+    lints today. Either scope the dependency to the builds that use it or
+    tell cargo why it stays, before a later cargo makes the lint louder.
+133. **FIXED in the working tree 2026-12-20, uncommitted and unreleased — a
+    locked board never refreshed its games lists.** `Poller::tick_inner`
+    refreshed the lists on the first tick, on a skip, and when the rotation
+    was due *and the slate was not locked*. A board locked on one game
+    therefore kept the list it had when it was locked: games that started or
+    finished went unnoticed, and (traced in the code, not reproduced) when
+    its own game left the day's scoreboard the detail answered 404 and the
+    last screen stayed up. The knob pins on every turn, so this stopped being
+    a corner case with it. Fix: the lists have a clock of their own
+    (`scoreboard_model::poll::Pacer`, host-tested). A pinned board refreshes
+    them every five minutes, and on its next tick when its game's detail
+    answers 404. A pin holds its game when it drops out of the rotation
+    because another game started, and (owner, 2026-12-21) when no list names
+    it at all, which is a rain delay as well as a day that has rolled over:
+    the last screen stays, the game is still polled, and the pin is released
+    when the game has been absent for three hours without a break
+    (`poll::PIN_ABSENCE_MS`). Two-button units get the same fix: the lock is
+    the same lock. Not yet run on a device.
+134. **An update check during an unconfirmed trial spends an install attempt
+    (found 2026-12-20 by reading, not reproduced).** A check that lands
+    while the running image has not yet earned `mark_booted` and finds a
+    different version writes the attempt record before the download, as
+    designed, and embassy-boot then refuses the DFU write because the state
+    is not `Boot`. The attempt is counted against a version that was never
+    given a chance. With hourly checks and the check a new error screen
+    asks for, a trial that is slow to confirm meets this more often than it
+    did on a daily cadence. Refuse to start an install while
+    `needs_confirm()` is true, before the record is written.
+135. **Outage checks can use up a version's three attempts in minutes
+    (2026-12-20, a consequence of 2026.12.21-9c34c54).** The check that a
+    new error screen asks for runs once per outage, and an outage ends at
+    the first poll that works. On a link that flaps (five failed polls, one
+    good, five failed) each cycle is a new outage and a new check, and if
+    an update is on offer and its download fails each time, the attempt
+    record reaches its limit in a few cycles and blocks that version until
+    the next publish. The same three failures took three hours before.
+    Related and harmless: when the fifth failed poll lands on a scheduled
+    check, the two run back to back in one pass of the loop (seen on the
+    bench, 2026-12-20). A minimum spacing between checks that count as
+    attempts would cover both.
+136. **A pin does not survive a change of leagues (found 2026-12-20, building
+    the knob's behaviour; older than it).** Switching a league on or off, from
+    the menu or the settings page, installs a new source list, and
+    `Slate::set_sources` drops every cached game along with the memory of
+    which one was on screen. The lock is kept on purpose, so after the
+    refresh a pinned board is pinned to the first game of the new list and
+    not to the game it was pinned to, even when that game's league is still
+    on. A knob unit is pinned most of the time, so its owner will meet this
+    whenever they change leagues. Carry the game across the change by league
+    key and id, and release the pin only if its league was the one switched
+    off.
+137. **FIXED in the working tree 2026-12-20, uncommitted and unreleased — the
+    rotation passed over its first game once, when the game on screen
+    dropped out of it (older than the knob).** A refresh that found the shown
+    game no longer in the rotation (not in play, and another game had
+    started) put the board at the top, and the `advance` that followed in the
+    same tick stepped past it; so did a shown game that had left the day, and
+    the first games to appear after a `no games` screen. With two or more
+    games to rotate the first was not shown until the rotation came round
+    again. First left alone, then found to be the same defect as a knob's pin
+    released by hand on a game outside the rotation, which cannot be told
+    apart from it. Fix: `Slate::rebuild` leaves the board on its game for as
+    long as the day lists it and says what it did (`Settled`); `advance` from
+    a game the rotation does not visit is its top; and `Course::listed` makes
+    no step when settling has already moved the board. Host-tested at both
+    levels. Two-button units get it.
+138. **Turning the knob to dismiss an event clip also walks the games (found
+    in review 2026-12-20; cannot happen yet, the event table is empty).** The
+    knob's driver gives a clip the turn as it gives it a press, but only the
+    50 ms read that dismisses is spent (`firmware-rs/app/src/inputs.rs`,
+    `knob`): a turn is several reads long, so the clicks counted after the
+    dismissal are sent on and move the board. A press has no such tail. Spend
+    the whole gesture: once a turn has dismissed a clip, drop the clicks that
+    follow until the knob has been still for the time a gesture's end is
+    judged by (`poll::TURN_SETTLE_MS`).
+139. **FIXED in the working tree 2026-12-21, uncommitted and unreleased —
+    after an outage, a board whose game answered 404 kept the error screen
+    (found building the pin that holds an absent game; older than it, and
+    made longer by it).** Five failed polls put the error screen up
+    (`poll::MAX_FAILURES`), and the only thing that took it down was a game
+    being committed. A poll that works but whose game answers 404 commits
+    nothing, so the board had recovered and the panel still said it had
+    not. Before the hold that lasted until the next rotation, or the pinned
+    board's next look at its lists; with a pin holding an absent game it
+    would have lasted until the game came back or the pin's three hours ran
+    out (`poll::PIN_ABSENCE_MS`), and a rain delay is exactly when that pin
+    is held. Fix: `Store::set_error` overwrites only the mode and the
+    error's own lines, so the store now remembers the game screen an error
+    goes up over, and `Store::lift_error` puts it back. The poll loop calls
+    it where a poll has been answered and commits nothing: a 404, or an
+    answer for a game the board has left. Only a game's screen is put back;
+    over the boot screen, `no games` or an update's progress bar the error
+    stays until something is committed, as before. When the error screen
+    goes up and the update check it owes are unchanged. Host-tested in the
+    store and beside the course; the two calls in the firmware are not. Not
+    yet run on a device.
+140. **The hardware description leaves three things to the change that
+    needs each (2026-12-21, `crates/scoreboard-hardware`; none is a defect
+    today).** (a) The rule that an analog input sits on GP26 to GP28 is not
+    checked, because no item in version 1 of the format reads an analog
+    pin. It goes into `validate` with the first item that does, in the
+    same change as that item's driver. (b) How many GPIOs each display base
+    stands for is stated twice, in `DisplayPins::DATA_PINS`, `CLOCK_PINS`
+    and `ADDRESS_PINS` and in `hub75::driver`'s `pin_numbers`, and no test
+    holds the two together; one needs `hub75` to make its run lengths
+    public. (c) Which way a knob counts is a fact about a board's wiring,
+    and today it is the constant `KNOB_REVERSE` in
+    `firmware-rs/app/src/inputs.rs`, which a description cannot set. Either
+    a board says it by which channel it calls `a` and which `b` (to be
+    proven on the bench: that the swap reverses the count and does nothing
+    else), or the encoder gets a member for it in a new format version.

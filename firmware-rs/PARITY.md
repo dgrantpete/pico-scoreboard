@@ -405,7 +405,7 @@ the buffer sizing — is host-tested in `scoreboard-model::poll`.
 |---|---|---|
 | One poller owns every league, slates merged into one rotation | **Match** | |
 | `sources_from_config` order: MLB, NBA, football, soccer | **Match** | Now `DeviceConfig::league_sources`, host-tested. The NHL, which MicroPython never had, sits between NBA and football (NHL.md D6). |
-| Live-first rotation; finals before pregames; empty merged slate → `no_games` | **Match** | `Slate`, host-tested. |
+| Live-first rotation; finals before pregames; empty merged slate → `no_games` | **Match**, then **Deviation** (2026-12-20) | `Slate`, host-tested. Matched as ported; games still to start now rotate before finished ones. See the post-parity register. |
 | League filter, its empty-slate fallback, and the index restore | **Match**, then **Deviation** (2026-11-08) | Matched as ported. The filter is gone now: the menu edits the `sports` configuration instead, so there is nothing to fall back from. The index restore stays, host-tested. See the post-parity register. |
 | Per-source ETag; `304` keeps the cached slate | **Match** | Bench-validated. |
 | One source failing keeps its cached slate; only an all-source failure fails the tick | **Match** | Bench-validated: `baseball/mlb list refresh failed, keeping cached slate`. |
@@ -489,7 +489,8 @@ sent.** `skip()` set the spinner toast at press time; here the press is a messag
 the poller applies when its in-flight request finishes. Bench-measured that is
 60–300 ms, and the 15 s request timeout is its ceiling. The alternative is a
 second writer to the display state, which is the thing the design buys. Task #12
-owns the button loop and can decide whether the gap is worth closing.
+owns the button loop and can decide whether the gap is worth closing. **Closed
+2026-12-20** without a second writer: see the post-parity register.
 
 **7. One publish per commit, not two.** `set_mlb_live` committed and then
 `_flash_play` committed again, microseconds apart, so core 1 could latch the
@@ -609,7 +610,8 @@ button loop ran concurrently with the poller and had no such wait. **The menu is
 the case that would have been visibly worse**, because its 10 s inactivity
 timeout would only have been checked when the poller woke, up to a poll interval
 — 30 s by default — later. So the controller publishes a deadline and the
-poller's sleep is capped by it.
+poller's sleep is capped by it. **The wait for a request is gone since
+2026-12-20**; the deadline stays. See the post-parity register.
 
 **11. The watchdog's health gate is mode-aware.** In setup mode there is no
 poller by design, so its health reads as "never answered" forever; gating on it
@@ -1291,3 +1293,92 @@ The settings page's Automatic Updates row says "hourly" where it said "daily".
 **Unchanged:** the 120 s settle, the on-demand path, the attempt record and
 its three tries, and everything from the manifest onwards. The frozen
 MicroPython keeps its daily check.
+
+## A knob, and a loop that listens while it waits, 2026-12-20
+
+Built and host-tested, the brightness adjustment on 2026-12-21; in no
+release, and not yet run on a knob.
+
+**Was:** two buttons, and a poll loop that applied a command between ticks, so
+a press that landed during a request waited for it (deviations 6 and 10
+above). The rotation showed finished games before games still to start. A
+locked board never refreshed its games lists (BACKLOG 133). `display.brightness`
+meant one thing on every board: a bias on the room, measured or assumed.
+
+**Is:**
+
+* **A unit can have a knob in place of the buttons.** A turn walks the day's
+  games, every one of them whether in play or not, and pins the board where
+  it stops; a short press pins or releases; a long press opens the menu,
+  where a turn moves the cursor either way, a press selects, and a long press
+  or the timeout saves and closes. A menu a knob opens has a brightness row
+  above the leagues. A press hands that row the knob, and until the next
+  press a turn moves `display.brightness` five a click between 5 and 100,
+  without wrapping, while the cursor stays; the panel follows as it turns,
+  and the setting is saved at the close. The row shows the state by where
+  its bar is: across the row at rest, on the number alone while it is being
+  adjusted. `scoreboard_input::menu` has the table and the tests.
+* **Turns add up.** The driver sends the knob's position, not each movement,
+  through a signal that keeps only the newest value, so a click cannot be
+  lost to a full queue (`menu::Position`).
+* **A turn is fetched once.** Each click moves the board's place at once and
+  puts the spinner up; the game is fetched when the knob has rested 300 ms
+  (`poll::TurnSettle`), and the lists are not refetched for it. A turn counts
+  from the game on the panel, which the board's place can be a game ahead
+  of. A fetch that fails leaves the choice standing for the next poll. One
+  that answers 404 sends the pin back to the game on the panel, which is
+  polled again from the next poll: a pin does not stay on a game the panel
+  has never shown (`Course::answered`), whether a turn, a skip or a press
+  put it there.
+* **Every wait on the network listens.** The poll loop's state is split into
+  what a request borrows and the board a command changes, so a press or a
+  turn is applied while a request is out (`poller::Board::hear`). There is
+  still one owner and no lock, and nothing is cancelled: an answer for a game
+  the board has left is dropped. For the two buttons this is the spinner
+  going up at the press and not a request later, and a second press during a
+  skip being rejected with the dimmed toast. That is what `burst.rs` and
+  `SkipMachine` always described; the queue had been turning the second press
+  into a second skip once the first had finished.
+* **The loop's decisions are one type, tested on the host.** What a tick is
+  for, whether the board steps, which game it fetches and whether an answer
+  is still wanted are `poll::Course`, which the tests drive through the
+  calls the firmware makes, against a stand-in backend. The firmware's loop
+  is the requests, the toasts and the order of those calls.
+* **The order is in play, still to start, finished,** for the rotation and
+  for the knob. While any game is in play the rotation still visits only
+  those. When the game on the panel has dropped out of the rotation, or has
+  left the day, the next rotation or skip lands on the rotation's first game;
+  it used to land on the second (BACKLOG 137).
+* **The lists have a clock of their own** (`poll::Pacer`). A pinned board
+  refreshes them every five minutes, and once more on its next tick when its
+  game's detail is first not found. If every list fails on such a pass, its
+  game is polled all the same. A pin holds its game when another game
+  starts.
+* **A pin holds a game that no list names** (owner, 2026-12-21). The backend
+  leaves a rain-delayed baseball game out of its list and answers 404 for
+  it, and a list that will not decode names nothing. The board stays on the
+  game, on its last screen, and goes on asking for its detail at every
+  poll, so play that resumes is picked up untouched. After three hours of
+  unbroken absence the pin is released without a toast
+  (`poll::PIN_ABSENCE_MS`); a list naming the game, or a detail found,
+  starts the count again, and a pass that fetched no list releases nothing.
+  The held game has a place after the day's last game, outside the
+  rotation (`Slate::held`), which a turn or a skip leaves for good.
+  `poller.py` had no such state: its locked board never refetched a list.
+* **A poll answered with nothing to show takes the error screen down**
+  (BACKLOG 139). `poller.py` cleared its error screen only by committing a
+  game, and so did this firmware: a board whose game answered 404 when the
+  network came back had recovered and went on saying it had not. That was
+  one rotation long until a pin could hold an absent game, and then it was
+  as long as the hold. The store now remembers the game screen an error
+  goes up over and puts it back at such a poll (`Store::lift_error`). When
+  the error screen goes up, and the update check it owes, are as they were.
+* **A board with no light sensor takes its brightness from the setting
+  alone** (`brightness::SetBrightness`): 100 is full, 50 is half as bright to
+  the eye. The bias a sensor's setting is would leave 50 to 100 all at full.
+  A board whose sensor is fitted and silent is unchanged.
+
+**Unchanged:** what each button does; the menu the buttons open, row for
+row; the skip machine; the 15 s request timeout; the crest warmer, which
+still warms only the games the rotation visits; and the update check, which
+is the one wait that does not listen.
