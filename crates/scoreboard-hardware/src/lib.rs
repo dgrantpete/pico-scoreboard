@@ -12,6 +12,13 @@
 //! ([`validate`], which returns the [`Hardware`] the firmware acts on). The
 //! backend links it too, so the two ends cannot disagree about either.
 //!
+//! Two more follow from a unit having to *get* its description, and they are
+//! here for the same reason. [`sync`] is what a unit does with the
+//! descriptions in its flash and the one the backend offers it: which it is
+//! bound to as it starts, when another may take its place, and when new
+//! firmware has driven the unit from one for long enough to be kept.
+//! [`gate`] is which units the backend offers firmware to.
+//!
 //! ```
 //! use scoreboard_hardware::{Controls, Description, MAX_JSON_LEN, validate};
 //!
@@ -80,6 +87,8 @@ extern crate std;
 
 mod check;
 mod format;
+pub mod gate;
+pub mod sync;
 
 pub use check::{Field, Hardware, I2cBus, I2cController, Invalid, ResolvedLightSensor, validate};
 pub use format::{

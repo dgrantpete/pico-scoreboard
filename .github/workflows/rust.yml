@@ -177,6 +177,13 @@ jobs:
           python3 -m pip install --quiet cryptography
           python3 tools/fwsign.py selftest
 
+      # The sidecar `publish-fw` writes beside an image is read by the backend
+      # (its tests hold the same text), and its `hardware` number is parsed
+      # out of crates/scoreboard-hardware. Neither end is built here: this is
+      # the Python half of that contract, and it needs no key either.
+      - name: publish-fw writes the sidecar the backend loads
+        run: python3 -m unittest discover -s tools -p "test_build.py"
+
       - name: Size report — scoreboard-app
         working-directory: firmware-rs/app
         run: |

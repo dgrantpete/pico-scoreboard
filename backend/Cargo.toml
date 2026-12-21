@@ -6,11 +6,16 @@ edition = "2024"
 [dependencies]
 scoreboard-wire = { path = "../crates/scoreboard-wire", features = ["alloc"] }
 scoreboard-espn = { path = "../crates/scoreboard-espn" }
+# The hardware description: the same reader and the same checks the firmware
+# runs, so a row this server accepts is a row a unit accepts.
+scoreboard-hardware = { path = "../crates/scoreboard-hardware" }
 axum = "0.8.8"
 config = "0.15"
 reqwest = { version = "0.13.1", features = ["json"] }
 serde = { version = "1.0.228", features = ["derive"] }
-serde_json = "1"
+# `raw_value` keeps each row of the device table as the text it was written
+# as, so one bad row can be refused without the rows beside it.
+serde_json = { version = "1", features = ["raw_value"] }
 serde_path_to_error = "0.1"
 tokio = { version = "1.49.0", features = ["full"] }
 tower-http = { version = "0.6.8", features = ["cors"] }
@@ -28,3 +33,7 @@ hex = "0.4"
 maxminddb = { version = "0.24", features = ["mmap"] }
 chrono-tz = "0.10"
 memmap2 = "0.9"
+
+[dev-dependencies]
+# `ServiceExt::oneshot`, to put a request to the real router in a test.
+tower = { version = "0.5", features = ["util"] }

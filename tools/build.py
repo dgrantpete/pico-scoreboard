@@ -524,6 +524,59 @@ def _assert_boot_integrated(image_path: Path, layout: dict) -> None:
     print(f'  reset vector {reset:#010x} is inside the active partition')
 
 
+# The hardware-description format the firmware reads, from the ONE place it is
+# written. Parsed, like the layout constants above, so the sidecar cannot name
+# a version the image was not built with.
+_HARDWARE_FORMAT_SOURCE = (
+    root_directory / 'crates' / 'scoreboard-hardware' / 'src' / 'format.rs'
+)
+# What the --locked firmware build links. A package is in here exactly when
+# something in the app's dependency graph asks for it.
+_APP_LOCKFILE = firmware_rs_directory / 'app' / 'Cargo.lock'
+
+
+def _hardware_format_version(source: Path = _HARDWARE_FORMAT_SOURCE) -> int:
+    """`pub const VERSION: u32 = N;` from the hardware-description crate."""
+    import re
+
+    found = re.search(r'^pub const VERSION: u32 = (\d+);',
+                      source.read_text(encoding='utf-8'), re.MULTILINE)
+    if not found:
+        raise SystemExit(
+            f'no `pub const VERSION: u32` in {source}; the sidecar has to say '
+            'which hardware descriptions the image reads, and this is where '
+            'that number is written.'
+        )
+    return int(found.group(1))
+
+
+def _app_links_hardware_descriptions(lockfile: Path = _APP_LOCKFILE) -> bool:
+    """Whether the firmware image links the hardware-description crate.
+
+    Necessary for the image to take its pins from a description, though not
+    proof that it does. It is what can be read off the build: an image that
+    does not even link the reader drives the pins it was compiled with.
+    """
+    return 'name = "scoreboard-hardware"' in lockfile.read_text(encoding='utf-8')
+
+
+def fw_sidecar(version: str, signature_hex: str, hardware: int) -> str:
+    """The text of `manifest.json`, the sidecar the backend loads beside
+    `image.bin` (`backend/src/fw_update/handler.rs`, `Sidecar`).
+
+    It carries only what cannot be derived from the image's bytes. `hardware`
+    is the newest hardware-description format the image reads; the backend
+    refuses a sidecar without it, because an image published before
+    descriptions existed drives one fixed set of pins on whatever unit takes
+    it.
+    """
+    return json.dumps({
+        'version': version,
+        'signature': signature_hex,
+        'hardware': hardware,
+    }, indent=2) + '\n'
+
+
 def publish_fw(channel: str, deploy: bool) -> bool:
     """Build, verify, sign and stage a Rust firmware image for OTA.
 
@@ -538,6 +591,16 @@ def publish_fw(channel: str, deploy: bool) -> bool:
         print('  Generate one:  python tools/fwsign.py keygen')
         print('  A published image that nothing can verify is worse than no image.')
         return False
+
+    # Before the build, not after it: the answer does not depend on the image.
+    if not _app_links_hardware_descriptions():
+        print('Error: this firmware does not link crates/scoreboard-hardware, so it')
+        print('  drives the pins it was compiled with and reads no hardware')
+        print('  description. The backend serves only images that read one (the')
+        print('  "hardware" key of the sidecar), because an image with fixed pins is')
+        print('  the wrong image for any unit wired another way. Nothing published.')
+        return False
+    hardware = _hardware_format_version()
 
     version = _fw_version()
     if version.endswith('-dirty'):
@@ -556,15 +619,14 @@ def publish_fw(channel: str, deploy: bool) -> bool:
     dist_dir = root_directory / 'backend' / 'fw_dist' / channel
     dist_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(image_path, dist_dir / 'image.bin')
-    (dist_dir / 'manifest.json').write_text(json.dumps({
-        'version': version,
-        'signature': signature.hex(),
-    }, indent=2) + '\n')
+    (dist_dir / 'manifest.json').write_text(
+        fw_sidecar(version, signature.hex(), hardware))
 
     sha = hashlib.sha256(image).hexdigest()
     print(f'Published {version} to backend/fw_dist/{channel}/')
     print(f'  {size:,} bytes, sha256 {sha[:16]}...')
     print(f'  signed with {private.public_key().public_bytes_raw().hex()[:16]}...')
+    print(f'  reads hardware descriptions up to version {hardware}')
     print('  (the backend recomputes the sha256 from the bytes it serves, so the')
     print('   manifest cannot describe anything but this file)')
 

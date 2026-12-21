@@ -2,7 +2,7 @@
 //!
 //! ```json
 //! { "version": "2026.08.08-a1b2c3d", "sha256": "<64 hex>", "size": 712345,
-//!   "signature": "<128 hex>", "channel": "stable" }
+//!   "signature": "<128 hex>", "channel": "stable", "hardware": 1 }
 //! ```
 //!
 //! # Why this is not `/app/manifest`
@@ -34,6 +34,22 @@
 //! - **`channel`** — echoed back so the device can check it got what it asked
 //!   for. A backend that ignored `?channel=dev` would otherwise roll a
 //!   staging unit onto the stable image, silently and one poll interval later.
+//!
+//! # And one that came with hardware descriptions
+//!
+//! - **`hardware`** — the newest hardware-description format the image reads
+//!   (`scoreboard_hardware::VERSION` in the tree it was built from). That the
+//!   key is there at all says the image takes its pins from the description in
+//!   the unit's flash. An image published before descriptions existed has no
+//!   such key and drives the one set of pins it was compiled with, which on a
+//!   unit wired any other way is the wrong set, driven. So a manifest without
+//!   the key is refused, and so is one whose image could not read what this
+//!   unit keeps ([`HARDWARE`]): it would start with no description and a dark
+//!   panel.
+//!
+//! The firmware released before this key existed skips it, as it skips any
+//! key it does not know, and `tests/fielded_manifest.rs` keeps that true: it
+//! is the one field here that fielded units had to be able to not understand.
 
 use heapless::String;
 use serde::Deserialize;
@@ -43,6 +59,14 @@ use serde::Deserialize;
 pub const MAX_VERSION: usize = 32;
 
 pub type Version = String<MAX_VERSION>;
+
+/// The hardware-description format an offered image has to read: the one this
+/// build stores its own description in.
+///
+/// It is `scoreboard_hardware::VERSION`, written a second time so that this
+/// crate does not link the description's reader to compare one number. A test
+/// below holds the two together.
+pub const HARDWARE: u32 = 1;
 
 /// Which artifact a device asks for.
 ///
@@ -104,6 +128,12 @@ pub enum ManifestError {
     WrongChannel,
     /// `size` is zero, or larger than the partition can hold.
     BadSize,
+    /// No `hardware`: the image is from before hardware descriptions, and
+    /// drives the pins it was compiled with whatever this unit is wired as.
+    NoHardware,
+    /// `hardware` is below [`HARDWARE`]: the image cannot read the description
+    /// this unit keeps, and would start with none.
+    OldHardware,
 }
 
 impl ManifestError {
@@ -114,6 +144,8 @@ impl ManifestError {
             ManifestError::BadHex => "manifest hash or signature malformed",
             ManifestError::WrongChannel => "backend served the wrong channel",
             ManifestError::BadSize => "manifest size is not installable",
+            ManifestError::NoHardware => "image predates hardware descriptions",
+            ManifestError::OldHardware => "image cannot read this hardware description",
         }
     }
 }
@@ -135,6 +167,10 @@ struct Wire<'a> {
     signature: &'a str,
     #[serde(borrow)]
     channel: &'a str,
+    /// Optional here so that its absence is an answer of its own
+    /// ([`ManifestError::NoHardware`]) and not "did not parse": it is what a
+    /// backend still serving an image from before descriptions sends.
+    hardware: Option<u32>,
 }
 
 /// Parse a manifest body.
@@ -142,7 +178,7 @@ struct Wire<'a> {
 /// `asked_for` is the channel the request named, and `max_bytes` is what the
 /// active partition can hold — both are checked here rather than at the call
 /// site so that a `Manifest` value is, by construction, one this device could
-/// install.
+/// install. So is `hardware`, against [`HARDWARE`]: see the module docs.
 pub fn parse(body: &[u8], asked_for: Channel, max_bytes: u32) -> Result<Manifest, ManifestError> {
     let (wire, _) =
         serde_json_core::from_slice::<Wire<'_>>(body).map_err(|_| ManifestError::Malformed)?;
@@ -171,6 +207,16 @@ pub fn parse(body: &[u8], asked_for: Channel, max_bytes: u32) -> Result<Manifest
     // download — the device has no way to shrink it later.
     if wire.size == 0 || wire.size > max_bytes {
         return Err(ManifestError::BadSize);
+    }
+
+    // Last, so that a manifest wrong in an older way is still reported as
+    // that. Newer than this build reads is fine: the format's own version
+    // field is what turns away a description, not the image that carries a
+    // reader for it.
+    match wire.hardware {
+        None => return Err(ManifestError::NoHardware),
+        Some(reads) if reads < HARDWARE => return Err(ManifestError::OldHardware),
+        Some(_) => {}
     }
 
     Ok(Manifest {
@@ -215,8 +261,14 @@ mod tests {
     const MAX: u32 = 1536 * 1024;
 
     fn body(version: &str, size: u32, channel: &str) -> Vec<u8> {
+        with_hardware(version, size, channel, r#","hardware":1"#)
+    }
+
+    /// A manifest whose last member is whatever `hardware` holds, which is
+    /// nothing at all for the shape served before the key existed.
+    fn with_hardware(version: &str, size: u32, channel: &str, hardware: &str) -> Vec<u8> {
         format!(
-            r#"{{"version":"{version}","sha256":"{}","size":{size},"signature":"{}","channel":"{channel}"}}"#,
+            r#"{{"version":"{version}","sha256":"{}","size":{size},"signature":"{}","channel":"{channel}"{hardware}}}"#,
             "ab".repeat(32),
             "cd".repeat(64)
         )
@@ -284,11 +336,14 @@ mod tests {
 
     #[test]
     fn hex_fields_are_length_exact_and_lowercase() {
-        let short = br#"{"version":"v","sha256":"ab","size":8,"signature":"cd","channel":"stable"}"#;
-        assert_eq!(parse(short, Channel::Stable, MAX), Err(ManifestError::BadHex));
+        let short = br#"{"version":"v","sha256":"ab","size":8,"signature":"cd","channel":"stable","hardware":1}"#;
+        assert_eq!(
+            parse(short, Channel::Stable, MAX),
+            Err(ManifestError::BadHex)
+        );
 
         let upper = format!(
-            r#"{{"version":"v","sha256":"{}","size":8,"signature":"{}","channel":"stable"}}"#,
+            r#"{{"version":"v","sha256":"{}","size":8,"signature":"{}","channel":"stable","hardware":1}}"#,
             "AB".repeat(32),
             "cd".repeat(64)
         );
@@ -298,7 +353,7 @@ mod tests {
         );
 
         let nonhex = format!(
-            r#"{{"version":"v","sha256":"{}","size":8,"signature":"{}","channel":"stable"}}"#,
+            r#"{{"version":"v","sha256":"{}","size":8,"signature":"{}","channel":"stable","hardware":1}}"#,
             "zz".repeat(32),
             "cd".repeat(64)
         );
@@ -337,11 +392,92 @@ mod tests {
     }
 
     #[test]
+    fn a_manifest_from_before_hardware_descriptions_is_refused_as_that() {
+        // What every backend served until the key existed. The image behind
+        // it drives one fixed set of pins.
+        let before = with_hardware("2026.12.21-9c34c54", 712_345, "stable", "");
+        assert_eq!(
+            parse(&before, Channel::Stable, MAX),
+            Err(ManifestError::NoHardware)
+        );
+        // Written and empty is not a version either.
+        let null = with_hardware("v", 1024, "stable", r#","hardware":null"#);
+        assert_eq!(
+            parse(&null, Channel::Stable, MAX),
+            Err(ManifestError::NoHardware)
+        );
+    }
+
+    #[test]
+    fn an_image_that_reads_less_than_this_unit_stores_is_refused() {
+        for reads in 0..HARDWARE {
+            let old = with_hardware("v", 1024, "stable", &format!(r#","hardware":{reads}"#));
+            assert_eq!(
+                parse(&old, Channel::Stable, MAX),
+                Err(ManifestError::OldHardware),
+                "{reads}"
+            );
+        }
+        // What this build stores, and anything newer, is an image that can
+        // read it.
+        for reads in [HARDWARE, HARDWARE + 1, u32::MAX] {
+            let new = with_hardware("v", 1024, "stable", &format!(r#","hardware":{reads}"#));
+            assert!(parse(&new, Channel::Stable, MAX).is_ok(), "{reads}");
+        }
+    }
+
+    #[test]
+    fn a_hardware_marker_that_is_not_a_number_does_not_parse() {
+        for wrong in [
+            r#""1""#,
+            "-1",
+            "1.5",
+            "true",
+            "[1]",
+            r#"{"v":1}"#,
+            "4294967296",
+        ] {
+            let body = with_hardware("v", 1024, "stable", &format!(r#","hardware":{wrong}"#));
+            assert_eq!(
+                parse(&body, Channel::Stable, MAX),
+                Err(ManifestError::Malformed),
+                "{wrong}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_manifest_wrong_in_an_older_way_is_still_reported_as_that() {
+        // The marker is checked last: none of these is a hardware refusal,
+        // though none of them carries the key.
+        assert_eq!(
+            parse(&with_hardware("v", 1024, "dev", ""), Channel::Stable, MAX),
+            Err(ManifestError::WrongChannel)
+        );
+        assert_eq!(
+            parse(&with_hardware("v", 0, "stable", ""), Channel::Stable, MAX),
+            Err(ManifestError::BadSize)
+        );
+        assert_eq!(
+            parse(&with_hardware("", 1024, "stable", ""), Channel::Stable, MAX),
+            Err(ManifestError::Malformed)
+        );
+    }
+
+    #[test]
+    fn the_marker_this_build_asks_for_is_the_format_its_descriptions_are_stored_in() {
+        assert_eq!(HARDWARE, scoreboard_hardware::VERSION);
+    }
+
+    #[test]
     fn a_body_that_is_not_json_at_all_is_malformed() {
         assert_eq!(
             parse(b"<html>404</html>", Channel::Stable, MAX),
             Err(ManifestError::Malformed)
         );
-        assert_eq!(parse(b"", Channel::Stable, MAX), Err(ManifestError::Malformed));
+        assert_eq!(
+            parse(b"", Channel::Stable, MAX),
+            Err(ManifestError::Malformed)
+        );
     }
 }

@@ -46,6 +46,11 @@ pub enum AppError {
     FwImageUnavailable,
     /// `?channel=` was something other than `stable` or `dev`.
     InvalidFwChannel,
+    /// The device table holds no usable row for the chip ID asked about.
+    NoHardwareDescription,
+    /// A firmware request from a unit with no row in the device table, which
+    /// did not say it holds a description of its own.
+    FwWithheld,
 }
 
 /// Error response body
@@ -153,6 +158,20 @@ impl IntoResponse for AppError {
                 StatusCode::BAD_REQUEST,
                 "invalid_fw_channel".to_string(),
                 "Unknown firmware channel. Valid channels: stable, dev".to_string(),
+            ),
+            AppError::NoHardwareDescription => (
+                StatusCode::NOT_FOUND,
+                "no_hardware_description".to_string(),
+                "No hardware description is held for this device".to_string(),
+            ),
+            // 404, as an unpublished channel is. Firmware released before
+            // hardware descriptions reads a 404 here as "nothing published"
+            // and checks again in an hour, which is what it should do; any
+            // other status it reports as the backend refusing it.
+            AppError::FwWithheld => (
+                StatusCode::NOT_FOUND,
+                "fw_withheld".to_string(),
+                "No firmware is offered to a device with no hardware description".to_string(),
             ),
         };
 

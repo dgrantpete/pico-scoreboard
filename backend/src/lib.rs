@@ -20,6 +20,7 @@ pub mod error;
 pub mod espn;
 pub mod football;
 pub mod fw_update;
+pub mod hardware;
 pub mod hockey;
 pub mod logo;
 pub mod mlb;
@@ -59,6 +60,7 @@ use espn::league::AnyLeague;
         app_update::handler::get_app_image,
         fw_update::handler::get_fw_manifest,
         fw_update::handler::get_fw_image,
+        hardware::handler::get_hardware,
     ),
     components(schemas(
         clock::TimeResponse,
@@ -149,6 +151,7 @@ use espn::league::AnyLeague;
         (name = "soccer", description = "Soccer live game data (ESPN-backed)"),
         (name = "app", description = "Device app OTA image + manifest (MicroPython fleet)"),
         (name = "fw", description = "Rust firmware OTA image + manifest"),
+        (name = "hw", description = "Hardware descriptions: what is wired to each unit"),
     )
 )]
 struct ApiDoc;
@@ -182,6 +185,8 @@ pub struct AppState {
     pub app_image: Option<app_update::AppImage>,
     /// Rust firmware images, per channel (None per channel when not published)
     pub fw_images: fw_update::FwImages,
+    /// Each unit's hardware description, by chip ID
+    pub hardware: hardware::Table,
 }
 
 /// Initialize tracing, load config, build the router, and serve until shutdown.
@@ -256,6 +261,9 @@ pub async fn run() {
     let app_image = app_update::AppImage::load(&config.app.image_path);
     // And the Rust firmware's, per channel, on the same terms.
     let fw_images = fw_update::FwImages::load(&config.fw.stable_dir, &config.fw.dev_dir);
+    // The device table is compiled in; a row that is wrong is logged here and
+    // left out, and never stops the server.
+    let hardware = hardware::Table::load();
 
     // Create shared application state
     let app_state = Arc::new(AppState {
@@ -264,6 +272,7 @@ pub async fn run() {
         geoip_reader,
         app_image,
         fw_images,
+        hardware,
     });
 
     // Build CORS layer
@@ -273,8 +282,23 @@ pub async fn run() {
         .allow_headers(Any);
 
     // Build router
-    let app = Router::new()
+    let app = routes()
         .merge(Scalar::with_url("/", ApiDoc::openapi()))
+        .layer(cors)
+        .with_state(app_state);
+
+    // Run server
+    let listener = tokio::net::TcpListener::bind(&bind_address).await.unwrap();
+    tracing::info!("Server running on http://{}", bind_address);
+    axum::serve(listener, app).await.unwrap();
+}
+
+/// Every route this server answers, on a router still waiting for its state.
+///
+/// Apart from [`run`] so that a test can put a request to the routes that are
+/// served, and not to a copy of their paths.
+fn routes() -> Router<Arc<AppState>> {
+    Router::new()
         .route("/health", get(health))
         .route("/time", get(clock::time))
         .route(
@@ -287,13 +311,7 @@ pub async fn run() {
         .route("/app/image", get(app_update::get_app_image))
         .route("/fw/manifest", get(fw_update::get_fw_manifest))
         .route("/fw/image", get(fw_update::get_fw_image))
-        .layer(cors)
-        .with_state(app_state);
-
-    // Run server
-    let listener = tokio::net::TcpListener::bind(&bind_address).await.unwrap();
-    tracing::info!("Server running on http://{}", bind_address);
-    axum::serve(listener, app).await.unwrap();
+        .route("/hw/{device_id}", get(hardware::get_hardware))
 }
 
 async fn health() -> &'static str {
@@ -333,6 +351,85 @@ async fn games_detail(
         AnyLeague::Nhl => hockey::get_game(&state, &game_id, &headers).await,
         AnyLeague::Football(league) => football::get_game(&state, league, &game_id, &headers).await,
         AnyLeague::Soccer(league) => soccer::get_game(&state, league, &game_id, &headers).await,
+    }
+}
+
+/// What a handler's test needs to ask the real routes a question.
+#[cfg(test)]
+pub(crate) mod testing {
+    use std::sync::Arc;
+
+    use axum::body::{Body, to_bytes};
+    use axum::http::{HeaderMap, Request, StatusCode};
+    use tower::ServiceExt;
+
+    use crate::config::{
+        AppConfig, AppUpdateConfig, EspnConfig, FwUpdateConfig, GeoipConfig, ServerConfig,
+    };
+    use crate::{AppState, EspnClient, fw_update, hardware};
+
+    /// A server's state with nothing behind it but what the test hands in: no
+    /// API keys, no GeoIP database, no MicroPython image, and an ESPN client
+    /// that is never asked anything.
+    pub fn state(hardware: hardware::Table, fw_images: fw_update::FwImages) -> AppState {
+        let config = AppConfig {
+            api_key: None,
+            server: ServerConfig::default(),
+            espn: EspnConfig::default(),
+            geoip: GeoipConfig::default(),
+            app: AppUpdateConfig::default(),
+            fw_api_key: None,
+            fw: FwUpdateConfig::default(),
+        };
+        AppState {
+            espn_client: EspnClient::new(&config.espn),
+            config,
+            geoip_reader: None,
+            app_image: None,
+            fw_images,
+            hardware,
+        }
+    }
+
+    /// What came back from one request.
+    pub struct Reply {
+        pub status: StatusCode,
+        pub headers: HeaderMap,
+        pub body: Vec<u8>,
+    }
+
+    impl Reply {
+        /// The `error` code of an error response.
+        pub fn error(&self) -> String {
+            let body: serde_json::Value =
+                serde_json::from_slice(&self.body).expect("an error response is JSON");
+            body["error"]
+                .as_str()
+                .expect("an error response has a code")
+                .to_string()
+        }
+    }
+
+    /// `GET path`, with the given headers, through the routes [`crate::run`]
+    /// serves.
+    pub async fn get(state: AppState, path: &str, headers: &[(&str, &str)]) -> Reply {
+        let mut request = Request::get(path);
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let response = crate::routes()
+            .with_state(Arc::new(state))
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        Reply {
+            status,
+            headers,
+            body: body.to_vec(),
+        }
     }
 }
 
@@ -443,21 +540,31 @@ mod tests {
 
     /// The generic games routes share the `/{sport}/{league}/...` prefix with
     /// the logo route and sit beside the static `/health`, `/time`, `/app/*`
-    /// routes. matchit conflicts panic at registration, so build a router with
-    /// the same path shapes (dummy handlers) to prove they coexist — the router
-    /// in `run()` is otherwise never exercised by a unit test.
+    /// and `/fw/*` routes and the two-segment `/hw/{device_id}`. matchit
+    /// conflicts panic at registration, so building the router is the proof
+    /// that they coexist. It is the router `run()` serves, not a copy of its
+    /// paths.
     #[test]
     fn generic_games_routes_register_without_conflict() {
-        async fn ok() -> &'static str {
-            "ok"
-        }
-        let _router: Router = Router::new()
-            .route("/health", get(ok))
-            .route("/time", get(ok))
-            .route("/{sport}/{league}/teams/{abbrev}/logo", get(ok))
-            .route("/{sport}/{league}/games", get(ok))
-            .route("/{sport}/{league}/games/{game_id}", get(ok))
-            .route("/app/manifest", get(ok))
-            .route("/app/image", get(ok));
+        let _router: Router<Arc<AppState>> = routes();
+    }
+
+    /// `/hw/{device_id}` is in the doc under its own tag and asks for no key
+    /// (`hardware`'s module docs say why), and the manifest's schema has the
+    /// key that came with it.
+    #[test]
+    fn openapi_registers_the_hardware_route() {
+        let doc = ApiDoc::openapi();
+        let json = serde_json::to_string(&doc).expect("OpenAPI doc serializes");
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let route = &value["paths"]["/hw/{device_id}"]["get"];
+        assert_eq!(route["tags"][0], "hw");
+        assert!(route["responses"]["200"].is_object());
+        assert!(route["responses"]["404"].is_object());
+        assert!(route["security"].is_null(), "{route}");
+        assert_eq!(
+            value["components"]["schemas"]["FwManifest"]["properties"]["hardware"]["type"],
+            "integer"
+        );
     }
 }

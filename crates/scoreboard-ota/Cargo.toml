@@ -21,3 +21,7 @@ ed25519-dalek = { version = "=2.2.0", default-features = false }
 # The cross-language vector in tests/signature.rs hashes on the host.
 sha2 = "0.10"
 hex = "0.4"
+# `manifest::HARDWARE` is this crate's copy of one number from here, and a
+# test holds the two equal. A dev-dependency so that the firmware does not
+# link the description's reader through this crate to compare it.
+scoreboard-hardware = { path = "../scoreboard-hardware" }
