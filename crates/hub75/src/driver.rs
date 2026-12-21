@@ -80,6 +80,52 @@ impl Pins {
         output_enable: 28,
         address_base: 11,
     };
+
+    /// The four base pins from text, `data,clock,oe,address` — `"16,26,28,11"`
+    /// is [`Pins::SCOREBOARD`].
+    ///
+    /// For bench builds, which take a board's wiring from a build-time
+    /// environment variable. It is `const` so that a malformed list read
+    /// through `option_env!` fails the build, rather than producing a panel
+    /// that stays dark for a reason nobody can see.
+    ///
+    /// # Panics
+    ///
+    /// On anything but four comma-separated decimal numbers below 256. Whether
+    /// the groups fit the GPIO bank is [`Hub75Driver::new`]'s check, as for
+    /// any other `Pins`.
+    pub const fn from_list(text: &str) -> Pins {
+        const USAGE: &str = "pins are four GPIO numbers: data,clock,oe,address";
+        let bytes = text.as_bytes();
+        let mut values = [0u16; 4];
+        let mut field = 0;
+        let mut digits = 0;
+        let mut index = 0;
+        while index < bytes.len() {
+            match bytes[index] {
+                digit @ b'0'..=b'9' => {
+                    assert!(field < 4 && digits < 3, "{}", USAGE);
+                    values[field] = values[field] * 10 + (digit - b'0') as u16;
+                    assert!(values[field] <= u8::MAX as u16, "{}", USAGE);
+                    digits += 1;
+                }
+                b',' => {
+                    assert!(digits > 0, "{}", USAGE);
+                    field += 1;
+                    digits = 0;
+                }
+                _ => panic!("{}", USAGE),
+            }
+            index += 1;
+        }
+        assert!(field == 3 && digits > 0, "{}", USAGE);
+        Pins {
+            data_base: values[0] as u8,
+            clock_base: values[1] as u8,
+            output_enable: values[2] as u8,
+            address_base: values[3] as u8,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]

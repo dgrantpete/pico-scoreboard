@@ -8,6 +8,19 @@
 //! 5. corner + center markers (geometry, row addressing, scan order)
 //!
 //! Exists to prove the driver, not to be a product.
+//!
+//! # Which GPIOs
+//!
+//! `Pins::SCOREBOARD` unless the build sets `HUB75_DIAG_PINS` to the four
+//! base pins, `data,clock,oe,address`:
+//!
+//! ```text
+//! HUB75_DIAG_PINS=0,6,8,9 cargo build --release
+//! ```
+//!
+//! A build-time choice with no default other than the original wiring, because
+//! this binary drives fourteen GPIOs as outputs the moment it starts: on a
+//! board wired differently those pins are something else's.
 
 #![no_std]
 #![no_main]
@@ -17,12 +30,19 @@ use defmt_rtt as _;
 use embassy_executor::Spawner;
 use embassy_time::{Duration, Ticker, Timer};
 use hub75::display::{FrameBytes, Hub75Display};
-use hub75::driver::{Config, Hub75Driver};
+use hub75::driver::{Config, Hub75Driver, Pins};
 use hub75::geometry::{HEIGHT, RGB888_FRAME_BYTES, WIDTH};
 use panic_probe as _;
 use static_cell::ConstStaticCell;
 
 static FRAME: ConstStaticCell<FrameBytes> = ConstStaticCell::new([0; RGB888_FRAME_BYTES]);
+
+/// The panel's base pins for this build. See the module docs. A malformed
+/// list is a compile error: `Pins::from_list` panics, and this is a `const`.
+const PINS: Pins = match option_env!("HUB75_DIAG_PINS") {
+    Some(text) => Pins::from_list(text),
+    None => Pins::SCOREBOARD,
+};
 
 type Display = Hub75Display<'static, Hub75Driver>;
 
@@ -33,9 +53,17 @@ async fn main(_spawner: Spawner) {
     let system_clock_hz = embassy_rp::clocks::clk_sys_freq();
 
     let pac = rp235x_pac::Peripherals::take().unwrap();
-    let driver = Hub75Driver::new(pac.PIO0, pac.DMA, Config::defaults(system_clock_hz));
+    let config = Config {
+        pins: PINS,
+        ..Config::defaults(system_clock_hz)
+    };
+    let driver = Hub75Driver::new(pac.PIO0, pac.DMA, config);
     info!(
-        "hub75 driver up: sys {} Hz, refresh {} Hz (target 120)",
+        "hub75 driver up on data {} clock {} oe {} address {}: sys {} Hz, refresh {} Hz (target 120)",
+        PINS.data_base,
+        PINS.clock_base,
+        PINS.output_enable,
+        PINS.address_base,
         system_clock_hz,
         driver.refresh_rate() as u32
     );
