@@ -474,3 +474,37 @@ been flashed to anything.
   `firmware-rs/app/src/inputs.rs`, `poller.rs` (the `KNOB` position signal,
   `Command::KnobPress`, `Board::hear`), `brightness.rs`. The hardware
   description's is listed in section 8.
+
+## 10. What has run on hardware (hardware description)
+
+Rehearsed on 2026-12-22 against the staging backend, on a bare Pico 2 W
+running the released `2026.12.21-9c34c54` with the bootloader, flashed from
+one `usb-image` file. Nothing is wired to it, so this proves the hop, the
+pin functions and the storage, not a panel, buttons or a sensor.
+
+- **The first hop.** The released firmware found candidate
+  `2026.12.22-2053105` by itself, installed it and swapped. The new image
+  booted on trial with nothing stored, drove nothing, fetched its row, bound
+  it at 6 s of uptime without restarting, was confirmed at 36 s and stored
+  the description as proven.
+- **The pins.** `GET /api/hardware/pins` then showed GP11 to GP21 and GP26 to
+  GP28 as PIO0 outputs, GP10 and GP22 as PIO1 inputs with pull-ups, GP0 and
+  GP1 on I2C with pull-ups, and GP2 to GP9 untouched: what the fixed-pin
+  firmware set up.
+- **A restart** bound the proven description from flash at 0 s.
+- **A changed row** (the sensor removed, on staging only) was staged, run as
+  a candidate after a reset ("boot 1 of 2") and proven 30 s later; GP0 and
+  GP1 were then untouched.
+- **The device's own API** refused an invalid description with the reason
+  (`display.data_base claims GP23, which is not on the Pico 2 W's headers`)
+  and held a valid one without displacing the backend's.
+- **The backend's gate** withheld firmware from a request with no chip ID or
+  an unknown one, and offered it to an ID with a row.
+
+Not run on hardware: the give-up at 300 s for a trial image that cannot bind,
+and the rollback that follows. Replaying it needs a unit on the old firmware
+with nothing stored, which is another wired flash; the gate and the stored
+record prevent arranging it over the air (BACKLOG 146). The rule is
+host-tested, and the revert is the watchdog starve the update path already
+used. A unit that sat unbound and unconfirmed would be put back on its old
+firmware by a power cycle.
