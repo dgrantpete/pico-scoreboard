@@ -53,11 +53,21 @@
 //! space, which was a flash file and is now the RAM ring: `log_entries` (how
 //! many the ring is holding) and `log_latest_seq` (the newest sequence number,
 //! which is also the cursor a client would resume from).
+//!
+//! # Which unit this is, and what it thinks it is wired as
+//!
+//! Two keys came with hardware descriptions, and neither has a MicroPython
+//! counterpart. `device_id` is the chip's ID, the sixteen hex digits the unit
+//! sends as `X-Device-Id` and the backend's device table is keyed by: it is
+//! here so that a unit nobody has described can be asked who it is, which is
+//! the first thing needed to describe it. `hardware` is where the unit stands
+//! with its description ([`HardwareStatus`]): a unit with a dark panel says
+//! why from here, because it cannot say it on the panel.
 
 use serde::Serialize;
 
 use crate::net::status::NetStatus;
-use crate::{ringlog, supervise};
+use crate::{hardware, ringlog, supervise};
 
 /// The version string `main.py` reported from `ota.current_version()`.
 ///
@@ -73,6 +83,60 @@ use crate::{ringlog, supervise};
 /// the whole string for the tooltip, because the release is what an owner
 /// compares against what was published.
 pub const APP_VERSION: &str = concat!(env!("FW_VERSION"), "+", env!("LINK_PROFILE"));
+
+/// Where the unit stands with its hardware description.
+#[derive(Debug, Serialize)]
+pub struct HardwareStatus {
+    /// One of five words:
+    ///
+    /// - `none`: the unit holds no description, and drives nothing off the
+    ///   Pico module. The panel is dark; everything else runs.
+    /// - `unstored`: driven from a description held in memory, because the
+    ///   firmware image is on trial and writes nothing until it is confirmed.
+    /// - `candidate`: driven from a description that is in flash and has not
+    ///   yet stayed up for thirty seconds on this unit.
+    /// - `proven`: driven from the description proven on this unit.
+    /// - `failed`: bound to a description whose hardware did not start.
+    ///   `reason` says why.
+    pub state: &'static str,
+    /// Where the description the unit is bound to came from: `backend`, its
+    /// row in the backend's table, or `local`, set through this unit's
+    /// `PUT /api/hardware`. `null` when it is bound to none.
+    pub source: Option<&'static str>,
+    /// Why the unit is not running the description on offer, in words, when
+    /// there is something to say: the backend holds no row, its row is
+    /// refused and for what, a different one is waiting for the firmware
+    /// image to be confirmed. For a person; the wording is not a contract.
+    pub reason: Option<heapless::String<REASON_BYTES>>,
+    /// A description set through `PUT /api/hardware` is held in memory and is
+    /// not what the unit is running as its own. It is waiting, for one of the
+    /// reasons `reason` gives, and a reset loses it.
+    pub waiting_local: bool,
+}
+
+/// Room for the longest `reason`: a refused row's, which quotes the
+/// description's own complaint. A longer one is cut short, not dropped.
+const REASON_BYTES: usize = 192;
+
+impl HardwareStatus {
+    fn read() -> HardwareStatus {
+        use core::fmt::Write as _;
+
+        let status = hardware::status();
+        HardwareStatus {
+            state: status.state,
+            source: status.source.map(|source| source.as_str()),
+            reason: status.reason.map(|reason| {
+                let mut text = heapless::String::new();
+                // Whatever fits. `write!` stops at the first piece that does
+                // not, and the pieces before it are already in.
+                let _ = write!(text, "{reason}");
+                text
+            }),
+            waiting_local: status.waiting_local,
+        }
+    }
+}
 
 /// The response body. Field order is the response's; the SPA reads by name.
 #[derive(Debug, Serialize)]
@@ -124,6 +188,10 @@ pub struct Status {
     /// a suffix that is a `Debug` rendering of an enum is not a contract worth
     /// parsing.
     pub watchdog_always_on: bool,
+    /// The chip's ID, as the unit sends it in `X-Device-Id`: sixteen lowercase
+    /// hex digits, or `unknown` if it did not read. See the module docs.
+    pub device_id: &'static str,
+    pub hardware: HardwareStatus,
 }
 
 impl Status {
@@ -157,6 +225,8 @@ impl Status {
             watchdog_always_on: supervise::WATCHDOG_ALWAYS_ON,
             ota_state: ota_state.as_str(),
             ota_progress,
+            device_id: crate::storage::device_id(),
+            hardware: HardwareStatus::read(),
         };
 
         match crate::net::status::read() {

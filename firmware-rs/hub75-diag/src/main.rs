@@ -11,16 +11,18 @@
 //!
 //! # Which GPIOs
 //!
-//! `Pins::SCOREBOARD` unless the build sets `HUB75_DIAG_PINS` to the four
-//! base pins, `data,clock,oe,address`:
+//! The ones the build names in `HUB75_DIAG_PINS`, as the four base pins,
+//! `data,clock,oe,address`:
 //!
 //! ```text
 //! HUB75_DIAG_PINS=0,6,8,9 cargo build --release
 //! ```
 //!
-//! A build-time choice with no default other than the original wiring, because
-//! this binary drives fourteen GPIOs as outputs the moment it starts: on a
-//! board wired differently those pins are something else's.
+//! A build-time choice with no default, because this binary drives fourteen
+//! GPIOs as outputs the moment it starts and boards are not all wired alike:
+//! on the wrong board those pins are something else's. The units with two
+//! buttons are `16,26,28,11`. This binary reads no hardware description; the
+//! firmware does, and has no pins of its own at all.
 
 #![no_std]
 #![no_main]
@@ -37,11 +39,15 @@ use static_cell::ConstStaticCell;
 
 static FRAME: ConstStaticCell<FrameBytes> = ConstStaticCell::new([0; RGB888_FRAME_BYTES]);
 
-/// The panel's base pins for this build. See the module docs. A malformed
-/// list is a compile error: `Pins::from_list` panics, and this is a `const`.
+/// The panel's base pins for this build. See the module docs. A missing or
+/// malformed list is a compile error: this is a `const`, and both arms that
+/// do not yield pins panic.
 const PINS: Pins = match option_env!("HUB75_DIAG_PINS") {
     Some(text) => Pins::from_list(text),
-    None => Pins::SCOREBOARD,
+    None => panic!(
+        "set HUB75_DIAG_PINS to this board's panel pins, data,clock,oe,address: \
+         16,26,28,11 on a unit with two buttons"
+    ),
 };
 
 type Display = Hub75Display<'static, Hub75Driver>;
@@ -53,11 +59,7 @@ async fn main(_spawner: Spawner) {
     let system_clock_hz = embassy_rp::clocks::clk_sys_freq();
 
     let pac = rp235x_pac::Peripherals::take().unwrap();
-    let config = Config {
-        pins: PINS,
-        ..Config::defaults(system_clock_hz)
-    };
-    let driver = Hub75Driver::new(pac.PIO0, pac.DMA, config);
+    let driver = Hub75Driver::new(pac.PIO0, pac.DMA, Config::defaults(PINS, system_clock_hz));
     info!(
         "hub75 driver up on data {} clock {} oe {} address {}: sys {} Hz, refresh {} Hz (target 120)",
         PINS.data_base,

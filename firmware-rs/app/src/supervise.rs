@@ -513,13 +513,15 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
 // The watchdog
 // ---------------------------------------------------------------------------
 
-/// The gate is [`scoreboard_model::poll::gate`], where it is host-tested.
+/// The gate is [`scoreboard_model::poll::gate`], where it is host-tested, and
+/// so is what becomes of an image the bootloader has not been told to keep
+/// ([`scoreboard_model::poll::confirm`]).
 ///
-/// Nothing about it needs a peripheral: it is a decision over two numbers and a
-/// boolean, which is exactly the kind of thing SPEC §2's crate-boundary rule
-/// says belongs where a desktop can run it. What stays here is reading the
-/// signals and acting on the verdict.
-use scoreboard_model::poll::{Unhealthy, gate};
+/// Nothing about either needs a peripheral: each is a decision over a few
+/// numbers and booleans, which is exactly the kind of thing SPEC §2's
+/// crate-boundary rule says belongs where a desktop can run it. What stays
+/// here is reading the signals and acting on the verdict.
+use scoreboard_model::poll::{Confirm, Evidence, Unconfirmed, Unhealthy, confirm, gate};
 
 /// Whether recovery is mandatory on this build: the watchdog always armed and
 /// the health gate always allowed to starve it, whatever `watchdog.enabled`
@@ -590,10 +592,11 @@ pub async fn watchdog(
 
     let mut ticker = Ticker::every(interval);
     let mut previous_frame = FRAME_SEQ.load(Ordering::Relaxed);
-    // A trial image has to earn `mark_booted`, and this task is where both
-    // halves of the evidence already arrive. Under `link-standalone` there is
-    // no bootloader, `needs_confirm` is false from the first line, and none of
-    // what follows costs anything.
+    // A trial image has to earn `mark_booted`, and this task is where the
+    // evidence already arrives: the render loop's ticks, the poller's health,
+    // and whether the unit is running from a hardware description. Under
+    // `link-standalone` there is no bootloader, `needs_confirm` is false from
+    // the first line, and none of what follows costs anything.
     let mut needs_confirm = crate::ota::needs_confirm();
     let mut ever_stalled = false;
     loop {
@@ -608,30 +611,67 @@ pub async fn watchdog(
         let health = poller::health();
         let uptime_s = Instant::now().as_secs() as u32;
 
-        if needs_confirm && !ever_stalled && uptime_s >= CONFIRM_MIN_UPTIME_S {
-            // In setup mode there is no poller, so there is no answer to wait
-            // for — the same reason `poll_interval_s` is `None` there.
-            let answered = poll_interval_s.is_none() || health.since_answer_s.is_some();
-            let overdue = uptime_s >= CONFIRM_DEADLINE_S;
-            // `net::status` is published by whichever provisioning arm won, so
-            // it being set is exactly "the network phase resolved".
-            let provisioned = crate::net::status::read().is_some();
-            if provisioned && (answered || overdue) {
-                if answered {
-                    crate::error!("ota: health gate passed at {} s; image confirmed", uptime_s);
-                } else {
-                    crate::error!(
-                        "ota: confirming at {} s with no backend answer - the image boots, renders and has a network, and leaving it unconfirmed would revert it at the next power cut",
-                        uptime_s
-                    );
+        if needs_confirm {
+            let image = Unconfirmed {
+                ever_stalled,
+                uptime_s,
+                // `net::status` is published by whichever provisioning arm
+                // won, so it being set is exactly "the network phase
+                // resolved".
+                provisioned: crate::net::status::read().is_some(),
+                // In setup mode there is no poller, so there is no answer to
+                // wait for — the same reason `poll_interval_s` is `None`
+                // there.
+                answered: poll_interval_s.map(|_| health.since_answer_s.is_some()),
+                // Whether a display is being driven from the unit's
+                // hardware description. For an image on trial that is what
+                // makes it worth keeping; for one the bootloader rolled back
+                // to, the question is not asked.
+                wiring: crate::hardware::trial(),
+            };
+            match confirm(&image) {
+                Confirm::Wait => {}
+                Confirm::Now(evidence) => {
+                    match evidence {
+                        Evidence::Whole => crate::error!(
+                            "ota: health gate passed at {} s; image confirmed",
+                            uptime_s
+                        ),
+                        Evidence::Deadline => crate::error!(
+                            "ota: confirming at {} s with no backend answer - the image boots, renders and has a network, and leaving it unconfirmed would revert it at the next power cut",
+                            uptime_s
+                        ),
+                    }
+                    needs_confirm = !crate::ota::confirm();
+                    if !needs_confirm {
+                        // What the image was bound to from memory can go to
+                        // flash now, and whoever owns it is told at once.
+                        crate::hardware::image_confirmed();
+                    }
                 }
-                needs_confirm = !crate::ota::confirm();
+                Confirm::GiveUp => {
+                    // The record first, as below: after the reset it is the
+                    // only thing that will say why the old image is back.
+                    let mut crumb = describe(Cause::WatchdogStarved);
+                    crumb.set_message(format_args!(
+                        "watchdog starved: this trial image was driving no display from a hardware description after {uptime_s} s; the bootloader puts the previous image back"
+                    ));
+                    stash_breadcrumb(&crumb);
+                    crate::error!(
+                        "ota: no display is being driven from a hardware description at {} s; giving this image up, hardware reset within {} ms",
+                        uptime_s,
+                        timeout_ms
+                    );
+                    core::future::pending::<()>().await;
+                    unreachable!()
+                }
             }
         }
 
         // No exemption for a trial image: one whose requests go unanswered
         // starves here and the bootloader reverts it, before the confirm above
-        // can reach its deadline. That is deliberate — see CONFIRM_DEADLINE_S.
+        // can reach its deadline. That is deliberate — see
+        // `scoreboard_model::poll::CONFIRM_DEADLINE_S`.
         let Some(reason) = gate(ticked, poll_interval_s, &health) else {
             hardware.feed(timeout);
             continue;
@@ -798,61 +838,13 @@ pub async fn boot_feeder() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Confirming a trial image
-// ---------------------------------------------------------------------------
-
-/// How long core 1 must have been ticking, without a gap, before a trial image
-/// is confirmed.
-///
-/// 30 s, and it is a floor rather than the binding constraint. On a healthy
-/// station-mode device the gate is satisfied by the *first poll answer*, which
-/// lands after provisioning (a join is <= 20 s by default) plus a tick — so
-/// this number really decides the AP-mode case, where there is no poller and no
-/// answer to wait for.
-///
-/// Three things set it:
-///
-/// * It is more than three times [`BOOT_WATCHDOG_TIMEOUT_MS`], so an image that
-///   feeds the watchdog for a while and *then* wedges still has to survive
-///   three full watchdog windows before it is called good.
-/// * It comfortably covers a normal join, so a healthy update is confirmed
-///   because it worked rather than because a timer expired.
-/// * It is short enough that the trial window does not straddle an ordinary
-///   evening's worth of opportunities to unplug the thing.
-const CONFIRM_MIN_UPTIME_S: u32 = 30;
-
-/// When to confirm on the weaker evidence, and why there is a deadline at all.
-///
-/// The strong gate wants a poll answer, and that is right — the failure worth
-/// catching is an image whose networking is broken. But "the backend is
-/// unreachable" and "this image is broken" look identical from here, and a
-/// device that never confirms is not neutral: it is **armed**. The next power
-/// cut, days later, silently reverts a perfectly good image, and the owner sees
-/// an unexplained downgrade with nothing in any log tying it to the outage.
-///
-/// So after ten minutes of an image that boots, renders and has brought its
-/// network up, this confirms on that evidence alone and says so at ERROR.
-/// Reverting would not have fixed an unreachable backend, and an update that
-/// quietly un-installs itself a week later is worse than one that is kept.
-///
-/// **Since the health gate became mandatory on every unit that can be in a
-/// trial at all ([`WATCHDOG_ALWAYS_ON`], 2026-10-14), this deadline is reachable
-/// only by a trial that has not sent a request** — the quiet pollers the gate
-/// deliberately leaves alone: no sports enabled, or an `api.url` that does not
-/// parse. A trial whose requests go unanswered starves at about three poll
-/// intervals, long before ten minutes, and the bootloader reverts it.
-///
-/// That is a choice, not an oversight, and it is the opposite of the argument
-/// above for this one case. The two ways to be wrong are not symmetric on a
-/// fleet nobody can touch: an image with broken networking that confirms here
-/// can never take another update, and gets fixed with a USB cable in a friend's
-/// living room; a good image reverted over an outage in its first minute leaves
-/// the unit on its old, working image, visible in the backend's request log,
-/// and gets fixed by publishing a new version string. The window is also
-/// narrow — a trial boots seconds after a download that worked, and needs only
-/// one answer.
-const CONFIRM_DEADLINE_S: u32 = 600;
+// The two numbers a trial is confirmed by, and the arguments for each, moved
+// with the decision that reads them: `scoreboard_model::poll::CONFIRM_MIN_UPTIME_S`
+// and `CONFIRM_DEADLINE_S`. One relation between them and this file is
+// checked here, because it is this file's constant: the floor is more than
+// three of the bootloader's watchdog windows.
+const _: () =
+    assert!(scoreboard_model::poll::CONFIRM_MIN_UPTIME_S * 1_000 > 3 * BOOT_WATCHDOG_TIMEOUT_MS);
 
 /// `POST /api/reboot`'s signal.
 static REBOOT: Signal<CriticalSectionRawMutex, ()> = Signal::new();

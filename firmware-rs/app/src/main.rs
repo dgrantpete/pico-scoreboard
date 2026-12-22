@@ -11,6 +11,16 @@
 //! thing that talks to the backend. Storage, inputs, supervision and OTA sit
 //! beside it.
 //!
+//! # No pin of the headers is named here
+//!
+//! This file takes every peripheral out of `Peripherals` and says who gets
+//! it, and for the Pico's twenty-six header pins the answer is the same for
+//! all of them: [`pins::Header`], whole, inside [`hardware::Parts`]. What each
+//! pin is for is not decided at build time. It is in the unit's hardware
+//! description ([`hardware`]'s module docs), and a unit that holds none drives
+//! none of them. The four GPIOs that are named below go to the radio, which
+//! is on the module and wired the same on every Pico 2 W.
+//!
 //! # Two PACs, one chip, and a contract that cannot be compiled
 //!
 //! This binary links **two** peripheral access crates. `hub75` drives PIO and
@@ -49,11 +59,13 @@ mod config;
 mod diag;
 mod display_core1;
 mod event;
+mod hardware;
 mod http;
 mod inputs;
 mod led;
 mod logos;
 mod net;
+mod pins;
 mod poller;
 mod probe;
 mod ringlog;
@@ -72,7 +84,6 @@ use embassy_executor::Executor;
 use embassy_rp::multicore::{Stack, spawn_core1};
 use embassy_rp::watchdog::Watchdog;
 use hub75::display::{FrameBytes, Hub75Display};
-use hub75::driver::{Config, Hub75Driver, Pins};
 use hub75::geometry::RGB888_FRAME_BYTES;
 use scoreboard_model::{SnapshotChannel, Store};
 use static_cell::{ConstStaticCell, StaticCell};
@@ -84,94 +95,6 @@ use static_cell::{ConstStaticCell, StaticCell};
 // cannot both exist and why the release one does not log.
 #[cfg(debug_assertions)]
 use panic_probe as _;
-
-/// A bench build for a board wired differently from [`Pins::SCOREBOARD`]: the
-/// panel's four base pins, `data,clock,oe,address`, from the build's
-/// `SCOREBOARD_BENCH_PINS`. `None` in every ordinary build.
-///
-/// ```text
-/// SCOREBOARD_BENCH_PINS=0,6,8,9 cargo build --release --features diag
-/// ```
-///
-/// It says where the panel is and nothing about anything else, so a build that
-/// sets it starts **neither the buttons nor the light sensor**: their GPIOs
-/// (10 and 22, 0 and 1) are fixed in this file, and on a board with another
-/// wiring those pins belong to something else — the panel's own lines, on the
-/// one this was written for. The panel pins are the only ones such an image
-/// drives, unless [`BENCH_KNOB`] adds the knob's.
-///
-/// A stopgap with one job, bringing up a newly wired board, until the device
-/// reads its wiring from a stored description instead of from this file.
-const BENCH_PANEL_PINS: Option<Pins> = match option_env!("SCOREBOARD_BENCH_PINS") {
-    Some(list) => Some(Pins::from_list(list)),
-    None => None,
-};
-
-/// The bench board's rotary encoder: channel A, channel B and the push switch
-/// on GPIO 18, 19 and 20, from the build's `SCOREBOARD_BENCH_KNOB`. `false` in
-/// every ordinary build.
-///
-/// ```text
-/// SCOREBOARD_BENCH_PINS=0,6,8,9 SCOREBOARD_BENCH_KNOB=18,19,20 cargo build --release --features diag
-/// ```
-///
-/// The value is checked rather than read. A pin here is a type, taken out of
-/// `Peripherals` by name, so the one wiring this stopgap can drive is the one
-/// written into it; any other list is refused at compile time rather than
-/// built into an image that listens on the wrong pins. It needs
-/// [`BENCH_PANEL_PINS`] as well, because the buttons' pins are free for the
-/// panel only on a board that says where its panel is.
-///
-/// The same stopgap as [`BENCH_PANEL_PINS`], with the same end: a stored
-/// description of the wiring.
-const BENCH_KNOB: bool = match option_env!("SCOREBOARD_BENCH_KNOB") {
-    Some(list) => {
-        assert!(
-            same_text(list, "18,19,20"),
-            "SCOREBOARD_BENCH_KNOB: the only wiring this stopgap has is 18,19,20 (channel A, channel B, switch)"
-        );
-        true
-    }
-    None => false,
-};
-
-/// `==` on two strings, for the constants above: `str`'s own is not `const`.
-const fn same_text(left: &str, right: &str) -> bool {
-    let (left, right) = (left.as_bytes(), right.as_bytes());
-    if left.len() != right.len() {
-        return false;
-    }
-    let mut index = 0;
-    while index < left.len() {
-        if left[index] != right[index] {
-            return false;
-        }
-        index += 1;
-    }
-    true
-}
-
-// A published image goes to every unit, and every unit but the one on the
-// bench is wired as `Pins::SCOREBOARD` with two buttons. `publish-fw` is the
-// only thing that stamps a version, so anything it built must not carry either
-// override.
-const _: () = {
-    let version = env!("FW_VERSION").as_bytes();
-    let unpublished =
-        version.len() >= 3 && version[0] == b'd' && version[1] == b'e' && version[2] == b'v';
-    assert!(
-        BENCH_PANEL_PINS.is_none() || unpublished,
-        "SCOREBOARD_BENCH_PINS is set in a published build"
-    );
-    assert!(
-        !BENCH_KNOB || unpublished,
-        "SCOREBOARD_BENCH_KNOB is set in a published build"
-    );
-    assert!(
-        !BENCH_KNOB || BENCH_PANEL_PINS.is_some(),
-        "SCOREBOARD_BENCH_KNOB needs SCOREBOARD_BENCH_PINS: the knob is on the bench board"
-    );
-};
 
 /// Core 1's stack.
 ///
@@ -330,7 +253,8 @@ fn main() -> ! {
     // Read before the watchdog task can arm it again, and logged because it is
     // the one fact that separates "somebody pulled the plug" from "this device
     // reset itself" — which is exactly the question BACKLOG 69 left open.
-    match watchdog.reset_reason() {
+    let reset_reason = watchdog.reset_reason();
+    match reset_reason {
         Some(embassy_rp::watchdog::ResetReason::TimedOut) => defmt::warn!(
             "boot: the previous run ended in a watchdog timeout{=str}",
             if has_previous_record {
@@ -340,7 +264,7 @@ fn main() -> ! {
             }
         ),
         Some(embassy_rp::watchdog::ResetReason::Forced) => defmt::info!(
-            "boot: reset was forced (probe, POST /api/reboot, an update, or a setup-mode retry{=str})",
+            "boot: reset was forced (probe, POST /api/reboot, an update, a new hardware description, or a setup-mode retry{=str})",
             if has_previous_record {
                 "; see /api/logs/previous"
             } else {
@@ -350,37 +274,26 @@ fn main() -> ! {
         None => defmt::info!("boot: power-on or SYSRESETREQ"),
     }
 
+    // What this unit is wired as, out of flash: the last of the boot's reads,
+    // and, for a description still on trial, the write that counts this boot
+    // of it. Here because that write has to land before any pin it names
+    // moves, and because it is free before core 1 starts. A reset that was
+    // not a watchdog's is a power-on, which gives a description that had used
+    // up its boots one more go.
+    let wiring = hardware::load(reset_reason.is_none());
+
     let pac = rp235x_pac::Peripherals::take().expect("rp235x-pac peripherals already taken");
-    let panel = Config {
-        pins: match BENCH_PANEL_PINS {
-            Some(pins) => pins,
-            None => Pins::SCOREBOARD,
-        },
-        ..Config::defaults(system_clock_hz)
-    };
-    if let Some(pins) = BENCH_PANEL_PINS {
-        crate::error!(
-            "bench build: panel on data {} clock {} oe {} address {}; {}, light sensor not started",
-            pins.data_base,
-            pins.clock_base,
-            pins.output_enable,
-            pins.address_base,
-            if BENCH_KNOB {
-                "knob on 18, 19 and 20"
-            } else {
-                "buttons not started"
-            }
-        );
-    }
-    let driver = Hub75Driver::new(pac.PIO0, pac.DMA, panel);
     defmt::info!(
-        "scoreboard-app {=str} up ({=str} image): sys {} Hz, panel refresh {} Hz",
+        "scoreboard-app {=str} up ({=str} image): sys {} Hz",
         ota::VERSION,
         env!("LINK_PROFILE"),
-        system_clock_hz,
-        driver.refresh_rate() as u32
+        system_clock_hz
     );
-    let display = Hub75Display::new(FRAME.take(), driver);
+    // No panel yet. Its driver is built once the unit's description says
+    // which pins it is on, and handed to core 1 then (`hardware::start`);
+    // until that happens the render loop draws to this surface and shows it
+    // to nobody.
+    let display = Hub75Display::new(FRAME.take(), display_core1::Panel::Absent);
 
     // Handed out once: core 0 keeps the publisher, core 1 takes the reader.
     let (publisher, reader) = CHANNEL.split();
@@ -422,40 +335,56 @@ fn main() -> ! {
         clk: peripherals.PIN_29,
     };
 
-    // Everything the boot hands to whichever provisioning arm wins. The controls
-    // and the watchdog are both *after the network phase* by design — the
-    // controls because there is no poller to send presses to in setup mode, and
-    // the watchdog because arming it around a blocking Wi-Fi join would reset
-    // the device mid-join. `main.py` ordered both the same way. Under a
-    // bootloader that ordering leaves the 8 s watchdog unfed for the whole
-    // network phase — `supervise::boot_feeder`, spawned below, is the bridge.
-    let deferred = net::Deferred {
-        inputs: match (BENCH_PANEL_PINS.is_some(), BENCH_KNOB) {
-            // Every unit but the bench board: two buttons.
-            (false, _) => Some(inputs::InputPeripherals {
-                pio: peripherals.PIO1,
-                controls: inputs::Controls::Buttons {
-                    a: peripherals.PIN_10,
-                    b: peripherals.PIN_22,
-                },
-            }),
-            (true, true) => Some(inputs::InputPeripherals {
-                pio: peripherals.PIO1,
-                controls: inputs::Controls::Knob {
-                    a: peripherals.PIN_18,
-                    b: peripherals.PIN_19,
-                    switch: peripherals.PIN_20,
-                },
-            }),
-            (true, false) => None,
+    // Everything a hardware description can ask for, and none of it given to
+    // anything yet: the twenty-six header pins, the two I2C controllers, the
+    // controls' PIO block, and the panel's PIO and DMA blocks as `hub75`
+    // takes them. `hardware::start` spends it, whole and once, when the unit
+    // is bound to a description — in a moment if one was in flash, minutes
+    // from now if it has to be asked for, never on a unit nobody has
+    // described.
+    let parts = hardware::Parts {
+        header: pins::Header::new(
+            peripherals.PIN_0,
+            peripherals.PIN_1,
+            peripherals.PIN_2,
+            peripherals.PIN_3,
+            peripherals.PIN_4,
+            peripherals.PIN_5,
+            peripherals.PIN_6,
+            peripherals.PIN_7,
+            peripherals.PIN_8,
+            peripherals.PIN_9,
+            peripherals.PIN_10,
+            peripherals.PIN_11,
+            peripherals.PIN_12,
+            peripherals.PIN_13,
+            peripherals.PIN_14,
+            peripherals.PIN_15,
+            peripherals.PIN_16,
+            peripherals.PIN_17,
+            peripherals.PIN_18,
+            peripherals.PIN_19,
+            peripherals.PIN_20,
+            peripherals.PIN_21,
+            peripherals.PIN_22,
+            peripherals.PIN_26,
+            peripherals.PIN_27,
+            peripherals.PIN_28,
+        ),
+        controllers: brightness::Controllers {
+            i2c0: peripherals.I2C0,
+            i2c1: peripherals.I2C1,
         },
-        watchdog,
+        pio1: peripherals.PIO1,
+        pio0: pac.PIO0,
+        dma: pac.DMA,
         system_clock_hz,
     };
 
-    // Core 1 starts from `RenderSettings::new()` and the driver from
+    // Core 1 starts from `RenderSettings::new()` and a panel's driver from
     // `Config::defaults`, neither of which has seen the stored configuration —
-    // so it is sent once here, with every hook on.
+    // so it is sent once here, with every hook on. It waits in its mailbox
+    // until there is a driver to apply it to (`display_core1`'s module docs).
     settings::publish_display(settings::DisplayUpdate::boot(&boot_config));
 
     let store = STORE.init(Store::new());
@@ -474,6 +403,21 @@ fn main() -> ! {
         // until a provisioning arm wins.
         #[cfg(feature = "link-boot-integrated")]
         spawner.spawn(defmt::unwrap!(supervise::boot_feeder()));
+        // The hardware, from the description that was in flash, if one was:
+        // the panel's driver is built and handed to core 1 here, and the
+        // brightness loop started, before the network phase and in both
+        // modes — a setup screen has to be on the panel, and should dim in a
+        // dark room too. A unit with no description starts none of it.
+        let hardware = hardware::Sync::boot(wiring, parts, spawner);
+        // Everything the boot hands to whichever provisioning arm wins. The
+        // controls and the watchdog are both *after the network phase* by
+        // design — the controls because there is no poller to send presses
+        // to in setup mode, and the watchdog because arming it around a
+        // blocking Wi-Fi join would reset the device mid-join. `main.py`
+        // ordered both the same way. Under a bootloader that ordering leaves
+        // the 8 s watchdog unfed for the whole network phase —
+        // `supervise::boot_feeder`, spawned above, is the bridge.
+        let deferred = net::Deferred { hardware, watchdog };
         // Owns the store and the publisher through the boot — together they are
         // what draws the startup screen — and hands both to whichever mode
         // wins. On the station path that is the poller; in setup mode nothing
@@ -483,20 +427,5 @@ fn main() -> ! {
         )));
         spawner.spawn(defmt::unwrap!(supervise::liveness(stack_probe, core0_stack)));
         spawner.spawn(defmt::unwrap!(supervise::reboot_on_request()));
-        // Both modes, always: a setup screen in a dark room should dim too, and
-        // an absent sensor is a supported configuration either way. Except on
-        // a bench board with another wiring, where GPIO 0 and 1 are not the
-        // sensor's: the loop runs there without a sensor, so the brightness
-        // setting still moves the panel.
-        let light_sensor = if BENCH_PANEL_PINS.is_none() {
-            Some(brightness::SensorPeripherals {
-                i2c: peripherals.I2C0,
-                sda: peripherals.PIN_0,
-                scl: peripherals.PIN_1,
-            })
-        } else {
-            None
-        };
-        spawner.spawn(defmt::unwrap!(brightness::auto_brightness(light_sensor)));
     });
 }

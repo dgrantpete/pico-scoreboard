@@ -8,7 +8,8 @@
 //!   proven one;
 //! * [`image_trial`]: what all of that says about confirming new firmware.
 //!
-//! The firmware does what they return and decides nothing itself.
+//! The firmware does what they return and decides nothing itself. How long it
+//! waits between askings is here too ([`ask_again_seconds`]).
 //!
 //! # Bound once
 //!
@@ -36,10 +37,12 @@
 //! * **Firmware on trial: the trial itself.** Nothing is written. The unit is
 //!   bound from memory, and any reset makes the bootloader put the previous
 //!   firmware back, which finds flash as it left it. The image is confirmed
-//!   only once it has driven the unit from a description for
-//!   [`PROVING_SECONDS`], and one that is still unbound after
+//!   only once it has driven a display from a description for
+//!   [`PROVING_SECONDS`], and one that is still driving none after
 //!   [`UNBOUND_DEADLINE_SECONDS`] is given up on ([`image_trial`]). Only after
-//!   the image is confirmed is the description stored.
+//!   the image is confirmed is the description stored, and it is stored
+//!   before anything else is done about descriptions: before the backend is
+//!   asked again, and before any answer is weighed.
 //!
 //! The second is how a unit already in the field crosses over. Its old
 //! firmware has its pins compiled in and knows nothing of descriptions; the
@@ -64,10 +67,17 @@
 //! * **Prove**: when [`earned`] names a record, write it as the proven one,
 //!   remove the candidate, and take [`State::proved`]'s state. Power lost
 //!   between the two writes leaves both, and the next boot is one more trial
-//!   of what is already proven.
+//!   of what is already proven. **This step comes before every other,
+//!   whenever it is due**: [`earned`] is asked first each time the firmware
+//!   looks at its description at all, and while a record it names has not
+//!   been written, no answer is put to [`reconcile`]. A description that
+//!   carried a firmware trial is in flash before a different one can be
+//!   staged over it.
 //! * **Forget**: when an image on trial is confirmed, remove a set-aside
 //!   candidate from flash and from the [`State`]. What took the old firmware
 //!   down on that description may be what the new one fixed.
+//! * **Withdraw** ([`Decision::Withdraw`]): remove the candidate record and
+//!   take [`State::withdrawn`]'s state. Nothing restarts.
 //!
 //! Pulling the plug starts a set-aside candidate's count again. That is the
 //! one way a person standing at the unit can ask for another try.
@@ -139,7 +149,8 @@
 //!
 //! ```
 //! use scoreboard_hardware::sync::{
-//!     Answer, Bound, Decision, Image, Verdict, at_boot, earned, image_trial, reconcile,
+//!     Answer, Bound, Decision, Driving, Image, Verdict, at_boot, earned, image_trial,
+//!     reconcile,
 //! };
 //!
 //! // New firmware, swapped in a moment ago, on a unit that has never held a
@@ -148,7 +159,9 @@
 //! assert!(state.record().is_none());
 //!
 //! // The backend holds a row for it. It is bound at once, from memory.
-//! let row = br#"{"v":1,"i2c":[],"display":null,"light_sensor":null,
+//! let row = br#"{"v":1,"i2c":[],
+//!     "display":{"data_base":16,"clock_base":26,"output_enable":28,"address_base":11},
+//!     "light_sensor":null,
 //!     "controls":{"type":"buttons","a":10,"b":22},"panel_power":null}"#;
 //! let Decision::Bind(bound @ Bound::Unstored(_)) =
 //!     reconcile(&state, Image::OnTrial, Answer::Row(row), None)
@@ -157,10 +170,11 @@
 //! };
 //! let state = state.bind(bound);
 //!
-//! // Bound at 12 s of uptime: the image may be confirmed from 42 s on, and
-//! // nothing is stored until it has been.
-//! assert_eq!(image_trial(Image::OnTrial, Some(12), 41), Verdict::Wait);
-//! assert_eq!(image_trial(Image::OnTrial, Some(12), 42), Verdict::Clear);
+//! // Started at 12 s of uptime, and the row has a display: the image may be
+//! // confirmed from 42 s on, and nothing is stored until it has been.
+//! let driving = state.record().map(|record| Driving::of(record, 12));
+//! assert_eq!(image_trial(Image::OnTrial, driving, 41), Verdict::Wait);
+//! assert_eq!(image_trial(Image::OnTrial, driving, 42), Verdict::Clear);
 //! assert!(earned(&state, Image::OnTrial, Some(12), 42).is_none());
 //! assert!(earned(&state, Image::Confirmed, Some(12), 42).is_some());
 //! ```
@@ -185,13 +199,54 @@ pub const TRIAL_BOOTS: u8 = 2;
 /// unit that has just restarted from settling for long.
 pub const PROVING_SECONDS: u32 = 30;
 
-/// How much uptime a firmware image on trial is given to get bound.
+/// How much uptime a firmware image on trial is given to get bound, and to
+/// start a display from what it is bound to.
 ///
 /// Five minutes: room to join a network that is slow to come up and to ask
-/// the backend more than once. An image still unbound then has no description
-/// within reach, and the firmware it replaced, which is one reset away, drove
-/// the unit without needing one.
+/// the backend more than once. An image still driving no display then has no
+/// description within reach that gives it one, and the firmware it replaced,
+/// which is one reset away, drove the panel without needing one.
 pub const UNBOUND_DEADLINE_SECONDS: u32 = 300;
+
+/// How long an unbound unit waits between asking the backend what it is,
+/// while it is young.
+///
+/// Young is the [`UNBOUND_DEADLINE_SECONDS`] a firmware image on trial is
+/// given to get bound: fifteen askings in that time, so that a backend
+/// mid-deploy or a network slow to route costs the image a few of its tries
+/// and not its trial.
+pub const ASK_UNBOUND_YOUNG_SECONDS: u32 = 20;
+
+/// How long an unbound unit waits between askings from then on.
+///
+/// It is confirmed firmware by now, with a dark panel and nothing else to
+/// wait for, so it goes on asking: a row added to the table for it is taken
+/// up within the minute.
+pub const ASK_UNBOUND_SECONDS: u32 = 60;
+
+/// How long a bound unit waits between askings: an hour.
+///
+/// It asks once as it starts, and then this often. A change to a row is a
+/// correction to a unit that is already running, and waits for the next
+/// asking as a firmware update waits for the next check.
+pub const ASK_BOUND_SECONDS: u32 = 60 * 60;
+
+/// How many seconds to let pass before asking the backend again.
+///
+/// `bound` is whether the unit is bound to a description as the answer to the
+/// last asking left it, and `uptime_s` the uptime now. A unit asks once as it
+/// starts whatever it is bound to, and at once when a description is set on
+/// it or its firmware image is confirmed; this is the wait between the
+/// askings nothing prompted.
+pub const fn ask_again_seconds(bound: bool, uptime_s: u32) -> u32 {
+    if bound {
+        ASK_BOUND_SECONDS
+    } else if uptime_s < UNBOUND_DEADLINE_SECONDS {
+        ASK_UNBOUND_YOUNG_SECONDS
+    } else {
+        ASK_UNBOUND_SECONDS
+    }
+}
 
 /// Where a description came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -469,6 +524,17 @@ impl State {
         }
     }
 
+    /// Whether the candidate record in flash holds a description: the
+    /// candidate the unit is bound to, or one that was set aside.
+    ///
+    /// It is what a step that ends a candidate asks before it writes the
+    /// record's removal. **Prove** removes the candidate once the proven
+    /// record is written, and a description bound from memory by an image on
+    /// trial left no candidate to remove, unless one was set aside under it.
+    pub fn candidate_stored(&self) -> bool {
+        matches!(self.bound, Some(Bound::Candidate(_))) || self.set_aside.is_some()
+    }
+
     /// The state once `bound` is what the unit is bound to: after
     /// [`Decision::Bind`] and after [`Decision::Adopt`].
     ///
@@ -482,6 +548,15 @@ impl State {
         State {
             bound: Some(bound),
             set_aside,
+        }
+    }
+
+    /// The state once the candidate record has been removed and what the
+    /// unit is bound to is as it was: after [`Decision::Withdraw`].
+    pub fn withdrawn(self) -> State {
+        State {
+            set_aside: None,
+            ..self
         }
     }
 
@@ -587,6 +662,20 @@ pub enum Decision {
     /// The wiring the unit is bound to, from the other source. Write this
     /// over the record it replaces; nothing restarts.
     Adopt(Bound),
+    /// The unit is running its proven record, that wiring is what is on
+    /// offer, and a candidate that failed its trial here is still in flash:
+    /// remove the candidate record. Nothing restarts.
+    ///
+    /// A candidate is set aside and kept so that the firmware it took down
+    /// does not take it up again while it is still what is on offer. Once
+    /// the offer is back to what the unit runs, the candidate is nobody's
+    /// description, and all it can still do is run again: a power-on gives
+    /// any candidate in flash its boots back ([`at_boot`]), so a unit left
+    /// holding one would crash twice at every power-on from then on.
+    ///
+    /// Whose the proven record is, if that too has changed, is for the next
+    /// asking: the state this leaves gets [`Decision::Adopt`] then.
+    Withdraw,
 }
 
 /// Why nothing changes.
@@ -639,6 +728,9 @@ impl fmt::Display for Keep {
 ///
 /// **Bound** to that same wiring, nothing restarts. If it is now on offer
 /// from the other source it is adopted, so that the record says whose it is.
+/// And if it is the proven record, and a candidate that failed here is still
+/// in flash, confirmed firmware withdraws the candidate first
+/// ([`Decision::Withdraw`]).
 ///
 /// **Bound** to another, the offer is staged for the next boot; or held, on
 /// an image on trial.
@@ -691,6 +783,15 @@ pub fn reconcile(
     };
 
     if bound.record().description == offered.description {
+        // The offer is the proven record again, whatever was tried in
+        // between. An image on trial writes nothing, and has its own step
+        // for this when it is confirmed.
+        if image == Image::Confirmed
+            && matches!(bound, Bound::Proven(_))
+            && state.set_aside.is_some()
+        {
+            return Decision::Withdraw;
+        }
         if bound.record().source == offered.source {
             return Decision::Keep(Keep::Unchanged);
         }
@@ -751,6 +852,31 @@ pub fn earned(
     }
 }
 
+/// What a description has been driving on a unit, and since when: the
+/// hardware started from it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Driving {
+    /// The uptime, in seconds, at which the hardware started.
+    pub since_s: u32,
+    /// Whether a display is among what was started: the description has one.
+    pub display: bool,
+}
+
+impl Driving {
+    /// What starting `record`'s hardware at `since_s` of uptime set driving.
+    pub fn of(record: &Record, since_s: u32) -> Driving {
+        Driving {
+            since_s,
+            display: record.hardware().display().is_some(),
+        }
+    }
+
+    /// The uptime at which a display started being driven, if one is.
+    fn display_since_s(self) -> Option<u32> {
+        self.display.then_some(self.since_s)
+    }
+}
+
 /// What a unit's description says about the firmware image running it.
 ///
 /// One input to the decision that confirms a trial image or lets it be
@@ -761,36 +887,51 @@ pub enum Verdict {
     /// Nothing here stands in the way of confirming the image, or there is
     /// nothing to confirm.
     Clear,
-    /// Not yet: the unit is unbound with time still to run, or has been
-    /// driven from its description for less than [`PROVING_SECONDS`]. Do not
-    /// confirm, and go on feeding the watchdog.
+    /// Not yet: no display is being driven and there is time still to run,
+    /// or one has been driven from the unit's description for less than
+    /// [`PROVING_SECONDS`]. Do not confirm, and go on feeding the watchdog.
     Wait,
-    /// The image has had [`UNBOUND_DEADLINE_SECONDS`] and is driving nothing.
-    /// Stop feeding the watchdog: the reset puts the previous firmware back.
+    /// The image has had [`UNBOUND_DEADLINE_SECONDS`] and is driving no
+    /// display. Stop feeding the watchdog: the reset puts the previous
+    /// firmware back.
     Revert,
 }
 
-/// Judge a firmware image by whether it is driving the unit from a
+/// Judge a firmware image by whether it is driving a display from the unit's
 /// description.
 ///
-/// `bound_at_s` and `uptime_s` are as for [`earned`].
+/// `driving` is what the hardware has been running from the description the
+/// unit is bound to: `None` while it has not started, and for good if the
+/// start failed. `uptime_s` is the uptime now.
 ///
 /// Only an image on trial is judged. Confirmed firmware that finds itself
 /// unbound stays up and keeps asking: resetting it would change nothing, and
 /// a unit that is up can still be given a row, a description of its own, or
 /// an update.
 ///
-/// For an image on trial, being bound is what makes it worth keeping. One
-/// that is confirmed while unbound has replaced firmware that drove the panel
-/// with firmware that does not, and can no longer be taken back. So it is
-/// confirmed only after [`PROVING_SECONDS`] of driving from a description,
-/// and reverted if it is still unbound at [`UNBOUND_DEADLINE_SECONDS`] of
-/// uptime. A unit bound late is not reverted while its thirty seconds run.
-pub fn image_trial(image: Image, bound_at_s: Option<u32>, uptime_s: u32) -> Verdict {
+/// For an image on trial, lighting the panel is what makes it worth keeping.
+/// One that is confirmed while it drives none has replaced firmware that
+/// drove the panel with firmware that does not, and can no longer be taken
+/// back. So it is confirmed only after [`PROVING_SECONDS`] of driving a
+/// display from a description, and reverted if it is driving none at
+/// [`UNBOUND_DEADLINE_SECONDS`] of uptime. A display started late is not
+/// reverted while its thirty seconds run.
+///
+/// **A description with no display never clears a trial.** Bound to one, the
+/// unit's controls and sensor run and its panel pins are driven by nothing,
+/// which from the bootloader's side of a reset is a unit that went dark when
+/// it was updated: the image is reverted at the deadline like one that found
+/// no description at all. That is the deliberate cost of describing a unit
+/// with no display. Confirmed firmware runs such a description, and proves
+/// it, like any other ([`earned`] asks nothing about displays); what the unit
+/// cannot do is take an update over the air, because no update's trial can
+/// end in a confirmation on it.
+pub fn image_trial(image: Image, driving: Option<Driving>, uptime_s: u32) -> Verdict {
+    let display_since_s = driving.and_then(Driving::display_since_s);
     match image {
         Image::Confirmed => Verdict::Clear,
-        Image::OnTrial if driven_long_enough(bound_at_s, uptime_s) => Verdict::Clear,
-        Image::OnTrial if bound_at_s.is_none() && uptime_s >= UNBOUND_DEADLINE_SECONDS => {
+        Image::OnTrial if driven_long_enough(display_since_s, uptime_s) => Verdict::Clear,
+        Image::OnTrial if display_since_s.is_none() && uptime_s >= UNBOUND_DEADLINE_SECONDS => {
             Verdict::Revert
         }
         Image::OnTrial => Verdict::Wait,

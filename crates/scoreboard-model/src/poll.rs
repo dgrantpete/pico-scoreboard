@@ -471,6 +471,162 @@ pub fn gate(ticked: bool, poll_interval_s: Option<u32>, health: &Health) -> Opti
 }
 
 // ---------------------------------------------------------------------------
+// An image that has not been confirmed: when to keep it, when to give it up
+// ---------------------------------------------------------------------------
+
+/// How long core 1 must have been ticking, without a gap, before an
+/// unconfirmed image is confirmed.
+///
+/// 30 s, and it is a floor rather than the binding constraint. On a healthy
+/// station-mode device the rest of [`confirm`] is satisfied by the *first
+/// poll answer*, which lands after provisioning (a join is <= 20 s by
+/// default) plus a tick — so this number really decides the AP-mode case,
+/// where there is no poller and no answer to wait for.
+///
+/// Three things set it:
+///
+/// * It is more than three times the bootloader's 8 s watchdog, so an image
+///   that feeds the watchdog for a while and *then* wedges still has to
+///   survive three full watchdog windows before it is called good.
+/// * It comfortably covers a normal join, so a healthy update is confirmed
+///   because it worked rather than because a timer expired.
+/// * It is short enough that the trial window does not straddle an ordinary
+///   evening's worth of opportunities to unplug the thing.
+pub const CONFIRM_MIN_UPTIME_S: u32 = 30;
+
+/// When to confirm on the weaker evidence, and why there is a deadline at all.
+///
+/// The strong evidence is a poll answer, and that is right — the failure worth
+/// catching is an image whose networking is broken. But "the backend is
+/// unreachable" and "this image is broken" look identical from the device, and
+/// one that never confirms is not neutral: it is **armed**. The next power
+/// cut, days later, silently reverts a perfectly good image, and the owner sees
+/// an unexplained downgrade with nothing in any log tying it to the outage.
+///
+/// So after ten minutes of an image that boots, renders and has brought its
+/// network up, [`confirm`] says yes on that evidence alone
+/// ([`Evidence::Deadline`]). Reverting would not have fixed an unreachable
+/// backend, and an update that quietly un-installs itself a week later is
+/// worse than one that is kept.
+///
+/// **Since the health gate became mandatory on every unit that can be in a
+/// trial at all (2026-10-14), this deadline is reachable only by a trial that
+/// has not sent a request** — the quiet pollers [`gate`] deliberately leaves
+/// alone: no sports enabled, or an `api.url` that does not parse. A trial
+/// whose requests go unanswered starves at about three poll intervals, long
+/// before ten minutes, and the bootloader reverts it.
+///
+/// That is a choice, not an oversight, and it is the opposite of the argument
+/// above for this one case. The two ways to be wrong are not symmetric on a
+/// fleet nobody can touch: an image with broken networking that confirms here
+/// can never take another update, and gets fixed with a USB cable in a friend's
+/// living room; a good image reverted over an outage in its first minute leaves
+/// the unit on its old, working image, visible in the backend's request log,
+/// and gets fixed by publishing a new version string. The window is also
+/// narrow — a trial boots seconds after a download that worked, and needs only
+/// one answer.
+///
+/// **And since units take their wiring from a description (2026-12-21), it is
+/// reachable only by an image that is driving a display from one.** An image
+/// that boots, renders and has a network, and drives no panel, is not one to
+/// keep in place of firmware that did: [`Wiring::Revert`] comes at five
+/// minutes, before this.
+pub const CONFIRM_DEADLINE_S: u32 = 600;
+
+/// What the unit's hardware description says about the image running it.
+///
+/// This crate knows nothing of descriptions. The firmware asks
+/// `scoreboard_hardware::sync::image_trial`, which is where the rule and its
+/// two durations live, and hands the answer over as one of these.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wiring {
+    /// The image has driven a display from the unit's description for long
+    /// enough, or is not one a description is asked about: it is not on
+    /// trial.
+    Clear,
+    /// Not yet: no display driven so far and time still to start one, or one
+    /// that has not been driven for long enough.
+    Wait,
+    /// A trial image that has had its time and drives no display: it found
+    /// no description, or its hardware did not start, or what it was
+    /// described as has no panel. The firmware it replaced drove the panel,
+    /// and is one reset away.
+    Revert,
+}
+
+/// What the watchdog's feeder knows, at one feed, about an image the
+/// bootloader has not yet been told to keep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Unconfirmed {
+    /// Core 1's frame counter has failed to move across a feed interval at
+    /// some point this boot. Not "is ticking now" but "has never stopped":
+    /// an image that stuttered once and recovered is not one to make
+    /// permanent.
+    pub ever_stalled: bool,
+    pub uptime_s: u32,
+    /// The network phase resolved: the unit joined its network, or fell back
+    /// to its access point.
+    pub provisioned: bool,
+    /// Whether the backend has answered at the HTTP layer at all this boot
+    /// ([`Health::since_answer_s`]). `None` in setup mode, where there is no
+    /// poller and so no answer to wait for.
+    pub answered: Option<bool>,
+    pub wiring: Wiring,
+}
+
+/// What an image was confirmed on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Evidence {
+    /// Everything asked of it: the backend answered, or the unit is in setup
+    /// mode and nothing was asked of the backend.
+    Whole,
+    /// No backend answer by [`CONFIRM_DEADLINE_S`], and everything else.
+    Deadline,
+}
+
+/// What to do about an unconfirmed image at this feed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Confirm {
+    /// Not yet. Go on feeding, as far as this decision goes; [`gate`] has its
+    /// own say.
+    Wait,
+    /// Tell the bootloader to keep it.
+    Now(Evidence),
+    /// Stop feeding the watchdog for good: the reset puts the previous image
+    /// back.
+    GiveUp,
+}
+
+/// Decide whether an unconfirmed image is kept.
+///
+/// It is confirmed when all of these hold: core 1 has never missed a feed
+/// interval, for at least [`CONFIRM_MIN_UPTIME_S`]; the network phase has
+/// resolved; a display is being driven from the unit's description
+/// ([`Wiring::Clear`]); and the backend has answered, or the unit is in setup
+/// mode, or [`CONFIRM_DEADLINE_S`] has come without an answer.
+///
+/// The description's say comes first in both directions. Nothing else
+/// confirms an image that is driving nothing, however healthy the rest of it
+/// is: once confirmed it could not be taken back, and the firmware it
+/// replaced drove the panel. And [`Wiring::Revert`] gives the image up
+/// whatever else is true of it.
+pub fn confirm(image: &Unconfirmed) -> Confirm {
+    match image.wiring {
+        Wiring::Revert => return Confirm::GiveUp,
+        Wiring::Wait => return Confirm::Wait,
+        Wiring::Clear => {}
+    }
+    if image.ever_stalled || image.uptime_s < CONFIRM_MIN_UPTIME_S || !image.provisioned {
+        return Confirm::Wait;
+    }
+    match image.answered {
+        None | Some(true) => Confirm::Now(Evidence::Whole),
+        Some(false) if image.uptime_s >= CONFIRM_DEADLINE_S => Confirm::Now(Evidence::Deadline),
+        Some(false) => Confirm::Wait,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Setup mode: when to give the configured network another chance
 // ---------------------------------------------------------------------------
 

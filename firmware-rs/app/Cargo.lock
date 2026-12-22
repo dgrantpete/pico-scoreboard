@@ -2141,6 +2141,7 @@ dependencies = [
  "reqwless",
  "rp235x-pac",
  "scoreboard-config",
+ "scoreboard-hardware",
  "scoreboard-input",
  "scoreboard-layout",
  "scoreboard-log",
@@ -2164,6 +2165,15 @@ dependencies = [
  "scoreboard-log",
  "scoreboard-model",
  "scoreboard-render",
+ "serde",
+ "serde-json-core",
+]
+
+[[package]]
+name = "scoreboard-hardware"
+version = "0.1.0"
+dependencies = [
+ "heapless 0.9.3",
  "serde",
  "serde-json-core",
 ]

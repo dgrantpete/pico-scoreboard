@@ -8,21 +8,32 @@
 //! is here is the hardware: a PIO block, the GPIOs, and the loop that reads
 //! them.
 //!
-//! A unit has one of two sets of controls, and [`Controls`] says which:
+//! A unit has one of two sets of controls, or none. Which, and on which
+//! GPIOs, is in its hardware description
+//! ([`scoreboard_hardware::Controls`]); there is no pin number in this file.
 //!
-//! | | GPIO | state machine | program | what it sends |
+//! | `"buttons"` | description | state machine | program | what it sends |
 //! |---|---|---|---|---|
-//! | button A | 10 | PIO1 SM0 | button | `Press(A, _)`: short next game, long next league |
-//! | button B | 22 | PIO1 SM1 | button | `Press(B, _)`: short rotation lock, long the menu |
+//! | button A | `a` | PIO1 SM0 | button | `Press(A, _)`: short next game, long next league |
+//! | button B | `b` | PIO1 SM1 | button | `Press(B, _)`: short rotation lock, long the menu |
 //!
-//! | | GPIO | state machine | program | what it sends |
+//! | `"encoder"` | description | state machine | program | what it sends |
 //! |---|---|---|---|---|
-//! | knob, channels A and B | 18, 19 | PIO1 SM0 | encoder | its position, in clicks: a turn walks the day's games and pins the board |
-//! | knob, push switch | 20 | PIO1 SM1 | button | `KnobPress(_)`: short pins or releases, long the menu |
+//! | knob, the two channels | `a`, `b` | PIO1 SM0 | encoder | its position, in clicks: a turn walks the day's games and pins the board |
+//! | knob, push switch | `push` | PIO1 SM1 | button | `KnobPress(_)`: short pins or releases, long the menu |
 //!
-//! Every fielded unit has the two buttons. The knob is one bench unit, chosen
-//! at build time (`SCOREBOARD_BENCH_KNOB` in `main`). What each gesture does,
-//! with the menu closed and with it open, is `scoreboard_input::menu`'s table.
+//! What each gesture does, with the menu closed and with it open, is
+//! `scoreboard_input::menu`'s table.
+//!
+//! # Which way the knob turns
+//!
+//! The encoder machine counts the edges of `a` and takes the direction from
+//! the level of `b`, so a description that names the two terminals the other
+//! way round counts the other way, and nothing else about the knob changes
+//! (`scoreboard_input::encoder`'s tests turn one shaft through both). That is
+//! how one board whose knob runs backwards is put right: swap `a` and `b` in
+//! its description. [`KNOB_REVERSE`] is the other half, the one sign this
+//! firmware applies to every knob.
 //!
 //! PIO1 because PIO0 belongs to `hub75` and PIO2 to the radio — the resource
 //! map is in [`crate::net`]'s module docs, and this is the last unclaimed block.
@@ -89,23 +100,27 @@
 //! that both programs fit is a fact `scoreboard_input`'s tests assert. The
 //! *supported* state that remains is a unit with **nothing attached**: the
 //! pins idle high on their pull-ups, the machines run, and no event is ever
-//! pushed. Nothing logs, because nothing is wrong.
+//! pushed. Nothing logs, because nothing is wrong. A unit whose description
+//! has no controls at all is a different case, and this task is never started
+//! on one.
 
-use embassy_rp::gpio::{Input, Pull};
-use embassy_rp::peripherals::{PIN_10, PIN_18, PIN_19, PIN_20, PIN_22, PIO1};
+use embassy_rp::gpio::Pull;
+use embassy_rp::peripherals::PIO1;
 use embassy_rp::pio::{
     Common, Config, Direction, FifoJoin, InterruptHandler, LoadedProgram, Pin, Pio, ShiftConfig,
     ShiftDirection, StateMachine,
 };
 use embassy_rp::{Peri, bind_interrupts};
-use embassy_time::{Duration, Instant, Ticker, Timer};
+use embassy_time::{Duration, Instant, Ticker};
 use fixed::traits::ToFixed;
+use scoreboard_hardware::Controls;
 use scoreboard_input::button::{
     self, DEBOUNCE_MS, EventDecoder, POLL_PERIOD_MS, Press, PressTracker, TICK_PERIOD_MS,
 };
 use scoreboard_input::encoder::{self, Clicks};
 use scoreboard_input::menu::{Button, Position};
 
+use crate::pins::Header;
 use crate::poller::{self, Command};
 
 // Neither program raises an IRQ — the buttons communicate through the RX FIFO
@@ -116,49 +131,46 @@ bind_interrupts!(struct Irqs {
     PIO1_IRQ_0 => InterruptHandler<PIO1>;
 });
 
-/// The controls' silicon, taken from `Peripherals` in `main` so the resource
-/// map stays decided in one place.
+/// What the controls' driver is started with: the PIO block, the unit's
+/// controls as its description has them, and the header their pins are still
+/// in.
+///
+/// The whole header, and not the two or three pins: a pin's type is its
+/// number, the numbers are only known at run time, and [`Header`] is where a
+/// number becomes a pin. Whatever else the description named was taken out of
+/// it before it got here ([`crate::hardware`]), and nothing takes from it
+/// after.
 pub struct InputPeripherals {
     pub pio: Peri<'static, PIO1>,
+    pub header: Header,
+    /// Every input is a switch to ground on the chip's own pull-up.
     pub controls: Controls,
-}
-
-/// What is wired to this unit. Every input is a switch to ground on an
-/// internal pull-up.
-pub enum Controls {
-    /// The two buttons every fielded unit has.
-    Buttons {
-        /// Button A — skip.
-        a: Peri<'static, PIN_10>,
-        /// Button B — lock.
-        b: Peri<'static, PIN_22>,
-    },
-    /// A rotary encoder with a push switch: the bench unit's.
-    Knob {
-        /// Channel A, whose edges are counted.
-        a: Peri<'static, PIN_18>,
-        /// Channel B, which gives the direction.
-        b: Peri<'static, PIN_19>,
-        /// The switch under the knob.
-        switch: Peri<'static, PIN_20>,
-    },
 }
 
 /// Switches are wired to ground, so a pressed one reads LOW.
 const ACTIVE_LOW: bool = true;
 
-/// Which way the knob counts up. Clockwise has to come out positive: a
-/// positive turn is the next game, the row below in the menu and a brighter
-/// panel (`scoreboard_input::menu::Knob::Turn`), and nothing after this line
-/// changes a turn's sign. Which way the count runs is a fact of the wiring,
-/// so flip this and not the wires, and not the meaning of positive.
+/// The sign this firmware gives every knob's count: the one place it is
+/// decided. `false` leaves the count as the encoder machine keeps it, `true`
+/// negates it.
 ///
-/// `false` since 2026-12-21: on the father's board, A on GPIO 18 and B on
-/// GPIO 19, `true` made clockwise go to the previous game. It had been `true`
-/// since the bench unit's first run the day before, noted then as three
-/// clicks clockwise reading as minus three. The two do not agree and why
-/// has not been found; this is the one the owner saw with the knob in his
-/// hand.
+/// Clockwise has to come out positive: a positive turn is the next game, the
+/// row below in the menu and a brighter panel
+/// (`scoreboard_input::menu::Knob::Turn`), and nothing after this line changes
+/// a turn's sign.
+///
+/// **Which value is right for a knob wired `a` to its A terminal and `b` to
+/// its B is not settled.** `false` since 2026-12-21: on the father's board,
+/// `a` on GPIO 18 and `b` on GPIO 19, `true` made clockwise go to the previous
+/// game. It had been `true` since that board's first run the day before,
+/// noted then as three clicks clockwise reading as minus three. The two do
+/// not agree and why has not been found; `false` is the one the owner saw
+/// with the knob in his hand.
+///
+/// Change this only for a reason that holds for every knob: it turns all of
+/// them round at once. One board that runs backwards is a fact about that
+/// board's wiring, and its description is where to say so, by swapping `a`
+/// and `b` (see the module docs).
 const KNOB_REVERSE: bool = false;
 
 // The encoder publishes to a status register, which needs the FIFOs joined
@@ -172,34 +184,52 @@ pub async fn run(p: InputPeripherals, system_clock_hz: u32) -> ! {
     let Pio {
         common, sm0, sm1, ..
     } = Pio::new(p.pio, Irqs);
-    match p.controls {
-        Controls::Buttons { a, b } => buttons(common, sm0, sm1, a, b, system_clock_hz).await,
-        Controls::Knob { a, b, switch } => {
-            knob(common, sm0, sm1, a, b, switch, system_clock_hz).await
+    let started = match p.controls {
+        Controls::Buttons { a, b } => {
+            buttons(common, sm0, sm1, p.header, a, b, system_clock_hz).await
         }
-    }
+        Controls::Encoder { a, b, push } => {
+            knob(common, sm0, sm1, p.header, a, b, push, system_clock_hz).await
+        }
+    };
+    // Reached only if the header did not hold a pin the description named.
+    // `hardware::start` checks that it holds every one before it hands the
+    // header over, and nothing takes from it between there and here, so this
+    // is a bug in one of the two and not a state a unit gets into. The unit
+    // goes on without controls; it does not go down.
+    let NoSuchPin = started;
+    crate::error!("input: a control's pin was not there to take; this unit has no controls");
+    core::future::pending::<()>().await;
+    unreachable!()
 }
+
+/// A pin the controls were told to use was not in the header.
+struct NoSuchPin;
 
 async fn buttons(
     mut common: Common<'static, PIO1>,
     mut sm0: StateMachine<'static, PIO1, 0>,
     mut sm1: StateMachine<'static, PIO1, 1>,
-    mut a: Peri<'static, PIN_10>,
-    mut b: Peri<'static, PIN_22>,
+    mut header: Header,
+    a_gpio: u8,
+    b_gpio: u8,
     system_clock_hz: u32,
-) -> ! {
+) -> NoSuchPin {
     // Sampled through plain inputs before the pins become PIO pins, one
     // debounce window after the pull-ups come on. See the module docs.
-    let a_input = Input::new(a.reborrow(), Pull::Up);
-    let b_input = Input::new(b.reborrow(), Pull::Up);
-    Timer::after_millis(DEBOUNCE_MS as u64).await;
-    let a_high = a_input.is_high();
-    let b_high = b_input.is_high();
-    drop(a_input);
-    drop(b_input);
+    let Some([a_high, b_high]) = header
+        .levels_pulled_up([a_gpio, b_gpio], Duration::from_millis(DEBOUNCE_MS as u64))
+        .await
+    else {
+        return NoSuchPin;
+    };
 
-    let mut a_pin = common.make_pio_pin(a);
-    let mut b_pin = common.make_pio_pin(b);
+    let (Some(mut a_pin), Some(mut b_pin)) = (
+        header.pio_pin(a_gpio, &mut common),
+        header.pio_pin(b_gpio, &mut common),
+    ) else {
+        return NoSuchPin;
+    };
     a_pin.set_pull(Pull::Up);
     b_pin.set_pull(Pull::Up);
 
@@ -209,7 +239,9 @@ async fn buttons(
     let mut b = ButtonState::start(&mut sm1, &program, &b_pin, b_high, system_clock_hz);
 
     crate::debug!(
-        "input: buttons up on PIO1 — A=skip(GPIO10) B=lock(GPIO22), {} ms debounce",
+        "input: buttons up on PIO1 — A=skip(GPIO{}) B=lock(GPIO{}), {} ms debounce",
+        a_gpio,
+        b_gpio,
         DEBOUNCE_MS
     );
 
@@ -222,28 +254,39 @@ async fn buttons(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the block's three handles, the header, and the description's three pins: a struct of them would exist for the lint"
+)]
 async fn knob(
     mut common: Common<'static, PIO1>,
     mut sm0: StateMachine<'static, PIO1, 0>,
     mut sm1: StateMachine<'static, PIO1, 1>,
-    mut a: Peri<'static, PIN_18>,
-    b: Peri<'static, PIN_19>,
-    mut switch: Peri<'static, PIN_20>,
+    mut header: Header,
+    a_gpio: u8,
+    b_gpio: u8,
+    switch_gpio: u8,
     system_clock_hz: u32,
-) -> ! {
+) -> NoSuchPin {
     // The same wait as the buttons, for the same reason. Channel B is not
     // sampled: nothing is seeded from it.
-    let a_input = Input::new(a.reborrow(), Pull::Up);
-    let switch_input = Input::new(switch.reborrow(), Pull::Up);
-    Timer::after_millis(DEBOUNCE_MS as u64).await;
-    let a_high = a_input.is_high();
-    let switch_high = switch_input.is_high();
-    drop(a_input);
-    drop(switch_input);
+    let Some([a_high, switch_high]) = header
+        .levels_pulled_up(
+            [a_gpio, switch_gpio],
+            Duration::from_millis(DEBOUNCE_MS as u64),
+        )
+        .await
+    else {
+        return NoSuchPin;
+    };
 
-    let mut a_pin = common.make_pio_pin(a);
-    let mut b_pin = common.make_pio_pin(b);
-    let mut switch_pin = common.make_pio_pin(switch);
+    let (Some(mut a_pin), Some(mut b_pin), Some(mut switch_pin)) = (
+        header.pio_pin(a_gpio, &mut common),
+        header.pio_pin(b_gpio, &mut common),
+        header.pio_pin(switch_gpio, &mut common),
+    ) else {
+        return NoSuchPin;
+    };
     a_pin.set_pull(Pull::Up);
     b_pin.set_pull(Pull::Up);
     switch_pin.set_pull(Pull::Up);
@@ -292,7 +335,10 @@ async fn knob(
     let mut position = Position::new();
 
     crate::debug!(
-        "input: knob up on PIO1 — A=GPIO18 B=GPIO19 switch=GPIO20, {} ms debounce",
+        "input: knob up on PIO1 — A=GPIO{} B=GPIO{} switch=GPIO{}, {} ms debounce",
+        a_gpio,
+        b_gpio,
+        switch_gpio,
         DEBOUNCE_MS
     );
 

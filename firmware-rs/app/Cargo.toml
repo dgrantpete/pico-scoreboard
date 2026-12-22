@@ -109,6 +109,11 @@ cyw43-pio = { version = "=0.10.0", features = ["defmt"] }
 edge-dhcp = { version = "=0.8.0", default-features = false, features = ["defmt"] }
 scoreboard-portal = { version = "0.1.0", path = "../../crates/scoreboard-portal" }
 scoreboard-config = { path = "../../crates/scoreboard-config" }
+# What is wired to a unit: the description's format and checks, and every
+# decision about which description a unit runs (`sync`). This firmware has no
+# pin map of its own; `hardware.rs` does what that crate returns. Its three
+# dependencies are `scoreboard-config`'s, at the same versions and features.
+scoreboard-hardware = { path = "../../crates/scoreboard-hardware" }
 scoreboard-log = { path = "../../crates/scoreboard-log" }
 # The button and encoder PIO programs and their consumer logic, the league menu
 # session, and the brightness curve — the pure half of task #12, host-tested on a

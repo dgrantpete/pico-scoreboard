@@ -13,8 +13,9 @@ use common::{
     nothing_wired, two_buttons_and_a_light_sensor,
 };
 use scoreboard_hardware::sync::{
-    Answer, Bound, Candidate, Decision, Image, Keep, PROVING_SECONDS, Record, Source, State,
-    StoredError, TRIAL_BOOTS, UNBOUND_DEADLINE_SECONDS, Unusable, Verdict, at_boot, earned,
+    ASK_BOUND_SECONDS, ASK_UNBOUND_SECONDS, ASK_UNBOUND_YOUNG_SECONDS, Answer, Bound, Candidate,
+    Decision, Driving, Image, Keep, PROVING_SECONDS, Record, Source, State, StoredError,
+    TRIAL_BOOTS, UNBOUND_DEADLINE_SECONDS, Unusable, Verdict, ask_again_seconds, at_boot, earned,
     image_trial, reconcile,
 };
 use scoreboard_hardware::{
@@ -490,6 +491,35 @@ fn what_a_unit_is_bound_to_and_what_of_that_is_proven() {
     assert_eq!(dark.proven(), None);
 }
 
+#[test]
+fn the_candidate_record_holds_what_the_unit_is_trying_or_what_it_set_aside() {
+    // Neither: nothing was ever written under the candidate's key, or what
+    // was there was proven and removed.
+    assert!(!unbound(None).candidate_stored());
+    for standing in [proven(knob(Local)), unstored(knob(Local))] {
+        assert!(
+            !bound(standing.clone(), None).candidate_stored(),
+            "{standing:?}"
+        );
+    }
+    // The one the unit is bound to.
+    for boots in 1..=TRIAL_BOOTS {
+        assert!(bound(on_trial(boots, knob(Local)), None).candidate_stored());
+    }
+    // One that used up its boots, whatever the unit runs in its place.
+    assert!(unbound(Some(knob(Local))).candidate_stored());
+    for standing in [proven(buttons(Backend)), unstored(buttons(Backend))] {
+        assert!(
+            bound(standing.clone(), Some(knob(Local))).candidate_stored(),
+            "{standing:?}"
+        );
+    }
+    // And once a description is proven, the record is empty again.
+    for state in every_state() {
+        assert!(!state.clone().proved().candidate_stored(), "{state:?}");
+    }
+}
+
 // ---- the backend's answer ----
 
 #[test]
@@ -725,8 +755,16 @@ fn a_row_is_read_as_a_description_and_not_as_bytes() {
 fn the_wiring_a_unit_is_bound_to_from_the_same_source_is_unchanged() {
     for standing in every_standing(buttons(Backend)) {
         for set_aside in [None, Some(knob(Local))] {
-            let state = bound(standing.clone(), set_aside);
+            let state = bound(standing.clone(), set_aside.clone());
             for image in IMAGES {
+                // The one case that is not nothing: see the tests of
+                // `Decision::Withdraw` below.
+                if image == Image::Confirmed
+                    && matches!(standing, Bound::Proven(_))
+                    && set_aside.is_some()
+                {
+                    continue;
+                }
                 for local in every_local() {
                     assert_eq!(
                         reconcile(
@@ -818,27 +856,187 @@ fn adopting_is_a_write_and_waits_for_the_image_to_be_confirmed() {
     }
 }
 
+// ---- reconcile: a candidate left in flash by a row that has gone back ----
+
+/// The row was changed, the new description took the firmware down twice
+/// and was set aside, and the row has been put back. The unit is running
+/// what is on offer, and the candidate record still holds what failed: a
+/// power-on would give it two more boots, at every power-on, for ever.
 #[test]
-fn adopting_the_wiring_a_unit_is_bound_to_does_not_ask_whether_it_was_set_aside() {
-    // Proven, and the candidate record not yet removed when the power went:
-    // both hold the one description, and it is the one running.
+fn a_candidate_set_aside_is_withdrawn_once_the_proven_description_is_on_offer_again() {
+    let state = bound(proven(buttons(Backend)), Some(knob(Backend)));
+    // While the row still offers what failed, the candidate stays: it is
+    // what keeps this firmware from taking it up again.
     assert_eq!(
         reconcile(
-            &bound(proven(buttons(Local)), Some(buttons(Local))),
+            &state,
+            Image::Confirmed,
+            row(AN_ENCODER_AND_NO_SENSOR),
+            None
+        ),
+        Decision::Keep(Keep::SetAside)
+    );
+    // The row goes back. Nothing restarts; the candidate goes.
+    assert_eq!(
+        reconcile(
+            &state,
             Image::Confirmed,
             row(TWO_BUTTONS_AND_A_LIGHT_SENSOR),
             None
         ),
-        Decision::Adopt(proven(buttons(Backend)))
+        Decision::Withdraw
     );
+    let state = state.withdrawn();
+    assert_eq!(state, bound(proven(buttons(Backend)), None));
+    assert!(!state.candidate_stored());
+    // And that is the end of it: the next asking finds nothing to do.
     assert_eq!(
         reconcile(
-            &bound(proven(buttons(Backend)), Some(buttons(Backend))),
+            &state,
             Image::Confirmed,
             row(TWO_BUTTONS_AND_A_LIGHT_SENSOR),
             None
         ),
         Decision::Keep(Keep::Unchanged)
+    );
+}
+
+#[test]
+fn what_a_withdrawal_spares_the_unit_at_its_next_power_on() {
+    let proven_record = buttons(Backend);
+    let failed = candidate(TRIAL_BOOTS, knob(Backend));
+    // Left in flash, the candidate that failed runs again whenever the unit
+    // is powered up, in place of the record that works.
+    assert_eq!(
+        at_boot(Some(proven_record.clone()), Some(failed), true),
+        bound(on_trial(1, knob(Backend)), None)
+    );
+    // Withdrawn, there is nothing for a power-on to run but the proven one.
+    assert_eq!(
+        at_boot(Some(proven_record.clone()), None, true),
+        bound(proven(proven_record), None)
+    );
+}
+
+#[test]
+fn a_withdrawal_is_decided_wherever_the_offer_is_the_proven_record() {
+    for set_aside in [knob(Backend), knob(Local), bare(Backend), buttons(Backend)] {
+        // From the backend's row.
+        assert_eq!(
+            reconcile(
+                &bound(proven(buttons(Backend)), Some(set_aside.clone())),
+                Image::Confirmed,
+                row(TWO_BUTTONS_AND_A_LIGHT_SENSOR),
+                None
+            ),
+            Decision::Withdraw,
+            "{set_aside:?}"
+        );
+        // From what was set on the unit, where the backend holds no row or
+        // says nothing.
+        for answer in [Answer::NoRow, Answer::Unanswered] {
+            assert_eq!(
+                reconcile(
+                    &bound(proven(buttons(Local)), Some(set_aside.clone())),
+                    Image::Confirmed,
+                    answer,
+                    Some(&buttons(Local))
+                ),
+                Decision::Withdraw,
+                "{set_aside:?} {answer:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_withdrawal_is_a_write_and_is_never_decided_on_an_image_on_trial() {
+    // Nothing is written on an image on trial. Confirming it drops a
+    // set-aside candidate by a step of its own (**Forget**).
+    for state in every_state() {
+        for answer in [
+            row(TWO_BUTTONS_AND_A_LIGHT_SENSOR),
+            row(AN_ENCODER_AND_NO_SENSOR),
+            row(BARE),
+            Answer::NoRow,
+            Answer::Unanswered,
+        ] {
+            for local in every_local() {
+                assert_ne!(
+                    reconcile(&state, Image::OnTrial, answer, local.as_ref()),
+                    Decision::Withdraw,
+                    "{state:?} {answer:?} {local:?}"
+                );
+            }
+        }
+    }
+    assert_eq!(
+        reconcile(
+            &bound(proven(buttons(Backend)), Some(knob(Backend))),
+            Image::OnTrial,
+            row(TWO_BUTTONS_AND_A_LIGHT_SENSOR),
+            None
+        ),
+        Decision::Keep(Keep::Unchanged)
+    );
+}
+
+#[test]
+fn only_a_proven_record_with_a_candidate_set_aside_is_withdrawn_from() {
+    for state in every_state() {
+        for answer in [
+            row(TWO_BUTTONS_AND_A_LIGHT_SENSOR),
+            row(AN_ENCODER_AND_NO_SENSOR),
+            row(BARE),
+            Answer::NoRow,
+            Answer::Unanswered,
+        ] {
+            for local in every_local() {
+                if reconcile(&state, Image::Confirmed, answer, local.as_ref()) == Decision::Withdraw
+                {
+                    assert!(state.proven().is_some(), "{state:?}");
+                    assert!(state.set_aside.is_some(), "{state:?}");
+                }
+            }
+        }
+    }
+    // A candidate that is running is not one that was set aside, and a unit
+    // bound to nothing has no proven record for the offer to be.
+    assert_eq!(
+        reconcile(
+            &bound(on_trial(1, buttons(Backend)), None),
+            Image::Confirmed,
+            row(TWO_BUTTONS_AND_A_LIGHT_SENSOR),
+            None
+        ),
+        Decision::Keep(Keep::Unchanged)
+    );
+}
+
+#[test]
+fn a_withdrawal_comes_before_saying_whose_the_proven_record_is() {
+    // Proven, and the candidate record not yet removed when the power went:
+    // both hold the one description, and it is the one running. The stale
+    // candidate goes first, and the record's new source is for the asking
+    // after: of the two, only the candidate can do harm by waiting.
+    let state = bound(proven(buttons(Local)), Some(buttons(Local)));
+    assert_eq!(
+        reconcile(
+            &state,
+            Image::Confirmed,
+            row(TWO_BUTTONS_AND_A_LIGHT_SENSOR),
+            None
+        ),
+        Decision::Withdraw
+    );
+    assert_eq!(
+        reconcile(
+            &state.withdrawn(),
+            Image::Confirmed,
+            row(TWO_BUTTONS_AND_A_LIGHT_SENSOR),
+            None
+        ),
+        Decision::Adopt(proven(buttons(Backend)))
     );
 }
 
@@ -1499,10 +1697,11 @@ fn the_image_trial_table() {
 
     use Verdict::{Clear, Revert, Wait};
 
-    // (when the hardware started, uptime now) -> the verdict on a trial image
+    // (when a display started being driven, uptime now) -> the verdict on a
+    // trial image
     #[rustfmt::skip]
     let table: [(Option<u32>, u32, Verdict); 24] = [
-        // Unbound: five minutes to find a description, then given up on.
+        // No display driven: five minutes to start one, then given up on.
         (None,      0,    Wait),
         (None,      30,   Wait),
         (None,      120,  Wait),
@@ -1511,20 +1710,20 @@ fn the_image_trial_table() {
         (None,      301,  Revert),
         (None,      3600, Revert),
 
-        // Bound as it started, from a record in flash: clear at thirty.
+        // Started as the unit did, from a record in flash: clear at thirty.
         (Some(0),   0,    Wait),
         (Some(0),   29,   Wait),
         (Some(0),   30,   Clear),
         (Some(0),   31,   Clear),
         (Some(0),   3600, Clear),
 
-        // Bound once the backend answered.
+        // Started once the backend answered.
         (Some(12),  12,   Wait),
         (Some(12),  41,   Wait),
         (Some(12),  42,   Clear),
 
-        // Bound just inside the five minutes: its thirty seconds run on past
-        // the deadline, and it is not reverted for having been late.
+        // Started just inside the five minutes: its thirty seconds run on
+        // past the deadline, and it is not reverted for having been late.
         (Some(299), 299,  Wait),
         (Some(299), 300,  Wait),
         (Some(299), 328,  Wait),
@@ -1538,20 +1737,101 @@ fn the_image_trial_table() {
         (Some(400), 430,  Clear),
     ];
 
-    for (bound_at_s, uptime_s, verdict) in table {
+    for (display_since_s, uptime_s, verdict) in table {
+        let driving = display_since_s.map(|since_s| Driving {
+            since_s,
+            display: true,
+        });
         assert_eq!(
-            image_trial(Image::OnTrial, bound_at_s, uptime_s),
+            image_trial(Image::OnTrial, driving, uptime_s),
             verdict,
-            "started {bound_at_s:?} now {uptime_s}"
+            "display since {display_since_s:?} now {uptime_s}"
         );
         // Firmware the bootloader will keep is never judged: there is
         // nothing to confirm, and nothing a reset would bring back.
         assert_eq!(
-            image_trial(Image::Confirmed, bound_at_s, uptime_s),
+            image_trial(Image::Confirmed, driving, uptime_s),
             Clear,
-            "started {bound_at_s:?} now {uptime_s}"
+            "display since {display_since_s:?} now {uptime_s}"
         );
     }
+}
+
+/// What a trial is cleared by is a panel that is lit. Hardware that started
+/// from a description with no display in it is, to the image's trial, a unit
+/// that is driving nothing: it never clears one, however long it runs, and
+/// the image is given up at the deadline as if nothing had been found.
+#[test]
+fn hardware_with_no_display_never_clears_a_trial() {
+    for since_s in [0, 12, 270, 299, 400] {
+        let driving = Some(Driving {
+            since_s,
+            display: false,
+        });
+        for uptime_s in (0..3_700).chain([86_400, u32::MAX]) {
+            let expected = if uptime_s < UNBOUND_DEADLINE_SECONDS {
+                Verdict::Wait
+            } else {
+                Verdict::Revert
+            };
+            assert_eq!(
+                image_trial(Image::OnTrial, driving, uptime_s),
+                expected,
+                "started {since_s} now {uptime_s}"
+            );
+            // And it is judged exactly as hardware that never started.
+            assert_eq!(
+                image_trial(Image::OnTrial, driving, uptime_s),
+                image_trial(Image::OnTrial, None, uptime_s),
+            );
+            // Confirmed firmware is not judged, on this unit or any other.
+            assert_eq!(
+                image_trial(Image::Confirmed, driving, uptime_s),
+                Verdict::Clear
+            );
+        }
+    }
+}
+
+#[test]
+fn whether_a_display_is_driven_is_read_from_the_description_and_nothing_else() {
+    // The two wirings that exist have one.
+    for record in [buttons(Backend), knob(Local)] {
+        assert_eq!(
+            Driving::of(&record, 14),
+            Driving {
+                since_s: 14,
+                display: true
+            }
+        );
+    }
+    // A description with nothing wired, and one with everything but.
+    assert!(!Driving::of(&bare(Backend), 14).display);
+    let no_display = Record::read(
+        Backend,
+        br#"{"v":1,"i2c":[{"sda":0,"scl":1}],"display":null,
+            "light_sensor":{"type":"veml7700","i2c":0},
+            "controls":{"type":"buttons","a":10,"b":22},"panel_power":null}"#,
+    )
+    .unwrap();
+    assert!(!Driving::of(&no_display, 14).display);
+
+    // Bound to it by an image on trial, started without error, and run for
+    // an hour: never clear, and given up at five minutes.
+    let state = unbound(None).bind(unstored(no_display.clone()));
+    let driving = state.record().map(|record| Driving::of(record, 14));
+    assert_eq!(image_trial(Image::OnTrial, driving, 44), Verdict::Wait);
+    assert_eq!(image_trial(Image::OnTrial, driving, 299), Verdict::Wait);
+    assert_eq!(image_trial(Image::OnTrial, driving, 300), Verdict::Revert);
+    assert_eq!(image_trial(Image::OnTrial, driving, 3_600), Verdict::Revert);
+
+    // Under firmware the bootloader will keep, the same description is run
+    // and proven like any other: a unit may have no panel.
+    let state = unbound(None).bind(on_trial(1, no_display.clone()));
+    assert_eq!(
+        earned(&state, Image::Confirmed, Some(14), 44),
+        Some(&no_display)
+    );
 }
 
 #[test]
@@ -1561,8 +1841,9 @@ fn an_image_is_cleared_at_the_second_its_description_can_be_stored() {
     // is not yet clear would not have had it stored either.
     let state = bound(unstored(buttons(Backend)), None);
     for bound_at_s in [0, 12, 299] {
+        let driving = state.record().map(|record| Driving::of(record, bound_at_s));
         for uptime_s in 0..400 {
-            let clear = image_trial(Image::OnTrial, Some(bound_at_s), uptime_s) == Verdict::Clear;
+            let clear = image_trial(Image::OnTrial, driving, uptime_s) == Verdict::Clear;
             let storable = earned(&state, Image::Confirmed, Some(bound_at_s), uptime_s).is_some();
             assert_eq!(clear, storable, "started {bound_at_s} now {uptime_s}");
         }
@@ -1598,6 +1879,8 @@ fn a_unit_in_the_field_crosses_over_inside_its_updates_trial() {
     assert_eq!(taken, unstored(buttons(Backend)));
     state = state.bind(taken);
     let bound_at_s = Some(14);
+    // The row has a panel in it, and the panel is what the trial watches.
+    let driving = state.record().map(|record| Driving::of(record, 14));
 
     // The row is asked for again while the trial runs: nothing to do.
     assert_eq!(
@@ -1612,8 +1895,8 @@ fn a_unit_in_the_field_crosses_over_inside_its_updates_trial() {
 
     // The image may not be confirmed until 44 s, and nothing is stored
     // before it is.
-    assert_eq!(image_trial(Image::OnTrial, bound_at_s, 43), Verdict::Wait);
-    assert_eq!(image_trial(Image::OnTrial, bound_at_s, 44), Verdict::Clear);
+    assert_eq!(image_trial(Image::OnTrial, driving, 43), Verdict::Wait);
+    assert_eq!(image_trial(Image::OnTrial, driving, 44), Verdict::Clear);
     assert_eq!(earned(&state, Image::OnTrial, bound_at_s, 44), None);
 
     // Confirmed at 44 s. Now the description is stored, as the proven record.
@@ -1911,6 +2194,39 @@ fn hardware_that_does_not_start_is_not_tried_again_and_is_never_proven() {
         ),
         Decision::Stage(candidate(0, knob(Backend)))
     );
+}
+
+// ---- how often to ask ----
+
+#[test]
+fn an_unbound_unit_asks_every_twenty_seconds_while_a_trial_could_still_be_running() {
+    for uptime_s in [0, 1, 19, 20, 150, UNBOUND_DEADLINE_SECONDS - 1] {
+        assert_eq!(ask_again_seconds(false, uptime_s), 20, "{uptime_s} s");
+    }
+    // Enough askings inside the time a trial image is given that losing a
+    // few of them to a backend mid-deploy does not lose the trial.
+    const { assert!(UNBOUND_DEADLINE_SECONDS / ASK_UNBOUND_YOUNG_SECONDS >= 10) };
+}
+
+#[test]
+fn an_unbound_unit_goes_on_asking_every_minute_for_as_long_as_it_is_up() {
+    for uptime_s in [
+        UNBOUND_DEADLINE_SECONDS,
+        UNBOUND_DEADLINE_SECONDS + 1,
+        3_600,
+        u32::MAX,
+    ] {
+        assert_eq!(ask_again_seconds(false, uptime_s), 60, "{uptime_s} s");
+    }
+    assert_eq!(ASK_UNBOUND_SECONDS, 60);
+}
+
+#[test]
+fn a_bound_unit_asks_hourly_however_long_it_has_been_up() {
+    for uptime_s in [0, 5, UNBOUND_DEADLINE_SECONDS, 86_400, u32::MAX] {
+        assert_eq!(ask_again_seconds(true, uptime_s), 3_600, "{uptime_s} s");
+    }
+    assert_eq!(ASK_BOUND_SECONDS, 3_600);
 }
 
 // ---- the words in a log ----

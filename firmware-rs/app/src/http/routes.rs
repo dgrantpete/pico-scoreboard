@@ -81,6 +81,55 @@
 //! what the browser assumes, and the `PUT` parser ignores it — so a body read
 //! from `GET` can be posted back unchanged.
 //!
+//! # `GET` and `PUT /api/hardware`, and `GET /api/hardware/pins`
+//!
+//! What is wired to this unit, the second of the two ways to say so. The
+//! first is the backend's table, which the unit asks by chip ID; this one is
+//! the unit's own, so that it can be described where no backend has heard of
+//! it. [`crate::hardware`] and `scoreboard_hardware::sync` have the rules;
+//! the contract is this:
+//!
+//! ```text
+//! GET /api/hardware        →  200 application/json   the description the unit is bound to
+//!                          →  404 {"error":"no_hardware_description",...}   it is bound to none
+//! PUT /api/hardware        ←  application/json       a description
+//!                          →  202 {"status":"held",...}
+//!                          →  400 {"error":"invalid_description","message":"<what is wrong>"}
+//! GET /api/hardware/pins   →  200 application/json   {"pins":[...]}
+//! ```
+//!
+//! **One document, both ways and on both servers.** The body of the `GET`, the
+//! body of the `PUT` and the body of the backend's `GET /hw/<chip id>` are the
+//! same thing: a version-1 hardware description, as `scoreboard_hardware`'s
+//! crate docs give it. The `GET`s serve its stored form. The `PUT` takes it as
+//! a person writes it, keys in any order, and takes it whole or not at all:
+//! a document that is not a description, is a newer version than this
+//! firmware reads, or cannot be wired is a `400` whose `message` says which,
+//! in the words the backend's table would have refused the same row with.
+//!
+//! **`202`, not `200`: the `PUT` is taken, not applied.** What is set here is
+//! held in memory and offered the next time the unit asks its backend, which
+//! this request makes happen now. (In setup mode there is no backend to ask,
+//! and it is offered at once against the backend's silence.) The backend's
+//! row wins if it has one. If it has none, or cannot be reached and the unit
+//! is not running a row it gave, the description is taken up: at once on a
+//! unit that had none, after a reset the unit makes by itself on one that was
+//! running another. Until it is taken up it is not in flash, and a reset
+//! loses it. `hardware` in `/api/status` says which of those happened:
+//! `waiting_local` while it is held, and `source: "local"` once the unit is
+//! running it.
+//!
+//! No key, like every route here: whoever can reach the unit on its network
+//! can set its configuration, and can set this. A description names pins, and
+//! one that names the wrong ones drives the wrong ones.
+//!
+//! **The pins.** `GET /api/hardware/pins` is every header GPIO's function
+//! select, output enable, output level, input level and pulls, read from the
+//! chip as the request is served (`scoreboard_hardware::report` has each
+//! member and its register). It changes nothing. It is how a description is
+//! checked against what the firmware made of it, on a unit with no debug
+//! probe on it.
+//!
 //! # The routes that touch flash
 //!
 //! `PUT /api/config` and `POST /api/reset-network` both end in [`persist`],
@@ -167,6 +216,17 @@ impl<State> picoserve::routing::PathRouterService<State> for Dispatch {
                 .call_method_handler(state, (), request, response_writer)
                 .await;
         }
+        if path == "/api/hardware" {
+            return get(get_hardware)
+                .put(put_hardware)
+                .call_method_handler(state, (), request, response_writer)
+                .await;
+        }
+        if path == "/api/hardware/pins" {
+            return get(get_hardware_pins)
+                .call_method_handler(state, (), request, response_writer)
+                .await;
+        }
         if path == "/api/logs" {
             return get(get_logs)
                 .call_method_handler(state, (), request, response_writer)
@@ -223,6 +283,11 @@ impl<State> picoserve::routing::PathRouterService<State> for Dispatch {
             }
             if path == "/api/diag/led" {
                 return post(diag::post_led)
+                    .call_method_handler(state, (), request, response_writer)
+                    .await;
+            }
+            if path == "/api/diag/forget-hardware" {
+                return post(diag::post_forget_hardware)
                     .call_method_handler(state, (), request, response_writer)
                     .await;
             }
@@ -395,6 +460,41 @@ impl<'r, State> picoserve::extract::FromRequest<'r, State> for TimezoneBody {
                 .ok()
                 .map(|(document, _)| document)
         })))
+    }
+}
+
+/// The `PUT /api/hardware` body, read and checked: a description this unit
+/// could be wired as, or why it is not one.
+///
+/// [`ConfigBody`]'s shape for [`ConfigBody`]'s reasons, with one difference:
+/// the failure is kept, not flattened to `None`, because what is wrong with a
+/// description is the whole of what this route has to tell whoever wrote it.
+struct HardwareBody(Result<scoreboard_hardware::sync::Record, Refused>);
+
+/// Why a `PUT /api/hardware` body was not taken.
+enum Refused {
+    /// The body did not arrive whole.
+    Unreadable,
+    /// It arrived, and it is not a description this unit can run.
+    Unusable(scoreboard_hardware::sync::Unusable),
+}
+
+impl<'r, State> picoserve::extract::FromRequest<'r, State> for HardwareBody {
+    type Rejection = core::convert::Infallible;
+
+    async fn from_request<R: io::Read>(
+        _state: &'r State,
+        _parts: picoserve::request::RequestParts<'r>,
+        body: picoserve::request::RequestBody<'r, R>,
+    ) -> Result<HardwareBody, Self::Rejection> {
+        use scoreboard_hardware::sync::{Record, Source};
+
+        Ok(HardwareBody(match body.read_all().await {
+            // The same reading, and the same checks, as a row from the
+            // backend gets: there is one way in to being a `Record`.
+            Ok(bytes) => Record::read(Source::Local, bytes).map_err(Refused::Unusable),
+            Err(_) => Err(Refused::Unreadable),
+        }))
     }
 }
 
@@ -729,6 +829,105 @@ fn write_offset(body: &mut TimezoneJson, key: &str, minutes: Option<i16>) -> Opt
 }
 
 // ---------------------------------------------------------------------------
+// /api/hardware
+// ---------------------------------------------------------------------------
+
+// The pin report is the largest thing a pooled buffer is asked to hold.
+const _: () = assert!(scoreboard_hardware::report::MAX_JSON_LEN <= scratch::BYTES);
+
+/// `GET /api/hardware` — the description the unit is bound to, or `404`.
+///
+/// Bound, which is not always driven: a unit whose description did not start
+/// serves it here all the same, beside `"state":"failed"` in `/api/status`,
+/// because that is the document somebody now has to look at.
+async fn get_hardware() -> impl IntoResponse {
+    let Some(mut lease) = scratch::claim() else {
+        return Either::A(json(None));
+    };
+    match crate::hardware::description_json(lease.as_mut()) {
+        Some(len) => Either::A(json(Some(JsonBody { lease, len }))),
+        // The backend's words for the same answer to `GET /hw/<chip id>`.
+        None => Either::B(error_response(
+            StatusCode::NOT_FOUND,
+            r#"{"error":"no_hardware_description","message":"This unit is bound to no hardware description"}"#,
+        )),
+    }
+}
+
+/// `PUT /api/hardware` — hold a description for the unit to take up. See the
+/// module docs for what "hold" does and does not promise.
+async fn put_hardware(body: HardwareBody) -> impl IntoResponse {
+    let unusable = match body.0 {
+        Ok(record) => {
+            crate::debug!("api: PUT /api/hardware: a description was set on this unit");
+            crate::hardware::set_local(record);
+            return Either::A(status_json(
+                StatusCode::ACCEPTED,
+                r#"{"status":"held","message":"Held in memory and offered now. It is used if the backend has no row for this unit. Watch hardware in /api/status: it is not stored, and a reset loses it, while waiting_local is true."}"#,
+            ));
+        }
+        Err(Refused::Unreadable) => {
+            crate::error!("api: PUT /api/hardware body did not arrive whole");
+            return Either::A(status_json(
+                StatusCode::BAD_REQUEST,
+                r#"{"error":"invalid_description","message":"The body could not be read"}"#,
+            ));
+        }
+        Err(Refused::Unusable(unusable)) => unusable,
+    };
+    crate::error!(
+        "api: PUT /api/hardware refused: {}",
+        ringlog::Words(unusable)
+    );
+    match render_refusal(unusable) {
+        Some(body) => Either::B(
+            Response::new(StatusCode::BAD_REQUEST, body).with_status_code(StatusCode::BAD_REQUEST),
+        ),
+        // No buffer free to say why in: say that it was refused.
+        None => Either::A(status_json(
+            StatusCode::BAD_REQUEST,
+            r#"{"error":"invalid_description","message":"Not a hardware description this unit can run"}"#,
+        )),
+    }
+}
+
+/// `{"error":"invalid_description","message":"<why>"}`, the reason in the
+/// description's own words: which field, which pin, which version.
+///
+/// Through serde and not `write!`, because the message is text this file did
+/// not write and a quote in it must not be able to end the string early.
+fn render_refusal(unusable: scoreboard_hardware::sync::Unusable) -> Option<JsonBody> {
+    #[derive(serde::Serialize)]
+    struct Refusal<'a> {
+        error: &'static str,
+        message: &'a str,
+    }
+
+    // The longest complaint `validate` makes is under 130 bytes; one that
+    // did not fit would be cut short, not lost.
+    let mut message = heapless::String::<192>::new();
+    let _ = write!(message, "{unusable}");
+    let mut lease = scratch::claim()?;
+    let len = serde_json_core::to_slice(
+        &Refusal {
+            error: "invalid_description",
+            message: &message,
+        },
+        lease.as_mut(),
+    )
+    .ok()?;
+    Some(JsonBody { lease, len })
+}
+
+/// `GET /api/hardware/pins` — what the chip says each header GPIO is doing.
+async fn get_hardware_pins() -> impl IntoResponse {
+    json(scratch::claim().and_then(|mut lease| {
+        let len = crate::pins::report(lease.as_mut())?;
+        Some(JsonBody { lease, len })
+    }))
+}
+
+// ---------------------------------------------------------------------------
 // /api/status, /api/logs
 // ---------------------------------------------------------------------------
 
@@ -955,6 +1154,16 @@ fn error_response(status: StatusCode, body: &'static str) -> Response<impl picos
 
 fn ok_json(body: &'static str) -> Response<impl picoserve::response::HeadersIter, impl picoserve::response::Body> {
     Response::ok(StaticJson(body))
+}
+
+/// A JSON literal under any status: the answers that are neither a plain
+/// `200` nor, as [`error_response`]'s are, one of several errors a handler
+/// returns from one arm type.
+fn status_json(
+    status: StatusCode,
+    body: &'static str,
+) -> Response<impl picoserve::response::HeadersIter, impl picoserve::response::Body> {
+    Response::new(status, StaticJson(body)).with_status_code(status)
 }
 
 /// A JSON body that is a string literal — every error and acknowledgement here.
@@ -1243,6 +1452,23 @@ mod diag {
                 harness::request_led_storm(storm);
                 reply(StatusCode::OK, r#"{"status":"queued"}"#)
             }
+        }
+    }
+
+    /// `POST /api/diag/forget-hardware`: both of the unit's hardware records,
+    /// out of flash. What is running is not touched; the next boot starts as
+    /// a unit nobody has described. See [`crate::hardware::forget`].
+    pub(super) async fn post_forget_hardware() -> impl IntoResponse {
+        if crate::hardware::forget() {
+            crate::error!(
+                "diag: the stored hardware description was forgotten; it takes effect at the next boot"
+            );
+            reply(StatusCode::OK, r#"{"status":"forgotten"}"#)
+        } else {
+            reply(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                r#"{"error":"storage_failed"}"#,
+            )
         }
     }
 

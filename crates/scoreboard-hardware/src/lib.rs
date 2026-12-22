@@ -19,6 +19,9 @@
 //! firmware has driven the unit from one for long enough to be kept.
 //! [`gate`] is which units the backend offers firmware to.
 //!
+//! And [`report`] is the way back: what a unit says its pins are doing, read
+//! from the chip, to be put beside what its description says they should be.
+//!
 //! ```
 //! use scoreboard_hardware::{Controls, Description, MAX_JSON_LEN, validate};
 //!
@@ -88,6 +91,7 @@ extern crate std;
 mod check;
 mod format;
 pub mod gate;
+pub mod report;
 pub mod sync;
 
 pub use check::{Field, Hardware, I2cBus, I2cController, Invalid, ResolvedLightSensor, validate};

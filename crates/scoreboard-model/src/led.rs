@@ -16,7 +16,7 @@
 //! | solid | radio up, provisioning: scan, join, DHCP or starting the access point. Bounded; always ends in one of the rows below |
 //! | fast blink | an update is downloading, verifying, or armed and counting down. Do not unplug |
 //! | inverted heartbeat | a trial or rolled-back boot that has not yet earned its confirmation |
-//! | slow blink | attention: setup mode, or the health gate is unhappy — a request left unanswered, or core 1 stalled. Ends in a phone or a reset |
+//! | slow blink | attention: setup mode, no hardware description driving the unit, or the health gate is unhappy — a request left unanswered, or core 1 stalled. Ends in a phone, a description or a reset |
 //! | heartbeat | healthy per the supervisor: station mode, nothing in flight |
 //!
 //! # The rules the vocabulary follows
@@ -59,9 +59,10 @@ const FAST_PERIOD: u32 = 2;
 
 /// What the LED knows, sampled once a tick by whoever owns it.
 ///
-/// Four booleans rather than the subsystems' own enums, because this crate
-/// knows nothing about OTA states or provisioning outcomes and should not:
-/// the app decides which of its states count, in one place, and says so there.
+/// Five booleans rather than the subsystems' own enums, because this crate
+/// knows nothing about OTA states, provisioning outcomes or hardware
+/// descriptions and should not: the app decides which of its states count, in
+/// one place, and says so there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Facts {
     /// An update is downloading, verifying, or armed and counting down.
@@ -73,6 +74,11 @@ pub struct Facts {
     pub setup_mode: bool,
     /// The health gate would feed the watchdog right now.
     pub healthy: bool,
+    /// The unit's hardware is running from a description. False on a unit
+    /// that holds none, or whose description did not start: it drives nothing
+    /// off the Pico module, so the panel is dark and this LED is the one
+    /// thing that can say the firmware is alive and waiting.
+    pub described: bool,
 }
 
 /// One of the five looks. The order of the variants is the priority
@@ -100,16 +106,18 @@ impl Pattern {
     /// can do harm by acting. An unconfirmed trial outranks health, because
     /// "this image is on probation" is the fact a drill needs with the panel
     /// dark, and a trial that is also unhealthy reverts within seconds either
-    /// way. Setup mode and an unhappy gate share a look: both mean "the
-    /// network needs attention", and what follows tells them apart — setup
-    /// mode persists until a phone or the retry, an unhappy gate ends in a
-    /// reset within a few intervals.
+    /// way. Setup mode, an unhappy gate and a unit with no description share
+    /// a look: all three mean "this unit needs something", and what follows
+    /// tells them apart — setup mode persists until a phone or the retry, an
+    /// unhappy gate ends in a reset within a few intervals, and a unit with
+    /// no description blinks on, with its settings page up, until it is given
+    /// one.
     pub const fn choose(facts: Facts) -> Pattern {
         if facts.ota_busy {
             Pattern::FastBlink
         } else if facts.needs_confirm {
             Pattern::InvertedHeartbeat
-        } else if facts.setup_mode || !facts.healthy {
+        } else if facts.setup_mode || !facts.healthy || !facts.described {
             Pattern::SlowBlink
         } else {
             Pattern::Heartbeat

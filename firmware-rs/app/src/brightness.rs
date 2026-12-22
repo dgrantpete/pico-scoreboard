@@ -16,10 +16,17 @@
 //! `PUT /api/config` therefore changes `display.brightness`, which this reads
 //! **every tick** as the user preference, rather than setting a level directly.
 //!
-//! # An absent sensor is a supported configuration
+//! # Which bus, and whether there is one
 //!
-//! The bench unit has no VEML7700 attached, and neither will some gift units.
-//! Two rules make that a non-event:
+//! Neither is decided here. A unit's hardware description says whether it has
+//! a light sensor and which I²C controller and pins it is on, and
+//! [`crate::hardware`] starts this loop with the bus already open ([`open`])
+//! or with none. The loop itself is the same on every unit.
+//!
+//! # A sensor that does not answer is a supported state
+//!
+//! A unit whose description says it has a VEML7700 may have none attached, or
+//! one that has come loose. Two rules make that a non-event:
 //!
 //! * **No reading ever taken means a bright room**, not a dark one. Falling
 //!   back to the bottom of the curve would leave a device with no sensor at
@@ -46,30 +53,79 @@
 //! have been.
 
 use embassy_rp::i2c::{self, Async, I2c};
-use embassy_rp::peripherals::{I2C0, PIN_0, PIN_1};
+use embassy_rp::peripherals::{I2C0, I2C1};
 use embassy_rp::{Peri, bind_interrupts};
 use embassy_time::{Duration, Ticker};
+use scoreboard_hardware::{I2cBus, I2cController};
 use scoreboard_input::brightness::{AutoBrightness, SetBrightness, TICK_MS};
 
 use crate::display_core1::BRIGHTNESS;
+use crate::pins::Header;
 use crate::veml7700::Veml7700;
 
 bind_interrupts!(struct Irqs {
     I2C0_IRQ => i2c::InterruptHandler<I2C0>;
+    I2C1_IRQ => i2c::InterruptHandler<I2C1>;
 });
 
-/// `main.py:1235` — `I2C(0, sda=Pin(0), scl=Pin(1), freq=100000)`.
+/// `main.py:1235` opened the sensor's bus at `freq=100000`, and so does this.
 const BUS_FREQUENCY_HZ: u32 = 100_000;
 
 /// Ticks between re-initialisation attempts while the sensor is unavailable.
 /// `LightSensor.RETRY_TICKS` — 15 ticks is 3 s at the 200 ms tick.
 const RETRY_TICKS: u8 = 15;
 
-/// The sensor's silicon.
-pub struct SensorPeripherals {
-    pub i2c: Peri<'static, I2C0>,
-    pub sda: Peri<'static, PIN_0>,
-    pub scl: Peri<'static, PIN_1>,
+/// The chip's two I²C controllers, both unclaimed, for [`open`] to take the
+/// one a description names.
+pub struct Controllers {
+    pub i2c0: Peri<'static, I2C0>,
+    pub i2c1: Peri<'static, I2C1>,
+}
+
+/// The sensor's bus, open, on whichever controller its pins belong to.
+///
+/// One type for either, so that the loop below is one loop: the controller is
+/// a type parameter of `embassy-rp`'s driver, and a description chooses it at
+/// run time.
+pub enum Bus {
+    I2c0(I2c<'static, I2C0, Async>),
+    I2c1(I2c<'static, I2C1, Async>),
+}
+
+impl Bus {
+    async fn init(&mut self) -> Result<Veml7700, i2c::Error> {
+        match self {
+            Bus::I2c0(bus) => Veml7700::init(bus).await,
+            Bus::I2c1(bus) => Veml7700::init(bus).await,
+        }
+    }
+
+    async fn read_lux(&mut self, sensor: &Veml7700) -> Result<f32, i2c::Error> {
+        match self {
+            Bus::I2c0(bus) => sensor.read_lux(bus).await,
+            Bus::I2c1(bus) => sensor.read_lux(bus).await,
+        }
+    }
+}
+
+/// Open the bus a description puts the sensor on, taking its two pins out of
+/// the header and its controller out of `controllers`.
+///
+/// `None`, with nothing taken and nothing configured, if the header no longer
+/// holds both pins. The pins get the chip's own pull-ups, which is
+/// `i2c::Config`'s default and what this bus has had since it was first
+/// opened here.
+pub fn open(bus: I2cBus, header: &mut Header, controllers: Controllers) -> Option<Bus> {
+    let mut config = i2c::Config::default();
+    config.frequency = BUS_FREQUENCY_HZ;
+    match bus.controller {
+        I2cController::I2c0 => header
+            .i2c0(bus.sda, bus.scl, controllers.i2c0, Irqs, config)
+            .map(Bus::I2c0),
+        I2cController::I2c1 => header
+            .i2c1(bus.sda, bus.scl, controllers.i2c1, Irqs, config)
+            .map(Bus::I2c1),
+    }
 }
 
 /// What turns the setting into a duty cycle on this board, chosen once.
@@ -91,7 +147,7 @@ enum Reported {
 
 /// The sensor plus its retry state. `main.py`'s `LightSensor`.
 struct LightSensor {
-    bus: I2c<'static, I2C0, Async>,
+    bus: Bus,
     sensor: Option<Veml7700>,
     retry_ticks: u8,
     reported: Reported,
@@ -104,14 +160,14 @@ impl LightSensor {
             self.retry_ticks += 1;
             if self.retry_ticks >= RETRY_TICKS {
                 self.retry_ticks = 0;
-                match Veml7700::init(&mut self.bus).await {
+                match self.bus.init().await {
                     Ok(sensor) => self.sensor = Some(sensor),
                     Err(error) => self.report_unavailable("init failed", error),
                 }
             }
             return None;
         };
-        match sensor.read_lux(&mut self.bus).await {
+        match self.bus.read_lux(sensor).await {
             Ok(lux) => {
                 if self.reported != Reported::Working {
                     self.reported = Reported::Working;
@@ -147,23 +203,20 @@ impl LightSensor {
     }
 }
 
-/// Read ambient light and drive the panel. Runs in both modes, always.
+/// Read ambient light and drive the panel. Runs in both modes, from the
+/// moment the unit's hardware is started from its description.
 ///
-/// `fitted` is `None` on a board that has no light sensor wired. The loop
-/// still runs there, because it is the only writer of [`BRIGHTNESS`]: without
-/// it the brightness setting would move nothing. No bus is opened and nothing
-/// is reported as failed, since nothing has.
+/// `fitted` is the sensor's bus, already open, or `None` on a unit whose
+/// description has no light sensor. The loop still runs there, because it is
+/// the only writer of [`BRIGHTNESS`]: without it the brightness setting would
+/// move nothing. Nothing is reported as failed, since nothing has.
 #[embassy_executor::task]
-pub async fn auto_brightness(fitted: Option<SensorPeripherals>) -> ! {
+pub async fn auto_brightness(fitted: Option<Bus>) -> ! {
     let mut light = match fitted {
-        Some(p) => {
-            let mut config = i2c::Config::default();
-            config.frequency = BUS_FREQUENCY_HZ;
-            let mut bus = I2c::new_async(p.i2c, p.scl, p.sda, Irqs, config);
-
+        Some(mut bus) => {
             // One attempt before the loop, so a working sensor is reported at
             // boot rather than three seconds into it.
-            let sensor = Veml7700::init(&mut bus).await.ok();
+            let sensor = bus.init().await.ok();
             Some(LightSensor {
                 bus,
                 sensor,

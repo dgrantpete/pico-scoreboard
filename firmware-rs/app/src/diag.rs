@@ -24,6 +24,7 @@
 //! | `GET /api/diag/frame` | — | The last drawn frame, 24,576 B |
 //! | `GET /api/diag/lanes` | — | `{"r1":n,…,"b2":n,"bytes":N}` |
 //! | `POST /api/diag/led` | `{"toggles":N,"interval_ms":M}` | The LED task fires N on/off IOCTL pairs at that spacing |
+//! | `POST /api/diag/forget-hardware` | — | The unit's stored hardware description is removed from flash. It goes on running as it is, and its next boot is the first boot of a unit nobody has described ([`crate::hardware::forget`]) |
 //!
 //! The frame is staged in chunks because the HTTP request buffer is 4 KB;
 //! `tools/diag.py` does the chunking, the image conversion and the PNG on the
@@ -53,8 +54,9 @@ use embassy_sync::mutex::{Mutex, MutexGuard};
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Timer, with_timeout};
 use hub75::display::{FrameBytes, Hub75Display};
-use hub75::driver::Hub75Driver;
 use hub75::geometry::{HEIGHT, RGB888_FRAME_BYTES, WIDTH};
+
+use crate::display_core1::Panel;
 
 struct Frame(UnsafeCell<FrameBytes>);
 // SAFETY: every access is arbitrated by the atomics in the module docs —
@@ -368,7 +370,7 @@ pub enum Verdict {
 }
 
 /// Core 1, once per frame, before the scoreboard's own draw.
-pub fn service(display: &mut Hub75Display<'static, Hub75Driver>) -> Verdict {
+pub fn service(display: &mut Hub75Display<'static, Panel>) -> Verdict {
     if PENDING.load(Ordering::Acquire) {
         // SAFETY: `PENDING` set means the writer finished and handed `STAGE`
         // over; no core-0 writer touches it again until the store below.
@@ -386,7 +388,12 @@ pub fn service(display: &mut Hub75Display<'static, Hub75Driver>) -> Verdict {
         SHOT_SEQ.fetch_add(1, Ordering::Release);
     }
     if LANES_REQ.load(Ordering::Acquire) {
-        let planes = display.sink_mut().active_planes();
+        // No panel, no planes: the counts are zero and so is the byte count,
+        // which is how a reader tells that from a black frame.
+        let planes: &[u8] = match display.sink_mut().driver() {
+            Some(driver) => driver.active_planes(),
+            None => &[],
+        };
         let mut counts = [0u32; 7];
         for &byte in planes {
             for (lane, count) in counts[..6].iter_mut().enumerate() {

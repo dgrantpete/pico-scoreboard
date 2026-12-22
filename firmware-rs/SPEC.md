@@ -54,6 +54,8 @@ pico-scoreboard/
 │   ├── scoreboard-render/    # no_std. Layout, textfold, geometry, menu, glyph blitting
 │   ├── scoreboard-input/     # no_std. Button PIO program + fold, league menu, brightness curve
 │   ├── scoreboard-config/    # no_std. The config document, its merge and its invariant
+│   ├── scoreboard-hardware/  # no_std. What is wired to a unit: the description's format
+│   │                         # and checks, and which description a unit runs (§4.1)
 │   ├── scoreboard-log/       # no_std. The RAM ring, and the crash breadcrumb's encoding
 │   ├── scoreboard-portal/    # no_std. Captive-portal DNS answers + the Host check
 │   └── hub75/                # no_std. The driver: PIO programs, BCM, DMA chaining
@@ -72,6 +74,8 @@ pico-scoreboard/
 │           ├── storage.rs        # the flash map: config document + breadcrumb
 │           ├── config.rs         # the running configuration, behind one lock
 │           ├── supervise.rs      # watchdog + health gate, panic handler, reset
+│           ├── hardware.rs       # the unit's hardware description: flash, pins, order (§4.1)
+│           ├── pins.rs           # a header pin from its number; the pin report
 │           ├── inputs.rs         # PIO1 and the 50 ms button drain
 │           ├── brightness.rs     # the 5 Hz loop; veml7700.rs is its I2C half
 │           └── display_core1.rs  # core-1 executor: render loop @ 60 FPS
@@ -104,6 +108,63 @@ pico-scoreboard/
   - `ScoreboardSnapshot` lives in `scoreboard-model`, contains no borrows into network buffers (bounded owned fields), and is `Copy`-free but `Sync`.
   - Anything higher-rate (brightness value) is a plain `AtomicU8`.
 - MicroPython idiom → embassy mapping (for the mechanical port): `create_task` → `#[embassy_executor::task]` + `spawner.spawn`; `asyncio.Event` → `embassy_sync::signal::Signal`; `wait_for(x, t)` → `embassy_time::with_timeout`; `sleep_ms` → `Timer::after_millis`; `ticks_ms` arithmetic → `Instant`/`Duration`.
+
+### 4.1 What is wired to a unit (2026-12-21)
+
+**The firmware has no pin map.** Until this section, `main` gave `PIN_10` to
+a button and `PIN_0` to the light sensor, and the panel's pins were a constant
+in `hub75`. Units are no longer all built alike (two buttons or a knob, a
+light sensor or none, the panel on different GPIOs), so what a unit drives is
+in its **hardware description**: a small JSON document, kept by the backend
+under the chip's ID and in the unit's flash, whose format, checks and every
+decision are `crates/scoreboard-hardware`, host-tested. The four GPIOs that
+go to the radio on the module are the only ones still named in the source.
+
+- **Nothing off the module is configured until a description is validated.**
+  `pins::Header` holds the twenty-six header pins, and a pin leaves it only
+  by the number a validated description gives it. A unit with no description
+  runs its radio, HTTP server, poller and updates with a dark panel.
+- **Boot order.** Flash is read before core 1 starts, as everything is (§9):
+  the configuration, the bootloader's verdict, and now the description
+  (`hardware::load`), including the one write that counts a boot of a
+  description still on trial. Core 1 then starts, always, on a panel that is
+  absent (`display_core1::Panel`). `hardware::start` runs on core 0 after
+  that, once per boot: as the executor starts when a description was in
+  flash, or from the poll loop when the first one arrives, with no reset. It
+  builds the panel's driver and hands it to core 1, opens the light sensor's
+  bus on whichever I2C controller the description names, starts the
+  brightness loop, and gives the controls their pins.
+- **Two ways in.** `GET /hw/<chip id>` on the backend, asked by the poll loop
+  on its one client (at once, then every 20 s while unbound and young, every
+  minute while unbound, hourly while bound), and `PUT /api/hardware` on the
+  unit. The backend's row wins wherever it has spoken (`sync`'s module docs
+  have the table).
+- **A description that has not run on a unit is never the only thing its
+  next boot can reach for.** Confirmed firmware stores it as a counted
+  candidate before a pin moves and proves it after thirty seconds; two
+  failed boots set it aside. Firmware on trial writes nothing and binds from
+  memory. **Nothing is written to flash, and nothing resets the unit, on
+  account of a description while the image is on trial.**
+- **The trial depends on it** (§8, §12): an image is confirmed only after
+  thirty seconds of driving a *display* from a description, and one driving
+  none at 300 s of uptime is given up to the bootloader. A unit described
+  with no display therefore takes no update over the air: that is the
+  deliberate cost of the rule, whose other side is an update that could be
+  confirmed with the panel dark. The description a trial ran on is written
+  as the proven record the moment the image is confirmed, before the
+  backend is asked anything more.
+- **A candidate that failed does not stay to be run again.** Set aside, it
+  is kept only so that the firmware it took down does not take it up while
+  it is still on offer. It is removed when that firmware is replaced, or
+  when the offer goes back to the proven description
+  (`sync::Decision::Withdraw`): a power-on gives any candidate in flash its
+  boots back.
+- **The way back.** `GET /api/hardware/pins` reads every header GPIO's
+  function, direction, levels and pulls out of the chip, so a description can
+  be checked against what the firmware made of it without a probe.
+
+KNOB.md section 8 has the routes, the status fields and how a unit in the
+field crosses over; `hardware.rs`'s module docs have the order of the writes.
 
 ---
 
@@ -262,6 +323,13 @@ finer grain. Four more things this section did not anticipate:
   crosses the seam instead of a `Gamma`, and no entry point is left that makes
   the driver expand one. BUDGET.md carries the number and BACKLOG 68 the
   history.
+- **Three routes for the unit's hardware description (2026-12-21, §4.1).**
+  `GET` and `PUT /api/hardware`, the description itself, in the same form the
+  backend serves it at `/hw/<chip id>`; and `GET /api/hardware/pins`, every
+  header GPIO's state as the chip reports it. `/api/status` gained
+  `device_id` and `hardware`. None has a counterpart in `api_routes.py`; the
+  contract is in `http/routes.rs`'s module docs, and the field names in
+  `http/status.rs` and `scoreboard_hardware::report`.
 
 ### 7.4 Backend client (reqwless)
 
@@ -311,7 +379,7 @@ this section did not anticipate:
 
 ## 8. OTA (the one subsystem that changes shape)
 
-- **Model:** whole-image A/B via `embassy-boot` — bootloader partition + active + DFU + state, trial-boot with automatic rollback. This absorbs, and improves on, today's `apply_staged()` / `recover()` / boot-fail-counter logic; the counter machinery in `main.py` is retired in favor of the bootloader's revert, with one app-side duty: call `mark_booted()` only after a health gate (Wi-Fi up OR AP mode reached, render loop alive for N seconds) — this preserves today's "safe mode after repeated failures" intent.
+- **Model:** whole-image A/B via `embassy-boot` — bootloader partition + active + DFU + state, trial-boot with automatic rollback. This absorbs, and improves on, today's `apply_staged()` / `recover()` / boot-fail-counter logic; the counter machinery in `main.py` is retired in favor of the bootloader's revert, with one app-side duty: call `mark_booted()` only after a health gate (Wi-Fi up OR AP mode reached, render loop alive for N seconds) — this preserves today's "safe mode after repeated failures" intent. **Since 2026-12-21 the gate has one more condition, and it comes first:** a display has been driven from the unit's hardware description for thirty seconds (§4.1). An image that boots, renders and has a network, and drives no panel, is not one to keep in place of firmware that did; one driving none at 300 s is given up, and the watchdog's reset puts the old image back. **And an image that has not been confirmed installs nothing** (BACKLOG 134, `scoreboard_ota::decide`'s `Unconfirmed`): a check during a trial reports what is on offer and writes no attempt record, because the bootloader would refuse the download and a rollback would then blame the version that was never run. The whole decision is `scoreboard_model::poll::confirm`, host-tested, with the description's half from `scoreboard_hardware::sync::image_trial`.
 - **Transport & trust:** plain HTTP; authenticity moves from the transport to the artifact. Backend signs images (ed25519); the device verifies with the public key baked into the app. **Device-side TLS is thereby removed from the parity scope entirely.**
   **Correction from Phase 4: the verification is ours, not `embassy-boot`'s feature.** That feature's `verify_and_mark_updated` hashes the DFU partition through a hardcoded **two-byte** buffer, in one blocking call that cannot feed the watchdog — and under the bootloader an 8 s watchdog is already running and cannot be disarmed, so an overrun is a reboot loop on every update. `BlockingFirmwareUpdater::hash` is public and takes the *caller's* buffer, so the app hashes with 4 KB — at the 1,094,232 B drill day actually measured, 268 flash reads instead of 547,116 — and `scoreboard_ota::verify` does the ed25519 check.
   **Correction from drill day: 4 KB was necessary and not sufficient.** The estimate said a single blocking `hash` call "spans both sides" of the 8 s limit; on the seated unit it resolved on the wrong side, **10,635 ms for 1,094,232 B**, and the device reset at the end of every install — three times, until the attempt record refused the version. So the chunk loop lives in `ota/install.rs` rather than inside one `updater.hash` call: it reads a 4 KB chunk, updates the digest, **feeds the watchdog and yields**, and repeats. The executor — feeder task, HTTP server, the poller's liveness clock — keeps breathing for however long the DFU walk takes, and the walk's duration stops being correctness-relevant. For scale, embassy-boot's own two-byte path at ~30× would have been five-plus minutes. BACKLOG 87 carries the open question of *why* 103 KB/s. The feature's real prize — it deletes `mark_updated`, making an unverified swap impossible rather than merely wrong — is rebuilt as a type: `Verified` has a private field, `verify` is the only constructor, and `arm_swap` takes one by value. Two incidental gains: the check is `verify_strict` (the permissive one accepts an all-zero signature under an all-zero key), and the SHA-256 from the manifest is checked against the *download stream* while the ed25519 is checked against the *flash read-back*, which tells "the network gave us bad bytes" apart from "the flash did not store them".
@@ -331,7 +399,7 @@ this section did not anticipate:
 
 `sequential-storage` (map API) over a dedicated flash region:
 
-- Keys: **three** — two from Phase 3, plus one Phase 4 had to add. The OTA attempt record (§8) is not config: nothing outside the OTA client writes it, `GET /api/config` has no business returning it, a `PUT` that reset it would re-arm the loop it exists to break, and it changes once per update attempt rather than once per settings save — folding it into the document would rewrite the wifi password every time an update started. The Phase 3 argument for the other two stands: **two, not four** — Phase 3 built this and the list above did not survive contact. The device configuration is one JSON document (`app/src/storage.rs`'s `Key::Config`), and it *contains* the wifi credentials, because `config.json` did and `GET /api/config` returns them; a separate credentials record would be a second source of truth for the same four fields. There are no sticky user prefs: the rotation lock is deliberately session state (`menu.py` says so); the league selection is configuration — the `sports` section, which the settings page and the device's menu both edit since 2026-11-08, so it needs no key of its own (before that the menu applied a session filter, as `menu.py`'s did, and a web change took a reboot); and brightness is `display.brightness`, which is config. The OTA channel/dev flag is Phase 4's and §8 already says it becomes a *config* flag, so it needs no key of its own. The second key is the crash breadcrumb.
+- Keys: **three** — two from Phase 3, plus one Phase 4 had to add. The OTA attempt record (§8) is not config: nothing outside the OTA client writes it, `GET /api/config` has no business returning it, a `PUT` that reset it would re-arm the loop it exists to break, and it changes once per update attempt rather than once per settings save — folding it into the document would rewrite the wifi password every time an update started. The Phase 3 argument for the other two stands: **two, not four** — Phase 3 built this and the list above did not survive contact. The device configuration is one JSON document (`app/src/storage.rs`'s `Key::Config`), and it *contains* the wifi credentials, because `config.json` did and `GET /api/config` returns them; a separate credentials record would be a second source of truth for the same four fields. There are no sticky user prefs: the rotation lock is deliberately session state (`menu.py` says so); the league selection is configuration — the `sports` section, which the settings page and the device's menu both edit since 2026-11-08, so it needs no key of its own (before that the menu applied a session filter, as `menu.py`'s did, and a web change took a reboot); and brightness is `display.brightness`, which is config. The OTA channel/dev flag is Phase 4's and §8 already says it becomes a *config* flag, so it needs no key of its own. The second key is the crash breadcrumb. **Three more have been added since, each argued on `storage.rs`'s `Key`:** the timezone schedule the settings page seeds, and (2026-12-21) the unit's hardware description in its two standings, proven and on trial (§4.1). The last two are separate keys because the candidate is rewritten on its own, once a boot, to count that boot, and the proven record under it must be untouched by a write that is cut short. A record is removed by storing no bytes under its key.
 - Writes are rare (config changes); reads happen once at boot into a `static` config struct — no steady-state flash traffic. **Every write stops the panel**: a flash program runs from RAM with XIP disabled, so embassy-rp parks core 1 for the duration. **And never from inside a critical section** (2026-11-07): the park is an interrupt core 1 can only take once it is out of its own critical sections, which it cannot leave while this core holds the spinlock — `config::persist` held the config lock across the write and deadlocked both cores whenever core 1 was entering one, every time under a `power` gamma (BACKLOG 113). Serialize under the lock, write outside it. Measured at one 942 B config save: the affected frame took 14.5 ms, which was 29 % of the 50 ms budget it was measured against and is 87 % of the 16.7 ms one the loop now paces at — still fitting, and an overrun there costs one counted late frame rather than a dropped one. That 14.5 ms was measured on top of a ~7 ms frame; task #20's repack has since taken the *base* frame down by about 3 ms, so the margin is wider than 87 % implies and narrower than nothing — the figure has not been re-taken, and BUDGET.md flags it.
 - **Logging changes shape:** `logger.py`'s file-flush model is replaced by defmt over RTT for development and a RAM ring buffer (fixed `heapless` deque) exposed via a `/api/logs` endpoint for deployed units — pull, not persist. Persistent crash breadcrumbs: a single small sequential-storage record carrying the panic message and a snapshot of both stacks' watermarks, read and reported at next boot through `/api/logs/previous`.
   **Correction from Phase 3: the panic handler does not write it.** It cannot. A flash write parks core 1 through the multicore FIFO and waits for an answer, so a write from core 1 is refused outright and a write from core 0 *while core 1 is the core that panicked* hangs forever — which is exactly the crash most worth recording. The handler instead writes the record to a `.uninit` RAM cell (240 B, survives both `SYSRESETREQ` and a watchdog reset) and resets; the next boot promotes it to flash **before core 1 starts**, where the write is free. Same guarantee, plus one the original shape did not have.
@@ -396,7 +464,7 @@ target is stated against 520 KB per this table; BUDGET.md reports against both.
   | solid | radio up, provisioning. Bounded; the only static look |
   | fast blink, 5 Hz | an update downloading, verifying or armed. Do not unplug |
   | inverted heartbeat | a trial or rolled-back boot that has not earned `mark_booted` |
-  | slow blink, 1 s on 1 s off | attention: setup mode, or the gate is unhappy (a request unanswered, or core 1 stalled). Ends in a phone or a reset |
+  | slow blink, 1 s on 1 s off | attention: setup mode, no hardware description driving the unit (§4.1; the panel is dark, and this is what says the firmware is alive), or the gate is unhappy (a request unanswered, or core 1 stalled). Ends in a phone, a description or a reset |
   | heartbeat, two blips a second | healthy per the supervisor, station mode, nothing in flight |
 
   The sequences are the point: a normal update reads heartbeat, fast, dark for the swap, solid for the rejoin, inverted heartbeat, heartbeat; a rejected trial reads the same until the inverted heartbeat gives way to a longer dark for the revert; an overnight link loss differs from a power cut only by the slow blink before the dark.

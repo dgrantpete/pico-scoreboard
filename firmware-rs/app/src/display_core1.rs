@@ -8,6 +8,29 @@
 //! dismiss atomics. Everything it publishes back is [`FRAME_SEQ`] and whether
 //! a press would dismiss the event on screen.
 //!
+//! # The panel arrives late, or not at all
+//!
+//! This loop starts before the firmware knows where the panel is wired. A
+//! unit learns that from its hardware description ([`crate::hardware`]),
+//! which can be in flash at boot, arrive from the backend minutes later, or
+//! never arrive. So the loop runs on a [`Panel`] that is [`Panel::Absent`]
+//! until core 0 has built a driver on the description's pins and handed it
+//! over ([`hand_over`]), and everything else about the loop is the same
+//! either way: it latches, renders into the drawing surface, counts its ticks
+//! for the watchdog and keeps its pace. With no panel, a finished frame goes
+//! nowhere.
+//!
+//! The driver is built on core 0 and not here. Constructing it rewrites
+//! `RESETS` and the pad and function registers of fourteen pins, and core 0
+//! is where every other writer of those lives; done from one core, between
+//! two awaits, nothing can interleave with it.
+//!
+//! Display settings wait for the panel too. [`crate::settings`]'s mailbox
+//! holds the newest update, whole, and this loop leaves it there while there
+//! is no driver to apply it to. The first one taken after a panel arrives is
+//! applied in full, whatever it says changed: a driver that has just been
+//! built has seen none of it.
+//!
 //! # Events take the whole panel
 //!
 //! While an event clip plays, the tick decodes a clip frame onto the surface
@@ -69,8 +92,10 @@
 use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 use embassy_futures::yield_now;
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer};
-use hub75::display::Hub75Display;
+use hub75::display::{FrameBytes, FrameSink, Hub75Display};
 use hub75::driver::Hub75Driver;
 use scoreboard_model::Reader;
 use scoreboard_render::blit::Canvas;
@@ -98,6 +123,48 @@ pub static BRIGHTNESS: AtomicU8 = AtomicU8::new(u8::MAX);
 /// "frames drawn" is not liveness — "loop went round" is. Bumped at the end of
 /// a tick's work, so a hang inside the render path shows up as a stall.
 pub static FRAME_SEQ: AtomicU32 = AtomicU32::new(0);
+
+/// Where finished frames go: the panel's driver, once the unit knows where
+/// its panel is, and nowhere before that. See the module docs.
+pub enum Panel {
+    /// The driver, running. It lives in [`crate::hardware`]'s static and is
+    /// lent here for good, so that a driver built after this task started
+    /// has somewhere to be.
+    Driven(&'static mut Hub75Driver),
+    /// No panel yet, or none on this unit.
+    Absent,
+}
+
+impl Panel {
+    /// The driver, if there is one.
+    pub fn driver(&mut self) -> Option<&mut Hub75Driver> {
+        match self {
+            Panel::Driven(driver) => Some(driver),
+            Panel::Absent => None,
+        }
+    }
+}
+
+impl FrameSink for Panel {
+    fn show(&mut self, frame: &FrameBytes) {
+        if let Panel::Driven(driver) = self {
+            driver.show(frame);
+        }
+    }
+}
+
+/// The driver on its way from core 0. Taken once, at the top of a frame.
+static PANEL: Signal<CriticalSectionRawMutex, &'static mut Hub75Driver> = Signal::new();
+
+/// Give core 1 the panel's driver. Core 0, once per boot.
+///
+/// The driver is already running when it gets here: `Hub75Driver::new`
+/// starts the PIO and DMA chain, and the panel scans a dark frame from that
+/// moment. What this loop adds, at the top of its next frame, is the stored
+/// display settings, the brightness and the picture.
+pub fn hand_over(driver: &'static mut Hub75Driver) {
+    PANEL.signal(driver);
+}
 
 /// Everything on core 1 that outlives a frame. A local of [`render_loop`],
 /// never reachable from a renderer.
@@ -130,6 +197,9 @@ struct LoopState {
     /// [`crate::settings`]; until the first update arrives it is the compiled
     /// default, which is what the panel showed before this loop existed.
     settings: RenderSettings,
+    /// The driver has had no display settings yet: the next update taken is
+    /// applied whole. Set when a panel arrives.
+    panel_unconfigured: bool,
 }
 
 /// Apply a config change from core 0.
@@ -155,9 +225,19 @@ struct LoopState {
 fn apply_settings(
     state: &mut LoopState,
     driver: &mut Hub75Driver,
-    update: crate::settings::DisplayUpdate,
+    mut update: crate::settings::DisplayUpdate,
 ) {
     let lap = Lap::start();
+    if core::mem::take(&mut state.panel_unconfigured) {
+        // Every update carries the whole configuration; `applied` only says
+        // which parts changed since the last one. For a driver that has seen
+        // none of them, that is all of them.
+        update.applied.render_settings = true;
+        update.applied.data_clock = true;
+        update.applied.refresh_rate = true;
+        update.applied.gamma = true;
+        update.applied.blanking_time = true;
+    }
     if update.applied.render_settings {
         state.settings = update.render;
     }
@@ -189,7 +269,7 @@ fn apply_settings(
 #[embassy_executor::task]
 pub async fn render_loop(
     mut reader: Reader<'static>,
-    mut display: Hub75Display<'static, Hub75Driver>,
+    mut display: Hub75Display<'static, Panel>,
     crests: &'static mut CrestPool,
 ) -> ! {
     let mut state = LoopState {
@@ -203,11 +283,8 @@ pub async fn render_loop(
         clip_for: None,
         clip: None,
         clip_decode_max_us: 0,
+        panel_unconfigured: false,
     };
-    // Whatever the atomic said at startup has not reached the driver yet.
-    display
-        .sink_mut()
-        .set_brightness(state.brightness as f64 / 255.0);
 
     defmt::info!("core 1: render loop up at {} FPS", FPS);
 
@@ -267,15 +344,36 @@ pub async fn render_loop(
 
         let requested = BRIGHTNESS.load(Ordering::Relaxed);
         let effective = ((requested as u16 * step.fade as u16 + 127) / 255) as u8;
-        if effective != state.brightness {
-            let lap = Lap::start();
-            display.sink_mut().set_brightness(effective as f64 / 255.0);
+
+        // Before the settings below, so that a panel and the settings it is
+        // owed are taken up in one frame.
+        if let Some(driver) = PANEL.try_take() {
+            // Whatever the brightness is now has not reached this driver.
+            driver.set_brightness(effective as f64 / 255.0);
             state.brightness = effective;
-            state.probe.record_brightness(lap.elapsed_us());
+            state.panel_unconfigured = true;
+            // A static screen has no commit coming to draw it, and this
+            // panel has never been shown anything.
+            state.memo.invalidate();
+            defmt::info!(
+                "core 1: panel taken up, refresh {} Hz",
+                driver.refresh_rate() as u32
+            );
+            *display.sink_mut() = Panel::Driven(driver);
         }
 
-        if let Some(update) = crate::settings::take_display() {
-            apply_settings(&mut state, display.sink_mut(), update);
+        if let Some(driver) = display.sink_mut().driver() {
+            if effective != state.brightness {
+                let lap = Lap::start();
+                driver.set_brightness(effective as f64 / 255.0);
+                state.brightness = effective;
+                state.probe.record_brightness(lap.elapsed_us());
+            }
+            // Only with a driver to apply it to: until then the newest
+            // update waits in its mailbox. See the module docs.
+            if let Some(update) = crate::settings::take_display() {
+                apply_settings(&mut state, driver, update);
+            }
         }
 
         state.rail.advance_and_latch(snapshot);

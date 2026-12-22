@@ -1,9 +1,11 @@
 # The knob, the slate screen and the wire changes behind them
 
-**Status, 2026-12-20.** The input firmware is written and proven on hardware
-but not committed. The gestures (section 4) are built, host-tested and
-compiled, not yet tried on the real knob and not committed. The slate screen
-and the wire changes are decided and not built. One release has shipped ahead of them
+**Status, 2026-12-21.** The input firmware is written and proven on hardware.
+The gestures (section 4) are built, host-tested and compiled, not yet tried on
+the real knob. The hardware description (section 8) is built on both ends,
+host-tested and compiled, and **has not run on a board**; its device side is
+not committed. The slate screen and the wire changes are decided and not
+built. Sections 2 and 4 are committed. One release has shipped ahead of them
 (`2026.12.21-9c34c54`, section 7). This file is the record of what was decided
 and why, and the order of what is left; the figures and byte layouts are in
 the proposal page, https://claude.ai/artifact/2KqwHCUrpM1vh56omBoCuX
@@ -19,7 +21,7 @@ it can pick a game out of a day's slate instead of stepping through it. That
 needs one new screen, and the screen needs data the device does not have
 today: a games list carries only an id and a state for each game.
 
-## 2. Input firmware (built, proven, uncommitted)
+## 2. Input firmware (built, proven, committed in `b65c609`)
 
 Both PIO programs were rewritten and share one PIO block (PIO1), each on its
 own state machine: 25 of 32 instruction words.
@@ -59,24 +61,40 @@ own state machine: 25 of 32 instruction words.
   five clicks out and five back returned to the same count, 8 clicks caught in
   one 50 ms read, 5 presses gave 5 short presses, a 2 s hold gave one long
   press and no short one.
-- **Driver.** `firmware-rs/app/src/inputs.rs`: `Controls::Buttons` (GPIO 10
-  and 22, behaving toward the app as before) or `Controls::Knob` (A on GPIO
-  18, B on 19, switch on 20, internal pull-ups). `KNOB_REVERSE` is `false`
-  since 2026-12-21: on the father's board `true` made clockwise go to the
+- **Driver.** `firmware-rs/app/src/inputs.rs`. Which controls a unit has,
+  and on which GPIOs, is in its hardware description (section 8):
+  `"buttons"` with `a` and `b`, behaving toward the app as before, or
+  `"encoder"` with `a`, `b` and `push`; every input is a switch to ground on
+  the chip's own pull-up. There is no pin number in the firmware.
+- **Which way the knob counts.** Two things decide it, and they are kept
+  apart. The encoder machine counts `a`'s edges and takes the direction from
+  `b`'s level, so **a description that swaps `a` and `b` reverses that unit's
+  knob and changes nothing else**: a detent is still one click, a nudge still
+  none, and the knob still rests on an odd count. That is how one board that
+  runs backwards is put right, and it is proven on the simulator
+  (`encoder.rs`,
+  `swapping_the_two_channels_reverses_the_clicks_and_changes_nothing_else`:
+  one chattering shaft, turned through both wirings), not yet on a board.
+  `KNOB_REVERSE` in `inputs.rs` is the other: the one sign the firmware
+  applies to every knob. It is `false` since 2026-12-21: on the father's
+  board, `a` on GPIO 18 and `b` on 19, `true` made clockwise go to the
   previous game, against the first run's note that clockwise read as minus
-  three without it. Clockwise is a positive turn, and a positive turn is
-  the next game, the row below in the menu and brighter; that part was
-  never wrong. Turns reach the poller as the knob's position, the
-  running sum of its clicks, through a signal that keeps the newest value
-  (`poller::knob_at`); presses as `Command::KnobPress(Press)` through the
-  command queue. An event clip on screen takes a press, as it takes a
-  button's, and the clicks of the read that dismisses it; the rest of that
-  turn still reaches the board (BACKLOG 138; the event table is empty today).
-  What the poller does with them is section 4.
-- **Bench stopgap.** A knob build is selected at build time,
-  `SCOREBOARD_BENCH_PINS=0,6,8,9 SCOREBOARD_BENCH_KNOB=18,19,20`, and a
-  published build refuses both. It goes when the unit reads its wiring from a
-  stored hardware description (section 8).
+  three without it. The two observations do not agree and why has not been
+  found, so which value is right for a knob wired A to `a` and B to `b` is
+  open; change it only for a reason that holds for every knob. Clockwise is
+  a positive turn, and a positive turn is the next game, the row below in
+  the menu and brighter; that part was never wrong.
+- **Where turns and presses go.** Turns reach the poller as the knob's
+  position, the running sum of its clicks, through a signal that keeps the
+  newest value (`poller::knob_at`); presses as `Command::KnobPress(Press)`
+  through the command queue. An event clip on screen takes a press, as it
+  takes a button's, and the clicks of the read that dismisses it; the rest of
+  that turn still reaches the board (BACKLOG 138; the event table is empty
+  today). What the poller does with them is section 4.
+- **The bench stopgap is gone (2026-12-21).** `SCOREBOARD_BENCH_PINS` and
+  `SCOREBOARD_BENCH_KNOB` were deleted with the pin map they overrode. A
+  bench board is described like any other unit: a row in the backend's
+  table, or `PUT /api/hardware` on the board itself (section 8).
 
 ## 3. Gestures (decided)
 
@@ -92,7 +110,7 @@ saves and leaves. Brightness is a menu item (the father's unit has no light
 sensor). Every turn ends pinned. No press-and-turn and no double press: both
 are hard to discover, and a double press delays every single press.
 
-## 4. Turns and presses that do something (built 2026-12-20 and 21, uncommitted)
+## 4. Turns and presses that do something (built 2026-12-20 and 21, committed in `b65c609` and `5696c85`)
 
 Built, host-tested and compiled for the bench board. **Not yet run on the
 knob.** No backend change. The gesture table for both kinds of unit is in
@@ -315,7 +333,11 @@ follows the knob, at the dim end above all, are for the bench.
    faster check only shortens an outage if the boards already have it.
 2. **Next: everything else, together, once clean.** The new input programs
    on every unit, the knob behaviour, the slate, the list format, basketball
-   without `ext`, the request savings, and the hardware description. Before
+   without `ext`, the request savings, and the hardware description. The
+   hardware description adds its own conditions, and they come first: both
+   rehearsals of section 8, a row in the device table for every fielded chip
+   ID, and the backend deployed in the same step as an image whose sidecar
+   says it reads descriptions. Before
    it: run the new button program on a real two-button unit (the hardware
    proof of 2026-12-20 was the knob board only: one button machine beside the
    encoder, never two button machines together); confirm from the backend's `fw device request` log lines that every
@@ -325,22 +347,18 @@ follows the knob, at the dim end above all, are for the bench.
    and the firmware go out in one deploy; boards then lose scores for about
    five minutes each.
 
-## 8. What this waits on
+## 8. The hardware description (built 2026-12-21, never run on a board)
 
-- **Hardware description.** A unit learns its wiring from a JSON description
-  keyed by chip id (backend) and cached in flash, with nothing off the Pico
-  module driven until a valid one is loaded. The format is agreed: optional
-  items, each a tagged variant carrying its own pins, one base pin wherever
-  the PIO forces pins to be adjacent, all or nothing. The father's board
-  cannot run a published image until this exists, and must never run firmware
-  with the old pin map. A description newer than the firmware reading it is
-  rejected whole; a unit whose cached description is valid keeps it when a
-  fetched one is not. Decided 2026-12-21: the backend's device table is a
-  committed file in this repo; the backend's entry is authoritative over the
-  device's cached copy; there is no form on the device for entering one by
-  hand; a variant keeps its `"type"` field, as below, unless reading that on
-  the device proves a real problem; and this ships in the same release as the
-  slate. The father's board, as agreed so far:
+A unit learns what is wired to its Pico from a JSON description, and drives
+nothing off the Pico module until it holds one that can be wired. **The
+firmware has no pin map.** The format and every decision are host-tested;
+the firmware that acts on them compiles in every configuration and has not
+been flashed to anything.
+
+- **The format** is `crates/scoreboard-hardware`'s, version 1: optional items,
+  each a tagged variant carrying its own pins, one base pin wherever the PIO
+  forces pins to be adjacent, all or nothing. A description newer than the
+  firmware reading it is refused whole. The father's board:
 
   ```json
   {
@@ -348,13 +366,97 @@ follows the knob, at the dim end above all, are for the bench.
     "i2c": [],
     "display": { "data_base": 0, "clock_base": 6, "output_enable": 8, "address_base": 9 },
     "light_sensor": null,
-    "controls": { "type": "encoder", "ab_base": 18, "push": 20 },
+    "controls": { "type": "encoder", "a": 18, "b": 19, "push": 20 },
     "panel_power": null
   }
   ```
 
-  `ab_base` assumed adjacent encoder pins, which the old program needed and
-  the new one does not: revisit that field when this is built.
+  The encoder's two channels are separate GPIOs and need not be adjacent
+  (`ab_base`, in the draft of this section, assumed they were). Swapping them
+  reverses the knob (section 2).
+- **Two ways in, one rule between them.** The backend's table
+  (`backend/src/hardware/devices.json`, a committed file, served at
+  `GET /hw/<chip id>` with no key) and the unit's own API
+  (`PUT /api/hardware`, the same document). **The backend's row wins wherever
+  the backend has spoken.** What is set on the unit is used when the backend
+  says it holds no row, and while the backend cannot be reached unless the
+  unit is running a row it gave. There is no form for it on the settings
+  page. Anyone on the unit's network can set one, as they can set its
+  configuration, and a description that names the wrong pins drives them.
+- **The unit's routes** (contract in `http/routes.rs`'s module docs).
+  `GET /api/hardware`: the description the unit is bound to, or `404`.
+  `PUT /api/hardware`: `202` and held in memory, or `400` with what is wrong
+  in the description's own words. `GET /api/hardware/pins`: every header
+  GPIO's function select, output enable, levels and pulls, read from the
+  chip. `/api/status` gains `device_id` (the chip ID the table is keyed by)
+  and `hardware`: `state` (`none`, `unstored`, `candidate`, `proven`,
+  `failed`), `source` (`backend`, `local`), `reason` (words, when there is
+  something to say) and `waiting_local`.
+- **A description that has not run here is never the only thing the next
+  boot can reach for** (`scoreboard_hardware::sync`). Confirmed firmware
+  writes it to flash as a candidate, counted, before a pin moves, gives it
+  two boots to stay up for thirty seconds, and then either stores it as
+  proven or sets it aside and stays alive without it; pulling the plug
+  starts the count again. Firmware on trial writes nothing: it binds from
+  memory, and any reset puts the old firmware back. A candidate that was
+  set aside is removed from flash when the firmware it failed under is
+  replaced, or when the offer goes back to the proven description; left
+  there, every power-on would run it again for two crash boots.
+- **A trial is cleared by a lit panel, not by a description.** What confirms
+  an image is thirty seconds of driving a *display* from the unit's
+  description. Hardware that started with no display in it clears nothing,
+  and the image is given up at five minutes like one that found no
+  description. **A unit described with `"display": null` therefore takes no
+  update over the air**: every update's trial ends in the old firmware coming
+  back, and the old firmware then refuses that version. That is the
+  deliberate cost of describing a unit with no display; the other choice was
+  an update that could be confirmed with the panel dark. Its status says so
+  while the trial runs (`reason`).
+- **What carried a trial is stored first.** The moment an image is
+  confirmed, the description it ran on is written as the proven record,
+  before the backend is asked anything and before any answer can stage a
+  different one over it.
+- **An unconfirmed image installs nothing** (BACKLOG 134, fixed with this).
+  An update check that finds a newer version while the running image is
+  still on trial reports it and writes nothing; the check after the
+  confirmation installs it.
+- **How a unit in the field crosses over.** Its old firmware has its pins
+  compiled in; the new firmware arrives with none. The new image boots
+  unbound inside the update's own trial, joins, asks, binds with no reset,
+  and the panel comes on. It is confirmed only after thirty seconds of
+  driving the panel from a description, with the rest of the health gate,
+  and the description is stored then, at once. An image still driving no
+  panel at five minutes is given up: the watchdog is starved and the
+  bootloader puts the old firmware, and the panel, back. The backend offers
+  firmware only to a chip ID with a
+  row, or to a unit that says it is already running from a proven
+  description (`X-Hardware: described`), so a unit with neither keeps the
+  firmware that knows its pins.
+- **A unit with no description** runs its radio, settings page, poller and
+  updates, with a dark panel and the LED on its slow blink, and asks the
+  backend again every twenty seconds for five minutes and every minute after.
+  A unit with one asks once as it starts and then hourly. A different row
+  for a running unit is taken up, when it is next asked for, by a reset the
+  unit makes by itself.
+- **What cannot be detected:** a panel, controls or sensor that are bound
+  without error and do not work. The image confirms and stays; the fix is a
+  corrected row.
+- **Before a release, two rehearsals, and nothing else can prove this.**
+  (A) The father's board: one wired flash (`tools/build.py usb-image`, a
+  release candidate from the dev channel), then its row, its first bind, the
+  knob's direction, one update over the air, and from there the fielded
+  first boot replayed on it. (B) A bare Pico 2 W, nothing wired, chip ID
+  `c0ede53bcd3048b7`: flashed over USB with the released `2026.12.21-9c34c54`,
+  given the fielded row, left to update itself, and its pin report compared
+  with what the fielded description implies. DRILL.md has both as steps.
+- **Code.** `crates/scoreboard-hardware` (format, checks, `sync`, `gate`,
+  `report`), `backend/src/hardware/`, and in `firmware-rs/app/src/`:
+  `hardware.rs` (the owner), `pins.rs` (a pin from its number),
+  `storage.rs` (two records), `display_core1.rs` (a panel that arrives
+  late), `supervise.rs` with `scoreboard_model::poll::confirm` (the trial).
+
+## 8a. What this still waits on
+
 - **Timezone.** The owner wants the backend's IP lookup to be the source
   again, not the settings page. Decided 2026-12-21: the settings page stops
   posting the browser's timezone by itself, and the manual override stays,
@@ -369,6 +471,6 @@ follows the knob, at the dim end above all, are for the bench.
   git ignores (`slate.js`, `lib.js`, `render.js`, `build.js`, run with bun).
 - Defects found on the way: BACKLOG 131 to 135.
 - Code: `crates/scoreboard-input/src/{button,encoder,encoder_duel,pio_model}.rs`,
-  `firmware-rs/app/src/inputs.rs`, `main.rs` (`BENCH_PANEL_PINS`,
-  `BENCH_KNOB`), `poller.rs` (the `KNOB` position signal, `Command::KnobPress`,
-`Board::hear`), `brightness.rs`.
+  `firmware-rs/app/src/inputs.rs`, `poller.rs` (the `KNOB` position signal,
+  `Command::KnobPress`, `Board::hear`), `brightness.rs`. The hardware
+  description's is listed in section 8.

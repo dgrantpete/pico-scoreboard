@@ -17,6 +17,11 @@ controlled frame at a time. See firmware-rs/app/src/diag.rs for the contract.
     led TOGGLES [MS]        an IOCTL storm on the LED task
     exit                    hand the panel back to the scoreboard
     status                  /api/status, pretty-printed
+    pins                    /api/hardware/pins as a table: what the chip says
+                            every header GPIO is doing (any build serves it)
+    forget-hardware         remove the stored hardware description from flash;
+                            the board's next boot is that of a unit nobody
+                            has described
 
 Requires Pillow for `push` and `shot`.
 """
@@ -162,6 +167,24 @@ def cmd_status(args: argparse.Namespace) -> None:
     print(json.dumps(json.loads(body), indent=1))
 
 
+def cmd_pins(args: argparse.Namespace) -> None:
+    status, body = request(args.host, "GET", "/api/hardware/pins")
+    if status != 200:
+        say(status, body)
+    # One row a pin, in the report's own words: see
+    # crates/scoreboard-hardware/src/report.rs for each column's register.
+    print("gpio  function   oe  out  in  pull  isolated")
+    for pin in json.loads(body)["pins"]:
+        print(
+            f"{pin['gpio']:>4}  {pin['function']:<9}  {int(pin['oe'])}   {int(pin['out'])}    "
+            f"{int(pin['in'])}   {pin['pull']:<4}  {'yes' if pin['isolated'] else 'no'}"
+        )
+
+
+def cmd_forget_hardware(args: argparse.Namespace) -> None:
+    say(*request(args.host, "POST", "/api/diag/forget-hardware", b"", "application/json"))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--host", default="scoreboard.local")
@@ -196,6 +219,8 @@ def main() -> None:
 
     sub.add_parser("exit").set_defaults(run=cmd_exit)
     sub.add_parser("status").set_defaults(run=cmd_status)
+    sub.add_parser("pins").set_defaults(run=cmd_pins)
+    sub.add_parser("forget-hardware").set_defaults(run=cmd_forget_hardware)
 
     args = parser.parse_args()
     args.run(args)

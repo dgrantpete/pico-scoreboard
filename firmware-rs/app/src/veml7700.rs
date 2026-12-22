@@ -1,4 +1,5 @@
-//! The VEML7700 ambient light sensor, on I²C0 at `0x10`.
+//! The VEML7700 ambient light sensor, at `0x10` on whichever I²C controller
+//! the unit's hardware description puts it.
 //!
 //! Port of `lib/veml7700.py`. That file is a fork of a fork of a NodeMCU
 //! library and it shows; what matters is that the *numbers it produces* are the
@@ -34,8 +35,7 @@
 //!
 //! [`LUX_MAX`]: scoreboard_input::brightness::LUX_MAX
 
-use embassy_rp::i2c::{Async, Error, I2c};
-use embassy_rp::peripherals::I2C0;
+use embassy_rp::i2c::{Async, Error, I2c, Instance};
 
 /// The sensor's fixed I²C address.
 pub const ADDRESS: u16 = 0x10;
@@ -97,7 +97,7 @@ impl Veml7700 {
     /// and the power-saving mode are non-volatile-ish in the sense that they
     /// survive a warm reset of the host, so a device that reset while something
     /// had configured them differently would read through a filter nobody set.
-    pub async fn init(bus: &mut I2c<'static, I2C0, Async>) -> Result<Veml7700, Error> {
+    pub async fn init<T: Instance>(bus: &mut I2c<'static, T, Async>) -> Result<Veml7700, Error> {
         write(bus, ALS_CONF_0, CONFIGURATION).await?;
         write(bus, ALS_WH, [0x00, 0x00]).await?;
         write(bus, ALS_WL, [0x00, 0x00]).await?;
@@ -110,7 +110,10 @@ impl Veml7700 {
     /// A plain linear scale of the raw count, exactly as `read_lux` had it. The
     /// register is little-endian and the scale is [`RESOLUTION_LUX_PER_COUNT`];
     /// there is no correction curve and no ranging.
-    pub async fn read_lux(&self, bus: &mut I2c<'static, I2C0, Async>) -> Result<f32, Error> {
+    pub async fn read_lux<T: Instance>(
+        &self,
+        bus: &mut I2c<'static, T, Async>,
+    ) -> Result<f32, Error> {
         let mut raw = [0u8; 2];
         bus.write_read_async(ADDRESS, [ALS], &mut raw).await?;
         let counts = u16::from_le_bytes(raw);
@@ -118,8 +121,8 @@ impl Veml7700 {
     }
 }
 
-async fn write(
-    bus: &mut I2c<'static, I2C0, Async>,
+async fn write<T: Instance>(
+    bus: &mut I2c<'static, T, Async>,
     register: u8,
     value: [u8; 2],
 ) -> Result<(), Error> {

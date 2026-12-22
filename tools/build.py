@@ -8,6 +8,7 @@ publishes an already-built MicroPython app.
 Usage:
     python tools/build.py deploy       # Deploy backend to Fly.io
     python tools/build.py publish-fw   # Build+sign the Rust firmware for OTA
+    python tools/build.py usb-image    # One UF2 for a board's first, wired flash
     python tools/build.py flash --no-build   # Flash an existing app build
     python tools/build.py publish-app --no-build   # Publish an existing app build
 
@@ -496,6 +497,16 @@ def build_firmware_image(version: str) -> tuple[Path, int]:
     return image_path, size
 
 
+def _reset_vector(image: bytes) -> int:
+    """The reset handler's address: the second word of a Cortex-M vector table."""
+    import struct
+
+    if len(image) < 8:
+        raise SystemExit('image is too short to contain a vector table')
+    _stack, reset = struct.unpack('<II', image[:8])
+    return reset
+
+
 def _assert_boot_integrated(image_path: Path, layout: dict) -> None:
     """Refuse to publish an image linked for the wrong address.
 
@@ -506,12 +517,7 @@ def _assert_boot_integrated(image_path: Path, layout: dict) -> None:
     the second word of a Cortex-M vector table is the reset handler's address,
     and it has to point inside the active partition.
     """
-    import struct
-
-    header = image_path.read_bytes()[:8]
-    if len(header) < 8:
-        raise SystemExit('image is too short to contain a vector table')
-    _stack, reset = struct.unpack('<II', header)
+    reset = _reset_vector(image_path.read_bytes()[:8])
     low = layout['FLASH_BASE'] + layout['ACTIVE_OFFSET']
     high = low + layout['ACTIVE_SIZE']
     if not low <= reset < high:
@@ -637,6 +643,169 @@ def publish_fw(channel: str, deploy: bool) -> bool:
     return True
 
 
+# --------------------------------------------------------------------------
+# usb-image: the one wired flash a board ever needs
+# --------------------------------------------------------------------------
+
+# A UF2 file is 512-byte blocks, each carrying up to 476 bytes for one flash
+# address (github.com/microsoft/uf2). The RP2350's boot ROM takes 256 at a
+# time, a flash page.
+UF2_BLOCK_SIZE = 512
+UF2_PAYLOAD_SIZE = 256
+UF2_MAGIC_START = (0x0A324655, 0x9E5D5157)
+UF2_MAGIC_END = 0x0AB16F30
+# Bit 13: the word after the block count is a family ID and not a file size.
+UF2_FLAG_FAMILY_ID = 0x00002000
+# `rp2350-arm-s`: an Arm secure image for the RP2350. The boot ROM's drive
+# accepts no block that does not carry a family it knows.
+UF2_FAMILY_RP2350_ARM_S = 0xE48BFF59
+# What erased flash reads as. Everything in the file that is not the
+# bootloader or the image is this.
+ERASED = b'\xff'
+
+
+def uf2(data: bytes, address: int, family: int = UF2_FAMILY_RP2350_ARM_S) -> bytes:
+    """`data` as a UF2 file that writes it to flash from `address` up.
+
+    One contiguous run of 256-byte pages, the last filled out with 0xFF, so
+    the pages the file programs are exactly the pages `data` reaches into.
+    """
+    import struct
+
+    if address % UF2_PAYLOAD_SIZE:
+        raise SystemExit(f'UF2 address {address:#x} is not on a flash page')
+    data = data + ERASED * (-len(data) % UF2_PAYLOAD_SIZE)
+    count = len(data) // UF2_PAYLOAD_SIZE
+    blocks = []
+    for number in range(count):
+        payload = data[number * UF2_PAYLOAD_SIZE:(number + 1) * UF2_PAYLOAD_SIZE]
+        header = struct.pack(
+            '<8I', *UF2_MAGIC_START, UF2_FLAG_FAMILY_ID,
+            address + number * UF2_PAYLOAD_SIZE, UF2_PAYLOAD_SIZE, number, count, family,
+        )
+        # The data field is 476 bytes whatever the payload; the rest is zero.
+        blocks.append(header + payload.ljust(476, b'\x00')
+                      + struct.pack('<I', UF2_MAGIC_END))
+    return b''.join(blocks)
+
+
+def usb_image(bootloader: bytes, image: bytes, layout: dict) -> bytes:
+    """One UF2 holding everything a board needs written before its first boot.
+
+    Flash from offset 0: the bootloader; 0xFF from its end to the active
+    partition, which blanks the embassy-boot state partition in between; and
+    the boot-integrated image at the active partition. Proven on an RP2350
+    over USB on 2026-12-21 in exactly this shape: one file, one contiguous
+    range, dragged onto the BOOTSEL drive.
+
+    The blank state partition is not padding. A board that has held any other
+    image has that image's bytes where the bootloader keeps its swap state,
+    and the bootloader acts on them (DRILL.md, section 0). Erased, the state
+    reads as "boot the active partition", which is the image put there here.
+    """
+    base = layout['FLASH_BASE']
+    boot_low = base + layout['BOOT_OFFSET']
+    boot_high = boot_low + layout['BOOT_SIZE']
+    active_low = base + layout['ACTIVE_OFFSET']
+    active_high = active_low + layout['ACTIVE_SIZE']
+    state_low = base + layout['STATE_OFFSET']
+    state_high = state_low + layout['STATE_SIZE']
+
+    if layout['BOOT_OFFSET'] != 0:
+        raise SystemExit('the bootloader partition does not start at flash offset 0')
+    if not boot_high <= state_low < state_high <= active_low:
+        raise SystemExit(
+            'the state partition is not between the bootloader and the active '
+            'partition, so padding from one to the other would not blank it'
+        )
+    if len(bootloader) > layout['BOOT_SIZE']:
+        raise SystemExit(
+            f'bootloader ({len(bootloader):,} B) does not fit its partition '
+            f'({layout["BOOT_SIZE"]:,} B)'
+        )
+    if len(image) > layout['ACTIVE_SIZE']:
+        raise SystemExit(
+            f'image ({len(image):,} B) does not fit the active partition '
+            f'({layout["ACTIVE_SIZE"]:,} B)'
+        )
+    reset = _reset_vector(bootloader)
+    if not boot_low <= reset < boot_high:
+        raise SystemExit(
+            f'bootloader reset vector is {reset:#010x}, outside its partition '
+            f'[{boot_low:#010x}, {boot_high:#010x}): this is not the bootloader'
+        )
+    reset = _reset_vector(image)
+    if not active_low <= reset < active_high:
+        raise SystemExit(
+            f'image reset vector is {reset:#010x}, outside the active partition '
+            f'[{active_low:#010x}, {active_high:#010x}): it was linked standalone, '
+            'and would hard-fault the moment the bootloader jumped into it'
+        )
+
+    flash = bootloader.ljust(layout['ACTIVE_OFFSET'], ERASED) + image
+    return uf2(flash, base)
+
+
+def build_bootloader() -> bytes:
+    """Build `firmware-rs/boot` and return its raw image."""
+    boot_directory = firmware_rs_directory / 'boot'
+    print('Building the bootloader...')
+    result = subprocess.run(
+        ['cargo', 'build', '--release', '--locked'], cwd=boot_directory, check=False)
+    if result.returncode != 0:
+        raise SystemExit('bootloader build failed')
+    target = boot_directory / 'target' / 'thumbv8m.main-none-eabihf' / 'release'
+    binary = target / 'scoreboard-boot.bin'
+    subprocess.run(
+        [str(_objcopy()), '-O', 'binary', str(target / 'scoreboard-boot'), str(binary)],
+        check=True)
+    return binary.read_bytes()
+
+
+def write_usb_image(channel: str, image_path: Path | None, output: Path | None) -> bool:
+    """Write the UF2 for a board's first flash: the bootloader, built here,
+    and an image that was published, taken as it was published.
+
+    The image is not rebuilt. What goes onto the board is the file the
+    backend serves, byte for byte, so the board starts on a version it can
+    name and the backend can recognise, and updates over the air from there.
+    """
+    version = None
+    if image_path is None:
+        dist_dir = root_directory / 'backend' / 'fw_dist' / channel
+        image_path = dist_dir / 'image.bin'
+        sidecar = dist_dir / 'manifest.json'
+        if sidecar.exists():
+            version = json.loads(sidecar.read_text(encoding='utf-8')).get('version')
+    if not image_path.exists():
+        print(f'Error: no image at {image_path}.')
+        print('  Publish one first:  python tools/build.py publish-fw --channel '
+              f'{channel}')
+        return False
+
+    image = image_path.read_bytes()
+    bootloader = build_bootloader()
+    layout = _layout_consts()
+    contents = usb_image(bootloader, image, layout)
+
+    if output is None:
+        name = f'scoreboard-{version or "unversioned"}.uf2'
+        output = firmware_rs_directory / 'app' / 'target' / name
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_bytes(contents)
+
+    print(f'Wrote {output}')
+    print(f'  bootloader {len(bootloader):,} B at flash offset 0')
+    print(f'  state partition blank, {layout["STATE_OFFSET"]:#x} to '
+          f'{layout["ACTIVE_OFFSET"]:#x}')
+    print(f'  image {version or image_path.name}, {len(image):,} B, sha256 '
+          f'{hashlib.sha256(image).hexdigest()[:16]}..., at {layout["ACTIVE_OFFSET"]:#x}')
+    print(f'  {len(contents) // UF2_BLOCK_SIZE:,} blocks, {len(contents):,} B')
+    print('Hold BOOTSEL while plugging the board in, and copy the file onto the')
+    print('drive that appears. The stored configuration is not touched.')
+    return True
+
+
 def publish_app(output_dir: Path, deploy: bool) -> bool:
     """Publish the device app for OTA: build the ROMFS image into
     backend/app_dist/ (baked into the next backend deploy and served at
@@ -744,6 +913,29 @@ def main():
         help='deploy the backend afterwards (--channel dev deploys staging)',
     )
 
+    # usb-image subcommand (a board's first flash)
+    usb_image_parser = subparsers.add_parser(
+        'usb-image',
+        help='Write one UF2 holding the bootloader, a blank state partition '
+             'and a published firmware image, for a first flash over USB'
+    )
+    usb_image_parser.add_argument(
+        '--channel',
+        choices=['stable', 'dev'],
+        default='stable',
+        help='whose published image to take from backend/fw_dist (default: stable)',
+    )
+    usb_image_parser.add_argument(
+        '--image',
+        type=Path,
+        help='a published image.bin to use in place of the channel\'s',
+    )
+    usb_image_parser.add_argument(
+        '--output',
+        type=Path,
+        help='where to write the UF2 (default: under firmware-rs/app/target)',
+    )
+
     def _add_deploy_mode_args(sub) -> None:
         """--release / --dev pair shared by flash and run.
 
@@ -819,6 +1011,10 @@ def main():
     # publish-fw command (Rust firmware OTA)
     if args.command == 'publish-fw':
         return 0 if publish_fw(args.channel, args.deploy) else 1
+
+    # usb-image command (a board's first flash)
+    if args.command == 'usb-image':
+        return 0 if write_usb_image(args.channel, args.image, args.output) else 1
 
     # publish-app command (OTA)
     if args.command == 'publish-app':

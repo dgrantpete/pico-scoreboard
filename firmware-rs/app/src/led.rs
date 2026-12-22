@@ -37,7 +37,8 @@
 //!
 //! The look is derived each tick from what the subsystems already publish
 //! for `/api/status`: the OTA state, whether this boot still owes the
-//! bootloader a confirmation, which provisioning arm won, and the health gate.
+//! bootloader a confirmation, which provisioning arm won, whether the unit's
+//! hardware is running from a description, and the health gate.
 //! The gate is [`scoreboard_model::poll::gate`] called with the same inputs the
 //! feeder gives it — core 1's frame counter over a 2 s window and the poller's
 //! health — rather than a verdict the feeder would have to publish. The two
@@ -137,6 +138,10 @@ pub async fn run(mut control: Control<'static>, station: bool) -> ! {
             needs_confirm: ota::needs_confirm(),
             setup_mode: !station,
             healthy,
+            // Started, whatever the description's standing: a unit that is
+            // driving its panel from a description on trial is not asking
+            // for attention.
+            described: crate::hardware::driving(),
         };
 
         let pattern = Pattern::choose(facts);

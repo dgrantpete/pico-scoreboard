@@ -60,6 +60,10 @@ pub const ADDRESS_CONTROL_DMA_CH: usize = 15;
 
 /// GPIO assignments. Consecutive-pin requirements are PIO `out`/side-set
 /// pin-group constraints, same as the MicroPython driver's.
+///
+/// There is no default: boards are wired differently, and the driver turns
+/// fourteen GPIOs into outputs the moment it is constructed. Whoever builds a
+/// `Pins` knows which board it is for.
 #[derive(Clone, Copy, Debug)]
 pub struct Pins {
     /// R1; G1, B1, R2, G2, B2 must be on the next five consecutive GPIOs.
@@ -73,18 +77,19 @@ pub struct Pins {
 }
 
 impl Pins {
-    /// Production scoreboard wiring (display.py `init_display`).
-    pub const SCOREBOARD: Pins = Pins {
-        data_base: 16,
-        clock_base: 26,
-        output_enable: 28,
-        address_base: 11,
-    };
+    /// How many consecutive GPIOs [`data_base`](Pins::data_base) stands for.
+    pub const DATA_PINS: u8 = 6;
+    /// How many consecutive GPIOs [`clock_base`](Pins::clock_base) stands for.
+    pub const CLOCK_PINS: u8 = 2;
+    /// How many consecutive GPIOs [`address_base`](Pins::address_base) stands
+    /// for.
+    pub const ADDRESS_PINS: u8 = 5;
 
-    /// The four base pins from text, `data,clock,oe,address` — `"16,26,28,11"`
-    /// is [`Pins::SCOREBOARD`].
+    /// The four base pins from text, `data,clock,oe,address`: `"16,26,28,11"`
+    /// is data on GPIO 16 to 21, clock and latch on 26 and 27, output enable
+    /// on 28 and the address lines on 11 to 15.
     ///
-    /// For bench builds, which take a board's wiring from a build-time
+    /// For bench binaries, which take a board's wiring from a build-time
     /// environment variable. It is `const` so that a malformed list read
     /// through `option_env!` fails the build, rather than producing a panel
     /// that stays dark for a reason nobody can see.
@@ -149,10 +154,10 @@ pub struct Config {
 }
 
 impl Config {
-    /// driver.py's construction defaults with the production pinout.
-    pub const fn defaults(system_clock_hz: u32) -> Config {
+    /// driver.py's construction defaults, for a panel on `pins`.
+    pub const fn defaults(pins: Pins, system_clock_hz: u32) -> Config {
         Config {
-            pins: Pins::SCOREBOARD,
+            pins,
             system_clock_hz,
             data_clock_hz: 20_000_000,
             brightness: 1.0,
@@ -222,7 +227,10 @@ impl Hub75Driver {
     /// Taking the PAC singletons by value is the ownership proof: the driver
     /// claims the whole PIO0 block and DMA channels 12–15. Call while no
     /// other code is concurrently reconfiguring RESETS, IO_BANK0, or
-    /// PADS_BANK0 (in practice: during single-threaded init).
+    /// PADS_BANK0. That need not be before anything else runs: the firmware
+    /// constructs it from a task, once it has learned where the panel is
+    /// wired, on the one core whose tasks are every other writer of those
+    /// registers, and no task runs inside this call.
     ///
     /// Panics if a driver already exists (`deinit` the old one first).
     pub fn new(pio: pac::PIO0, dma: pac::DMA, config: Config) -> Hub75Driver {
@@ -231,8 +239,13 @@ impl Hub75Driver {
             "Hub75Driver already constructed"
         );
         let pins = config.pins;
-        assert!(pins.data_base <= 24 && pins.clock_base <= 28 && pins.output_enable <= 29
-            && pins.address_base <= 25, "pin group exceeds GPIO bank 0");
+        assert!(
+            pins.data_base <= 30 - Pins::DATA_PINS
+                && pins.clock_base <= 30 - Pins::CLOCK_PINS
+                && pins.output_enable <= 29
+                && pins.address_base <= 30 - Pins::ADDRESS_PINS,
+            "pin group exceeds GPIO bank 0"
+        );
 
         let mut driver = Hub75Driver {
             pio,
@@ -308,10 +321,10 @@ impl Hub75Driver {
     }
 
     fn pin_numbers(pins: Pins) -> impl Iterator<Item = u8> {
-        (pins.data_base..pins.data_base + 6)
-            .chain(pins.clock_base..pins.clock_base + 2)
+        (pins.data_base..pins.data_base + Pins::DATA_PINS)
+            .chain(pins.clock_base..pins.clock_base + Pins::CLOCK_PINS)
             .chain(core::iter::once(pins.output_enable))
-            .chain(pins.address_base..pins.address_base + 5)
+            .chain(pins.address_base..pins.address_base + Pins::ADDRESS_PINS)
     }
 
     /// Load both programs into PIO instruction memory: data at offset 0,

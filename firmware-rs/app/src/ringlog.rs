@@ -144,3 +144,24 @@ macro_rules! debug {
 
 pub use scoreboard_log::Level;
 
+/// A value that says itself with `core::fmt::Display`, as an argument both
+/// channels take.
+///
+/// The ring formats with `core::fmt`; defmt wants `defmt::Format`, which the
+/// pure crates do not implement and should not have to. Their errors and
+/// outcomes say what they are in words, once, in `Display`, and this carries
+/// those words to the probe as well: the text is formatted on the device and
+/// sent as a string, which is what the ring does with it anyway.
+pub struct Words<T>(pub T);
+
+impl<T: core::fmt::Display> defmt::Format for Words<T> {
+    fn format(&self, formatter: defmt::Formatter<'_>) {
+        defmt::write!(formatter, "{}", defmt::Display2Format(&self.0));
+    }
+}
+
+impl<T: core::fmt::Display> core::fmt::Display for Words<T> {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.0.fmt(formatter)
+    }
+}

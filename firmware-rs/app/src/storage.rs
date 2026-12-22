@@ -1,7 +1,7 @@
 //! The 980 KB of flash the device gets to keep things in.
 //!
 //! SPEC §9: a `sequential-storage` map over the region
-//! [`scoreboard_layout`] reserves at `0x30_B000`. Four keys, and the reasons
+//! [`scoreboard_layout`] reserves at `0x30_B000`. Six keys, and the reasons
 //! for each are in [`Key`]. Everything else about persistence — the
 //! merge, the defaults, the never-raises promise — belongs to
 //! [`scoreboard_config`] and is host-tested there; what is here is the flash.
@@ -75,6 +75,7 @@ use embassy_rp::peripherals::FLASH;
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::blocking_mutex::raw::{CriticalSectionRawMutex, NoopRawMutex};
 use scoreboard_config::{DeviceConfig, LoadComplaint};
+use scoreboard_hardware::sync::{Candidate, Record, StoredError};
 use scoreboard_log::breadcrumb::{self, Breadcrumb};
 use scoreboard_ota::Attempt;
 use sequential_storage::cache::{Cache, Uncached};
@@ -158,6 +159,21 @@ pub(crate) const BUFFER_BYTES: usize = 3 * 1024;
 /// wifi password — and a `PUT /api/config` that changed the brightness
 /// discarding the timezone. They are separate facts with separate lifecycles,
 /// which is the whole of SPEC §9's test.
+///
+/// # The fifth and sixth keys: what is wired to this unit
+///
+/// [`Key::Hardware`] and [`Key::HardwareCandidate`] hold the unit's hardware
+/// description, in the two standings [`scoreboard_hardware::sync`] gives one:
+/// proven on this unit, and still on trial. They are not configuration for
+/// the reason the others are not, and for one more. A person does not set
+/// them from the settings page; the backend's table or the unit's own API
+/// does, and each write is a step of the trial that module describes, in an
+/// order that has to survive a power cut. And a `PUT /api/config` must not be
+/// able to change which pins the firmware drives.
+///
+/// They are two keys and not one record with a flag because the candidate is
+/// rewritten on its own, once a boot, to count that boot, and the proven
+/// description under it has to be untouched by a write that is cut short.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 enum Key {
@@ -177,6 +193,14 @@ enum Key {
     /// The UTC offset schedule the settings page seeded. See
     /// [`crate::timezone`].
     Timezone = 4,
+    /// The hardware description proven on this unit, as
+    /// [`Record::to_bytes`] writes it: `B` or `L` for where it came from,
+    /// then the description's stored JSON.
+    Hardware = 5,
+    /// A description that has not yet stayed up on this unit, as
+    /// [`Candidate::to_bytes`] writes it: how many boots have run it, then
+    /// the record.
+    HardwareCandidate = 6,
 }
 
 /// The flash handle's storage. Written once, by [`install`].
@@ -620,6 +644,133 @@ pub fn save_timezone(record: &crate::timezone::Record) -> bool {
             false
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// The hardware description
+// ---------------------------------------------------------------------------
+
+/// Read one of the two hardware records, if it is there.
+///
+/// The bytes are handed to `read` while the buffer they are in is still
+/// alive. `None` when the key holds nothing, and when the read failed: either
+/// way the unit goes on without that record.
+fn load_hardware_record<T>(
+    key: Key,
+    read: impl FnOnce(&[u8]) -> Result<T, StoredError>,
+) -> Option<T> {
+    let mut buffer = [0u8; BUFFER_BYTES];
+    let fetched = with_map(|map| block_on(map.fetch_item::<&[u8]>(&mut buffer, &(key as u8))))?;
+    let stored = match fetched {
+        Ok(Some(stored)) => stored,
+        Ok(None) => return None,
+        Err(error) => {
+            defmt::error!(
+                "storage: hardware record {} read failed: {}",
+                key as u8,
+                error
+            );
+            return None;
+        }
+    };
+    match read(stored) {
+        Ok(record) => Some(record),
+        // What `clear_hardware_record` leaves: the record was removed.
+        Err(StoredError::Empty) => None,
+        Err(error) => {
+            // Said, because the unit is about to start as if it held no such
+            // record, and on a unit with one description that is a dark
+            // panel. A firmware that was rolled back finds this where a newer
+            // one stored a version it does not read.
+            crate::error!(
+                "storage: hardware record {} is not usable: {}",
+                key as u8,
+                crate::ringlog::Words(error)
+            );
+            None
+        }
+    }
+}
+
+/// Write one of the two hardware records, replacing whatever was there.
+fn save_hardware_record(key: Key, value: &[u8]) -> bool {
+    let mut buffer = [0u8; BUFFER_BYTES];
+    let stored = with_map(|map| block_on(map.store_item(&mut buffer, &(key as u8), &value)));
+    match stored {
+        Some(Ok(())) => true,
+        Some(Err(error)) => {
+            crate::error!(
+                "storage: hardware record {} save failed: {}",
+                key as u8,
+                Complaint::of(&error)
+            );
+            false
+        }
+        None => {
+            crate::error!("storage: hardware record {} save before install", key as u8);
+            false
+        }
+    }
+}
+
+/// Remove one of the two hardware records.
+///
+/// By storing no bytes under its key, which reads back as
+/// [`StoredError::Empty`] and so as no record. The map's own removal marks
+/// the old item in place, and that needs a flash that can be written twice
+/// without an erase, which the borrowed handle this module builds its map on
+/// does not promise.
+fn clear_hardware_record(key: Key) -> bool {
+    save_hardware_record(key, &[])
+}
+
+/// The description proven on this unit, if there is one this build can run.
+///
+/// Checked as it is read, as if it had never been checked
+/// ([`Record::from_bytes`]): what comes back can be driven.
+pub fn load_hardware() -> Option<Record> {
+    load_hardware_record(Key::Hardware, Record::from_bytes)
+}
+
+/// The description on trial on this unit, with its count of boots.
+pub fn load_hardware_candidate() -> Option<Candidate> {
+    load_hardware_record(Key::HardwareCandidate, Candidate::from_bytes)
+}
+
+/// Store `record` as the description proven on this unit.
+pub fn save_hardware(record: &Record) -> bool {
+    let mut stored = [0u8; Record::MAX_BYTES];
+    match record.to_bytes(&mut stored) {
+        Ok(length) => save_hardware_record(Key::Hardware, &stored[..length]),
+        Err(_) => false,
+    }
+}
+
+/// Store `candidate` as the description on trial, its count included.
+///
+/// One write for each boot a candidate runs, and it happens before a pin
+/// moves: see [`scoreboard_hardware::sync`] for why the count has to be in
+/// flash before the boot it counts can go wrong.
+pub fn save_hardware_candidate(candidate: &Candidate) -> bool {
+    let mut stored = [0u8; Candidate::MAX_BYTES];
+    match candidate.to_bytes(&mut stored) {
+        Ok(length) => save_hardware_record(Key::HardwareCandidate, &stored[..length]),
+        Err(_) => false,
+    }
+}
+
+/// Remove the description on trial: it was proven, or the firmware it failed
+/// under has been replaced.
+pub fn clear_hardware_candidate() -> bool {
+    clear_hardware_record(Key::HardwareCandidate)
+}
+
+/// Remove the proven description. The bench's way of making a unit forget
+/// what it is (`POST /api/diag/forget-hardware`); nothing in a shipped image
+/// does this.
+#[cfg(feature = "diag")]
+pub fn clear_hardware() -> bool {
+    clear_hardware_record(Key::Hardware)
 }
 
 // ---------------------------------------------------------------------------

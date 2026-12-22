@@ -56,7 +56,7 @@ revisiting if the backend ever starts depending on a newer language feature.
 | `cargo test --workspace` | repo root | backend + `crates/*` on the host |
 | `cargo build -p scoreboard-wire -p hub75 --target thumbv8m.main-none-eabihf` | repo root | the `no_std` crates, cross-compiled |
 | `cargo build --release` | `firmware-rs/app` | **the firmware** |
-| `cargo build --release` | `firmware-rs/hub75-diag` | the panel bench binary |
+| `HUB75_DIAG_PINS=16,26,28,11 cargo build --release` | `firmware-rs/hub75-diag` | the panel bench binary, for the board whose panel is on those four base pins (data, clock, OE, address). It has no default and will not build without them |
 
 `firmware-rs/app`, `firmware-rs/boot` and `firmware-rs/hub75-diag` are
 **standalone workspaces** (an empty `[workspace]` table in each `Cargo.toml`)

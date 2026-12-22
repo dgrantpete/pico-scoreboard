@@ -20,7 +20,7 @@ const GPIOS: usize = 29;
 ///
 /// GP23, GP24, GP25 and GP29 exist on the chip and go to the radio and the
 /// supply monitor on the module; nothing off the module can be wired to them.
-const fn on_header(pin: u8) -> bool {
+pub(crate) const fn on_header(pin: u8) -> bool {
     matches!(pin, 0..=22 | 26..=28)
 }
 

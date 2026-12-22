@@ -1,4 +1,4 @@
-//! `Pins::from_list`: the text form bench builds take a board's wiring in.
+//! `Pins::from_list`: the text form bench binaries take a board's wiring in.
 
 use hub75::driver::Pins;
 
@@ -13,10 +13,7 @@ fn fields(pins: Pins) -> [u8; 4] {
 
 #[test]
 fn a_list_reads_as_data_clock_oe_address() {
-    assert_eq!(
-        fields(Pins::from_list("16,26,28,11")),
-        fields(Pins::SCOREBOARD)
-    );
+    assert_eq!(fields(Pins::from_list("16,26,28,11")), [16, 26, 28, 11]);
     assert_eq!(fields(Pins::from_list("0,6,8,9")), [0, 6, 8, 9]);
 }
 

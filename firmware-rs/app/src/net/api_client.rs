@@ -1,8 +1,10 @@
 //! The backend client: plain HTTP, one request at a time, into a buffer the
 //! caller owns.
 //!
-//! Port of `api_client.py` (SPEC §7.4) on reqwless. Four endpoints, all `GET`:
-//! a league's games list, one game's detail, a team crest, and the clock.
+//! Port of `api_client.py` (SPEC §7.4) on reqwless. Four endpoints of its,
+//! all `GET`: a league's games list, one game's detail, a team crest, and the
+//! clock. Two more came with the Rust firmware: the update surface (`/fw/*`)
+//! and the unit's hardware description (`/hw/<chip id>`).
 //!
 //! # Plain HTTP, and no API key
 //!
@@ -60,6 +62,7 @@ use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_time::{Duration, Instant, with_timeout};
 use reqwless::client::HttpClient;
 use reqwless::request::{Method, RequestBuilder as _};
+use scoreboard_hardware::gate;
 use scoreboard_model::poll::{self, LinkClock, MAX_HEADER_BLOCK, PollError, Transport};
 use scoreboard_wire::{STRUCT_CONTENT_TYPE, STRUCT_CONTENT_TYPE_EXT};
 use static_cell::ConstStaticCell;
@@ -283,6 +286,32 @@ impl ApiClient {
         })
     }
 
+    /// This unit's hardware description, as the backend's table has it:
+    /// `GET /hw/<chip id>`.
+    ///
+    /// The answer is handed back whole, status and all, because the status is
+    /// the answer: `200` is a row, `404` is the backend's word that it holds
+    /// none, and anything else says nothing about the table
+    /// (`scoreboard_hardware::sync::Answer::from_response`). So no status is
+    /// an error here; only a request that got no answer is.
+    ///
+    /// No key is sent and none is asked for: what the table holds is in the
+    /// repository for anyone to read (`backend/src/hardware`). The version
+    /// rides along for the backend's log, where a unit asking in vain is how
+    /// its chip ID is learned.
+    pub async fn hardware<'buf>(
+        &mut self,
+        url: &str,
+        buf: &'buf mut [u8],
+    ) -> Result<Fetched<'buf>, PollError> {
+        let headers = [
+            ("Accept", "application/json"),
+            ("X-Fw-Version", crate::ota::VERSION),
+            ("X-Device-Id", crate::storage::device_id()),
+        ];
+        self.get(url, &headers, buf).await
+    }
+
     /// A `GET` against the OTA surface, with the headers that identify this
     /// device to the backend.
     ///
@@ -302,8 +331,10 @@ impl ApiClient {
     /// key.
     ///
     /// The device headers are the Rust fleet's equivalent of `ota.py`'s
-    /// `X-Ota-Proto` block — nothing routes on them today, and they are what
-    /// makes `fly logs` a fleet dashboard.
+    /// `X-Ota-Proto` block, and they are what makes `fly logs` a fleet
+    /// dashboard. Two of them are routed on since units took their wiring
+    /// from a description: the backend offers firmware to a chip ID that has
+    /// a row in its table, or to a unit that sends [`described_header`].
     pub async fn fw_get<'buf>(
         &mut self,
         url: &str,
@@ -311,13 +342,7 @@ impl ApiClient {
         context: &str,
         buf: &'buf mut [u8],
     ) -> Result<Fetched<'buf>, PollError> {
-        let headers = [
-            ("Accept", "application/json"),
-            ("X-Api-Key", api_key),
-            ("X-Fw-Version", crate::ota::VERSION),
-            ("X-Device-Id", crate::storage::device_id()),
-            ("X-Ota-Context", context),
-        ];
+        let headers = fw_headers("application/json", api_key, context);
         self.get(url, &headers, buf).await
     }
 
@@ -364,13 +389,7 @@ impl ApiClient {
         let dns = DnsSocket::new(self.stack);
         let mut client = HttpClient::new(&tcp, &dns);
 
-        let headers = [
-            ("Accept", "application/octet-stream"),
-            ("X-Api-Key", api_key),
-            ("X-Fw-Version", crate::ota::VERSION),
-            ("X-Device-Id", crate::storage::device_id()),
-            ("X-Ota-Context", "install"),
-        ];
+        let headers = fw_headers("application/octet-stream", api_key, "install");
         let started = asking();
         let opened = client.request(Method::GET, url).await;
         departed(started, &opened);
@@ -500,6 +519,40 @@ impl ApiClient {
             .map_err(transport_error)?;
         Ok(Fetched { status, etag, body })
     }
+}
+
+/// `X-Hardware: described`, when it is true and not otherwise.
+///
+/// True when this unit's pins are being driven from the proven description in
+/// its own flash ([`crate::hardware::described`]). The firmware about to be
+/// offered takes its wiring from that record and will find it there; a unit
+/// that cannot say this is offered firmware only if the backend's table has a
+/// row for it. The name and the value are `scoreboard_hardware::gate`'s, which
+/// is what the backend reads them with.
+fn described_header() -> Option<(&'static str, &'static str)> {
+    crate::hardware::described().then_some((gate::DESCRIBED_HEADER, gate::DESCRIBED_VALUE))
+}
+
+/// The headers of a request to the update surface, `/fw/manifest` and
+/// `/fw/image` alike.
+fn fw_headers<'a>(
+    accept: &'a str,
+    api_key: &'a str,
+    context: &'a str,
+) -> heapless::Vec<(&'a str, &'a str), 6> {
+    let mut headers = heapless::Vec::new();
+    // Six places for at most six headers: nothing here can fail to fit.
+    let _ = headers.extend_from_slice(&[
+        ("Accept", accept),
+        ("X-Api-Key", api_key),
+        ("X-Fw-Version", crate::ota::VERSION),
+        ("X-Device-Id", crate::storage::device_id()),
+        ("X-Ota-Context", context),
+    ]);
+    if let Some(described) = described_header() {
+        let _ = headers.push(described);
+    }
+    headers
 }
 
 /// The path and query of an absolute URL, for a log line. The whole URL when it

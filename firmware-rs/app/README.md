@@ -60,6 +60,20 @@ cargo run --release --features net-probe     # ...and fetch {api}/time once
 cargo run --release --features induce-panic  # ...and add POST /api/induce-panic
 ```
 
+**A board shows nothing until it has a hardware description.** The firmware
+has no pin map (SPEC §4.1): it drives the panel, the controls and the light
+sensor on the GPIOs its description names, and none of them without one. A
+board that has been described keeps its description in flash across a
+reflash. One that has not needs either a row for its chip ID in
+`backend/src/hardware/devices.json` on the backend it polls, or the document
+sent to the board itself:
+
+```sh
+curl http://<board>/api/status                       # "device_id", and "hardware": where it stands
+curl -X PUT http://<board>/api/hardware -d @description.json
+curl http://<board>/api/hardware/pins                # what the chip says every header pin is doing
+```
+
 **Release, not debug, is the profile that exercises the crash path.** A debug
 build keeps `panic-probe` (print over RTT, trap for the debugger); a release
 build installs `supervise::panic`, which stashes a breadcrumb in `.uninit` RAM

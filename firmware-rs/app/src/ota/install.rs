@@ -116,7 +116,7 @@ mod integrated {
                     "ota: TRIAL boot of {} — the bootloader swapped, nothing has confirmed it",
                     VERSION
                 );
-                set_state(State::Trial);
+                crate::ota::record_boot(State::Trial);
             }
             Some(BootState::Revert) => {
                 // The image that failed is the one the record names. Marking it
@@ -142,7 +142,7 @@ mod integrated {
                         VERSION
                     ),
                 }
-                set_state(State::RolledBack);
+                crate::ota::record_boot(State::RolledBack);
             }
             Some(_) => {}
             None => crate::error!("ota: the bootloader state partition did not read"),

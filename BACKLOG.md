@@ -1426,8 +1426,20 @@ reviewed change.
     when the game has been absent for three hours without a break
     (`poll::PIN_ABSENCE_MS`). Two-button units get the same fix: the lock is
     the same lock. Not yet run on a device.
-134. **An update check during an unconfirmed trial spends an install attempt
-    (found 2026-12-20 by reading, not reproduced).** A check that lands
+134. **FIXED in the working tree 2026-12-21, uncommitted and unreleased —
+    an update check during an unconfirmed trial spends an install attempt
+    (found 2026-12-20 by reading, not reproduced).** The fix is the last
+    sentence of this entry, as a sixth answer of `scoreboard_ota::decide`
+    (`Decision::Unconfirmed`, host-tested): a check that finds a version to
+    install while the running image still owes the bootloader its
+    confirmation reports it and writes nothing, and the next check after
+    the confirmation installs. `ota::needs_confirm()` now reads what the
+    bootloader said of the boot and not the status byte, which a check in
+    flight repaints. It mattered more once a trial could last five minutes
+    looking for a hardware description, and it was worse than this entry
+    said: if the trial image was then rolled back, the firmware that came
+    back marked the record's version, the new and untried one, as reverted.
+    As found: a check that lands
     while the running image has not yet earned `mark_booted` and finds a
     different version writes the attempt record before the download, as
     designed, and embassy-boot then refuses the DFU write because the state
@@ -1509,16 +1521,22 @@ reviewed change.
     today).** (a) The rule that an analog input sits on GP26 to GP28 is not
     checked, because no item in version 1 of the format reads an analog
     pin. It goes into `validate` with the first item that does, in the
-    same change as that item's driver. (b) How many GPIOs each display base
-    stands for is stated twice, in `DisplayPins::DATA_PINS`, `CLOCK_PINS`
-    and `ADDRESS_PINS` and in `hub75::driver`'s `pin_numbers`, and no test
-    holds the two together; one needs `hub75` to make its run lengths
-    public. (c) Which way a knob counts is a fact about a board's wiring,
-    and today it is the constant `KNOB_REVERSE` in
-    `firmware-rs/app/src/inputs.rs`, which a description cannot set. Either
-    a board says it by which channel it calls `a` and which `b` (to be
-    proven on the bench: that the swap reverses the count and does nothing
-    else), or the encoder gets a member for it in a new format version.
+    same change as that item's driver. (b) CLOSED 2026-12-21: how many
+    GPIOs each display base stands for was stated twice with nothing
+    holding the two together. `hub75::driver::Pins` has the run lengths as
+    public constants now, its own `pin_numbers` reads them, and
+    `firmware-rs/app/src/hardware.rs` refuses to compile unless they equal
+    `DisplayPins`'. (c) Which way a knob counts is a fact about a board's
+    wiring. A board says it by which channel its description calls `a` and
+    which `b`: that the swap reverses the count and does nothing else is
+    proven on the PIO model (2026-12-21,
+    `swapping_the_two_channels_reverses_the_clicks_and_changes_nothing_else`)
+    and not yet on a board. What is still open is the other half, the sign
+    the firmware gives every knob (`KNOB_REVERSE` in
+    `firmware-rs/app/src/inputs.rs`): the two observations of the father's
+    board disagree about which value is right for a knob wired A to `a`
+    and B to `b`. Settle it with the knob in hand, both ways round, slow
+    and fast, and then either leave the constant or delete it.
 141. **A pinned game whose detail comes and goes gets a list pass every
     second poll (review, 2026-12-21; needs a backend that flaps).** A 404
     for the pinned game brings the pinned board's next look at its lists
@@ -1580,3 +1598,73 @@ reviewed change.
     into it. The match in `is_game` is already exhaustive, which is the
     protection that matters; replace the test with one that shows what the
     answer is for, or drop it.
+146. **No published image can forget its hardware description
+    (2026-12-21).** `POST /api/diag/forget-hardware` is how a board replays
+    the first boot of a unit nobody has described, and it is behind `diag`,
+    which `tools/build.py publish-fw` never builds. A board on a
+    probe-flashed `diag` build carries version `dev` and refuses updates,
+    so the replay that matters most, an update's trial starting unbound,
+    cannot be set up with it over the air. Rehearsing that on the father's
+    board needs one of: a `publish-fw` that can build `diag` for the dev
+    channel only (it costs 48 KB of RAM and must never reach stable), or
+    the route moved out of `diag` behind a guard of its own. Until then
+    the bare Pico (DRILL.md step 8A) is the one board that makes the
+    crossing, once, from the released firmware.
+147. **A unit that resets to take up a different description leaves no
+    record of why (2026-12-21).** `hardware::Sync::stage` stores the new
+    description as the candidate and resets through `request_reboot`, as a
+    reboot from the settings page does, with no breadcrumb: there is no
+    `Cause` for it, and adding one changes the stored record's format. The
+    next boot's status says `candidate` and whose description it is, which
+    is the evidence there is. If a unit in the field is ever seen to
+    restart with no explanation after a row was corrected, this is the
+    explanation, and a `Cause::NewDescription` is the fix.
+148. **`PUT /api/hardware` answers before anything has happened, and the
+    settings page shows none of it (2026-12-21).** The route holds the
+    description and answers `202`; what became of it is `hardware` in
+    `/api/status`, which has to be polled, and the frontend's status type
+    does not know `device_id` or `hardware` at all. A unit with no
+    description has a dark panel and says why only in JSON. The settings
+    page should show the state and the reason, and the chip ID to give
+    whoever keeps the table; a form for the description itself was decided
+    against for now (KNOB.md section 8). Related: a unit that is running a
+    description asks the backend about it hourly, so a corrected row
+    reaches it up to an hour later, or at its next boot. Nothing asks now
+    short of a reboot; `POST /api/check-update` could.
+149. **Reading a hardware description is 13.6 KB of flash, and the whole
+    feature 90 KB (2026-12-21, BUDGET.md).** `Description::from_json` is
+    serde's derive over a strict format, run twice so that a newer version
+    is reported as that. The partition has 274 KB left. If that ever
+    binds, the reader is the first place to look: one pass, with the
+    version read from the same walk, or a hand-written reader for a format
+    this small.
+150. **A storage region that will not read takes the hardware description
+    with it (review, 2026-12-21).** `storage::load_config` answers a read
+    error from the map by erasing the whole 980 KB region
+    (`reset_region`), which is right for the configuration and now also
+    removes both hardware records. The unit comes up with no Wi-Fi and no
+    description, so it is in setup mode with a dark panel: the setup screen
+    and its QR code have nowhere to be shown. It is recoverable without a
+    cable, by someone who knows to look for the unit's access point from a
+    phone: once Wi-Fi is set again the backend's row brings the panel back.
+    It is not recoverable by someone who is waiting for the panel to tell
+    them what to do. Options, none chosen: keep the hardware records
+    outside the region the configuration's recovery erases; or try to read
+    them before the erase and write them back after.
+151. **An unbound unit leaves the panel's output-enable line where reset
+    put it (review, 2026-12-21).** HUB75's OE is active low, and a pad at
+    reset is an input with its pull-down on, so until the firmware drives
+    the line high the panel's drivers are enabled with whatever their
+    shift registers woke up holding. The fixed-pin firmware left it so for
+    under a second, between reset and the driver's constructor. The state
+    is not new: it lasts about 40 s through every bootloader swap, when no
+    firmware is running at all. It is longer than it was in one more
+    place: a unit with no description does not know which pin OE is, so
+    the line stays on its pull-down for the whole of the time the unit is
+    unbound, up to the 300 s before a trial image is given up, and
+    indefinitely on a confirmed image waiting for its row. What a panel
+    shows in that state has not been looked at for longer than the swap.
+    DRILL.md step 8B says to look, before the father's board is given its
+    row. If it shows anything, the remedies are in hardware (a pull-up on
+    OE at the panel) or in the description's absence being shorter, not
+    in the firmware guessing a pin.

@@ -1,7 +1,8 @@
 //! Should this device install that image?
 //!
-//! Five answers, four of them "no". Each `no` is a failure that happened to a
-//! real device, and the arm that prevents it says which.
+//! Six answers, five of them "no". Each `no` is a failure that happened to a
+//! real device, or was found waiting to, and the arm that prevents it says
+//! which.
 //!
 //! # What is *not* a reason to refuse: the transport
 //!
@@ -31,6 +32,10 @@ pub struct Local<'a> {
     pub enabled: bool,
     /// The stored [`Attempt`], if there is one.
     pub record: Option<&'a Attempt>,
+    /// Whether the running image still owes the bootloader its confirmation:
+    /// it was swapped in or rolled back to, and has not yet been marked
+    /// booted.
+    pub unconfirmed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,6 +62,27 @@ pub enum Decision {
     Current,
     /// The stored [`Attempt`] refuses this version. See [`crate::attempt`].
     Blocked { reverted: bool, attempts: u8 },
+    /// There is an image to install, and the running one has not yet been
+    /// confirmed: nothing is installed, **and nothing is written**, until it
+    /// has been.
+    ///
+    /// The bootloader takes no new image while it is still waiting to hear
+    /// whether the last one is kept, so an install begun now fails at its
+    /// first write to the staging partition. By then the attempt record has
+    /// been rewritten to name the new version, which costs twice. The version
+    /// is charged a failed attempt for an install that was never possible.
+    /// And if the image on trial is then rolled back, the firmware that comes
+    /// back reads the record to learn what failed, finds the new version's
+    /// name where the trial image's should be, and blocks a version that was
+    /// never run while leaving the one that failed free to be installed
+    /// again.
+    ///
+    /// A trial can be long: an image that takes its wiring from a hardware
+    /// description may spend five minutes looking for one, and the first
+    /// check comes two minutes after boot. The check that finds this is not
+    /// wasted. It reports what is on offer, and the next one, after the
+    /// image is confirmed, installs it.
+    Unconfirmed,
     /// Download it.
     Install,
 }
@@ -76,7 +102,9 @@ impl Decision {
             Decision::Disabled => "disabled",
             Decision::DevBuild => "dev_deploy",
             Decision::Current => "current",
-            Decision::Blocked { .. } => "error",
+            // Not `updating`, which the settings page reads as "about to
+            // restart": nothing is. The message says what is being waited for.
+            Decision::Blocked { .. } | Decision::Unconfirmed => "error",
             Decision::Install => "updating",
         }
     }
@@ -119,6 +147,11 @@ pub fn before_asking(enabled: bool, running: &str) -> Option<Decision> {
 /// guard before the version compare because a dev build is *always* a different
 /// version from the published one, so the compare would always say "install"
 /// and always be wrong.
+///
+/// Whether the running image is confirmed comes last, and stands only
+/// between a version and its install: an unconfirmed image that is offered
+/// what it already runs is current, and one offered a version its record
+/// refuses is told so, because neither answer needs anything written.
 pub fn decide(manifest: &Manifest, local: &Local<'_>) -> Decision {
     if let Some(refusal) = before_asking(local.enabled, local.running) {
         return refusal;
@@ -134,8 +167,16 @@ pub fn decide(manifest: &Manifest, local: &Local<'_>) -> Decision {
             attempts: record.attempts,
         };
     }
+    if local.unconfirmed {
+        return Decision::Unconfirmed;
+    }
     Decision::Install
 }
+
+/// What a [`Decision::Unconfirmed`] says, in the words the log line and the
+/// settings page both use.
+pub const UNCONFIRMED_MESSAGE: &str =
+    "an update is available; it waits until the running image has been confirmed";
 
 /// Why a [`Decision::Blocked`] blocked, in the words the log line and the
 /// settings page both use.
@@ -172,6 +213,16 @@ mod tests {
             running,
             enabled: true,
             record,
+            unconfirmed: false,
+        }
+    }
+
+    /// The same device, in the trial of the image it is running, or just
+    /// rolled back to it.
+    fn unconfirmed<'a>(running: &'a str, record: Option<&'a Attempt>) -> Local<'a> {
+        Local {
+            unconfirmed: true,
+            ..local(running, record)
         }
     }
 
@@ -314,5 +365,93 @@ mod tests {
     #[test]
     fn the_two_blocked_messages_name_different_faults() {
         assert_ne!(blocked_message(true), blocked_message(false));
+    }
+
+    /// BACKLOG 134. v2 is on trial, installed over v1, and v3 is published
+    /// before v2 has been confirmed.
+    #[test]
+    fn an_image_that_is_not_yet_confirmed_installs_nothing() {
+        // The record is the one v2's own install left.
+        let record = Attempt::first("v2").unwrap();
+        let decision = decide(&offering("v3"), &unconfirmed("v2", Some(&record)));
+        assert_eq!(decision, Decision::Unconfirmed);
+        assert!(!decision.installs());
+        // Not `updating`: the settings page would wait for a restart.
+        assert_eq!(decision.status(), "error");
+        // With no record at all, the same.
+        assert_eq!(
+            decide(&offering("v3"), &unconfirmed("v2", None)),
+            Decision::Unconfirmed
+        );
+        // Once it is confirmed, the next check installs.
+        assert_eq!(
+            decide(&offering("v3"), &local("v2", Some(&record))),
+            Decision::Install
+        );
+    }
+
+    #[test]
+    fn no_unconfirmed_image_is_ever_told_to_install() {
+        let mut reverted = Attempt::first("v3").unwrap();
+        reverted.reverted = true;
+        let mut exhausted = Attempt::first("v3").unwrap();
+        exhausted.attempts = MAX_ATTEMPTS;
+        let about_another = Attempt::first("v2").unwrap();
+        for record in [
+            None,
+            Some(&reverted),
+            Some(&exhausted),
+            Some(&about_another),
+        ] {
+            for running in ["v1", "v2", "v3", "dev"] {
+                for offered in ["v1", "v2", "v3", "v4"] {
+                    for enabled in [false, true] {
+                        let mut it = unconfirmed(running, record);
+                        it.enabled = enabled;
+                        let decision = decide(&offering(offered), &it);
+                        assert!(
+                            !decision.installs(),
+                            "{running} offered {offered} with {record:?}: {decision:?}"
+                        );
+                        // And it changes nothing but that: every other answer
+                        // is the one a confirmed image would have been given.
+                        it.unconfirmed = false;
+                        let confirmed = decide(&offering(offered), &it);
+                        if confirmed.installs() {
+                            assert_eq!(decision, Decision::Unconfirmed);
+                        } else {
+                            assert_eq!(decision, confirmed);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_unconfirmed_image_still_hears_what_needs_nothing_written() {
+        // Offered what it runs: current.
+        assert_eq!(
+            decide(&offering("v2"), &unconfirmed("v2", None)),
+            Decision::Current
+        );
+        // Offered a version its record refuses: told so, in the record's
+        // words, which are the ones that say what to do about it.
+        let mut record = Attempt::first("v3").unwrap();
+        record.reverted = true;
+        assert_eq!(
+            decide(&offering("v3"), &unconfirmed("v2", Some(&record))),
+            Decision::Blocked {
+                reverted: true,
+                attempts: 1
+            }
+        );
+    }
+
+    #[test]
+    fn the_unconfirmed_message_says_what_is_being_waited_for() {
+        assert!(UNCONFIRMED_MESSAGE.contains("confirmed"));
+        assert_ne!(UNCONFIRMED_MESSAGE, blocked_message(true));
+        assert_ne!(UNCONFIRMED_MESSAGE, blocked_message(false));
     }
 }

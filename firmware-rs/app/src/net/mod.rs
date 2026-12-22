@@ -14,8 +14,10 @@
 //!
 //! | Silicon | Owner | Enforced by |
 //! |---|---|---|
-//! | PIO0 | `hub75`, via `rp235x-pac` | `main`'s `_owned_by_hub75` binding |
-//! | PIO1 | [`crate::inputs`]: two buttons (15 of 32 instruction words), or a knob and its switch (25) | the handle moves into `inputs::InputPeripherals` in `main` |
+//! | PIO0 | `hub75`, via `rp235x-pac` | `main`'s `_owned_by_hub75` binding; the other PAC's handle goes to [`crate::hardware`] with the unit's other parts |
+//! | PIO1 | [`crate::inputs`]: two buttons (15 of 32 instruction words), or a knob and its switch (25) | the handle moves into `hardware::Parts` in `main`, and from there to the controls a description names |
+//! | I2C0, I2C1 | [`crate::brightness`], whichever one a description puts the light sensor on | both handles move into `hardware::Parts` in `main` |
+//! | GP0–GP22, GP26–GP28 | whatever a hardware description gives each to; nothing, on a unit with none | [`crate::pins::Header`] holds all twenty-six and hands each out once, by number |
 //! | **PIO2** | **cyw43's `PioSpi`, SM0, IRQ0** | [`Irqs`] and `Peripherals` below |
 //! | DMA CH0 | **cyw43's `PioSpi`** | [`Peripherals::dma`] |
 //! | DMA CH12–15 | `hub75` | `hub75::driver`'s public channel constants |
@@ -145,13 +147,14 @@ pub struct NetPeripherals {
 /// [`crate::supervise::boot_feeder`]'s to bridge — it starts with the executor
 /// and retires the moment the arm that wins spawns the real task here.
 pub struct Deferred {
-    /// `None` on a bench board with no controls wired — see `BENCH_PANEL_PINS`
-    /// and `BENCH_KNOB` in `main`.
-    pub inputs: Option<crate::inputs::InputPeripherals>,
+    /// The unit's standing with its hardware description, and with it the
+    /// controls, if the description in flash had any. They are held, not
+    /// running, until the station arm says there is a poller
+    /// ([`crate::hardware::Sync::listen`]). The arm that wins takes this over:
+    /// the poller in station mode, [`crate::hardware::offline`] in setup
+    /// mode.
+    pub hardware: crate::hardware::Sync,
     pub watchdog: embassy_rp::watchdog::Watchdog,
-    /// For the button program's PIO clock divider, settled by
-    /// `embassy_rp::init`.
-    pub system_clock_hz: u32,
 }
 
 /// The CYW43's own firmware, uploaded over SPI at every boot because the radio
@@ -202,6 +205,10 @@ pub async fn bringup(
     p: NetPeripherals,
     deferred: Deferred,
 ) {
+    let Deferred {
+        mut hardware,
+        watchdog,
+    } = deferred;
     // Step 1 of 5. `main.py` commits this from its display-init block, before
     // core 1 starts; here core 1 is already running, so this is the first thing
     // it has to render that is not the empty snapshot.
@@ -275,22 +282,23 @@ pub async fn bringup(
                 ip,
                 credentials.device_name.as_str()
             );
-            // The handover. The poller takes both the store and the publisher,
-            // so nothing here can touch either afterwards — which is the
-            // point: one owner, and the borrow checker enforcing it.
-            spawner.spawn(defmt::unwrap!(crate::poller::run(store, publisher, stack)));
-            #[cfg(feature = "net-probe")]
-            spawner.spawn(defmt::unwrap!(probe::fetch_time(stack)));
             // Station mode only, as `main.py`'s task table has it: every action
             // a press can produce belongs to the poller, and in setup mode
-            // there is no poller to receive one.
-            if let Some(inputs) = deferred.inputs {
-                spawner.spawn(defmt::unwrap!(crate::inputs::run(
-                    inputs,
-                    deferred.system_clock_hz
-                )));
-            }
-            arm_watchdog(spawner, deferred.watchdog, true);
+            // there is no poller to receive one. So this is where the
+            // controls start, if the unit's description has given it any yet,
+            // and where it is settled that any it is given later start at
+            // once.
+            hardware.listen();
+            // The handover. The poller takes the store, the publisher and the
+            // unit's hardware description, so nothing here can touch any of
+            // them afterwards — which is the point: one owner, and the borrow
+            // checker enforcing it.
+            spawner.spawn(defmt::unwrap!(crate::poller::run(
+                store, publisher, stack, hardware
+            )));
+            #[cfg(feature = "net-probe")]
+            spawner.spawn(defmt::unwrap!(probe::fetch_time(stack)));
+            arm_watchdog(spawner, watchdog, true);
 
             let address = wifi::address_text(ip);
             spawner.spawn(defmt::unwrap!(mdns::serve(
@@ -328,7 +336,11 @@ pub async fn bringup(
                 stack,
                 scoreboard_portal::mdns::Responder::new(&credentials.device_name, ip.octets()),
             )));
-            arm_watchdog(spawner, deferred.watchdog, false);
+            arm_watchdog(spawner, watchdog, false);
+            // No poller, so the hardware description has no owner unless it
+            // is given one: it still has to be proven if it is on trial, and
+            // one can still be set through the unit's own API.
+            spawner.spawn(defmt::unwrap!(crate::hardware::offline(hardware)));
             // The way back to a configured network that failed at boot — most
             // often a router that came back from a power cut slower than this
             // device did. Whether it ever fires is its own decision.

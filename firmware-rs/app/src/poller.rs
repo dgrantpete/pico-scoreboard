@@ -117,6 +117,21 @@
 //! and should: a warm fetch that leaves and is answered proves the network as
 //! well as a poll does, and one sent into a dead link is the same evidence.
 //!
+//! # So is asking what this unit is
+//!
+//! A unit's wiring is a description the backend keeps under its chip ID
+//! ([`crate::hardware`]), and asking for it is one more request on the one
+//! client: at the top of the loop when an asking is due, and in the middle of
+//! the sleep when one falls due there, so that a unit with no description and
+//! a dark panel is not kept waiting out a poll interval for each try. The
+//! request listens like any other. What the answer changes is not decided
+//! here, and what it can do is everything from nothing to starting the panel
+//! and the controls this loop has been running without.
+//!
+//! This loop owns the [`hardware::Sync`](crate::hardware::Sync) for the same
+//! reason it owns the update schedule: it is the task that asks. Nothing in a
+//! tick depends on it.
+//!
 //! # The OTA check is a phase of this loop, not a task of its own
 //!
 //! [`crate::ota`]'s module docs carry the argument; the consequence here is one
@@ -129,7 +144,7 @@
 use core::future::Future;
 use core::pin::{Pin, pin};
 
-use embassy_futures::select::{Either3, select3};
+use embassy_futures::select::{Either3, Either4, select3, select4};
 use embassy_net::Stack;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
@@ -358,6 +373,9 @@ struct Poller {
     /// buffer, store and publisher, so its schedule belongs to the task that
     /// runs it.
     ota: crate::ota::Schedule,
+    /// The unit's standing with its hardware description, and when to ask
+    /// the backend about it next. Here for the reason the line above is.
+    hardware: crate::hardware::Sync,
     buffer: ResponseBuffer,
 }
 
@@ -392,6 +410,7 @@ pub async fn run(
     store: &'static mut Store,
     publisher: Publisher<'static>,
     stack: Stack<'static>,
+    hardware: crate::hardware::Sync,
 ) -> ! {
     // The first read of the league list. It is read again when
     // `Board::sources_changed` says so — a settings save, or the device's own
@@ -415,6 +434,7 @@ pub async fn run(
         etags: [const { None }; MAX_SOURCES],
         next_time_sync: Instant::now(),
         ota: crate::ota::Schedule::new(),
+        hardware,
         buffer: [0; poll::RESPONSE_BYTES],
     };
     poller.board.course.set_sources(&sources);
@@ -422,6 +442,11 @@ pub async fn run(
 
     loop {
         let cadence = cadence();
+
+        // First of all, and on the first pass most of all: a unit with no
+        // description has a dark panel, and firmware on trial that stays
+        // unbound is firmware the bootloader takes back.
+        poller.attend_hardware(&cadence).await;
 
         // Before the tick, not after: an update that installs never returns
         // from here, and doing it first means the panel goes from a live game
@@ -485,8 +510,30 @@ pub async fn run(
             }
         }
 
-        poller.board.sleep_until(deadline).await;
+        // The sleep, broken off for the hardware description whenever it
+        // wants looking at and taken up again where it was: asking about the
+        // unit's wiring is not a tick, and does not bring the next one
+        // forward.
+        while poller
+            .board
+            .sleep_until(deadline, &mut poller.hardware)
+            .await
+            == Slept::Hardware
+        {
+            poller.attend_hardware(&cadence).await;
+        }
     }
+}
+
+/// Why [`Board::sleep_until`] returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Slept {
+    /// The loop should go round: the poll is due, or something a person
+    /// asked for is.
+    Tick,
+    /// The hardware description wants looking at
+    /// ([`Poller::attend_hardware`]), and the sleep is not over.
+    Hardware,
 }
 
 /// Say what is being polled — at start, and again whenever the configuration
@@ -521,6 +568,60 @@ fn menu_settings() -> Settings {
 }
 
 impl Poller {
+    /// Ask the backend what this unit is, if an asking is due, and let the
+    /// description's owner act on the answer and on the time.
+    ///
+    /// The request listens, as every request in this loop does. What comes
+    /// before and after it does not:
+    /// [`hardware::Sync::settle`](crate::hardware::Sync::settle) and
+    /// [`answered`](crate::hardware::Sync::answered) may write flash, and the
+    /// second may start the unit's panel, sensor and controls, all of it
+    /// between two awaits.
+    async fn attend_hardware(&mut self, cadence: &Cadence) {
+        use scoreboard_hardware::sync::Answer;
+
+        let Poller {
+            board,
+            client,
+            buffer,
+            hardware,
+            ..
+        } = self;
+        // First, and before anything is asked: a description that has earned
+        // its place goes to flash now. After a firmware image is confirmed
+        // that is the one the trial ran on, held in memory until this line,
+        // and it must not wait out a request that can take fifteen seconds
+        // to fail.
+        hardware.settle();
+        if !hardware.asks() {
+            return;
+        }
+        let asked = match url(
+            &cadence.base_url,
+            format_args!("/hw/{}", crate::storage::device_id()),
+        ) {
+            Ok(url) => {
+                board
+                    .hear(pin!(client.hardware(&url, &mut buffer[..])))
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        match asked {
+            Ok(fetched) => hardware.answered(Answer::from_response(fetched.status, fetched.body)),
+            Err(error) => {
+                // Not a failed poll, and not counted as one: the scores do
+                // not depend on this request. Silence is an answer `sync`
+                // has a rule for.
+                crate::debug!(
+                    "hardware: the backend was not asked or did not answer: {}",
+                    describe(&error)
+                );
+                hardware.answered(Answer::Unanswered);
+            }
+        }
+    }
+
     /// Run one OTA check, lending it everything it needs.
     ///
     /// The borrows are split out of `self` by hand because the check needs four
@@ -1106,7 +1207,17 @@ impl Board {
     ///
     /// The deadline is passed in rather than derived here because the warmer
     /// runs between the tick and this, and spends part of the same window.
-    async fn sleep_until(&mut self, deadline: Instant) {
+    ///
+    /// One more thing ends the wait without ending the sleep: the unit's
+    /// hardware description wanting attention, by its own clock or because it
+    /// was nudged. That returns [`Slept::Hardware`], and the caller comes
+    /// back here with the same deadline when it has seen to it. A tick that
+    /// is due is reported first, so a description cannot hold one back.
+    async fn sleep_until(
+        &mut self,
+        deadline: Instant,
+        hardware: &mut crate::hardware::Sync,
+    ) -> Slept {
         loop {
             // Asked on every pass and not only when a timer fires: whatever
             // ended the last wait, a tick or a request before it may have
@@ -1114,26 +1225,41 @@ impl Board {
             let now = Instant::now();
             self.menu_timeout(now.as_millis());
             if self.sources_changed {
-                return;
+                return Slept::Tick;
             }
             let due = match self.course.wake(deadline.as_millis()) {
-                Wake::Now => return,
+                Wake::Now => return Slept::Tick,
                 Wake::At(wake_ms) => Instant::from_millis(wake_ms),
             };
             if now >= due {
-                return;
+                return Slept::Tick;
             }
-            let until = match self.menu.deadline_ms() {
-                Some(menu_ms) => due.min(Instant::from_millis(menu_ms)),
-                None => due,
-            };
+            let attend = hardware.wake_at();
+            if attend.is_some_and(|attend| now >= attend) {
+                return Slept::Hardware;
+            }
+            let until = [self.menu.deadline_ms().map(Instant::from_millis), attend]
+                .into_iter()
+                .flatten()
+                .fold(due, Instant::min);
             // One input at most, then round again: what it changed — a skip
             // armed, the knob's rest, the menu's deadline — is what the top of
             // this loop reads.
-            match select3(Timer::at(until), KNOB.wait(), COMMANDS.receive()).await {
-                Either3::First(()) => {}
-                Either3::Second(position) => self.turned(position),
-                Either3::Third(command) => self.apply(command),
+            match select4(
+                Timer::at(until),
+                KNOB.wait(),
+                COMMANDS.receive(),
+                crate::hardware::nudge(),
+            )
+            .await
+            {
+                Either4::First(()) => {}
+                Either4::Second(position) => self.turned(position),
+                Either4::Third(command) => self.apply(command),
+                Either4::Fourth(()) => {
+                    hardware.nudged();
+                    return Slept::Hardware;
+                }
             }
         }
     }

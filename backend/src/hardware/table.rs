@@ -258,6 +258,15 @@ mod tests {
         }
     }
 
+    /// A bare Pico 2 W with nothing wired to it, on the firmware the fielded
+    /// units run. It rehearses their crossing to firmware that takes its pins
+    /// from here, so it is served exactly what they are.
+    #[test]
+    fn the_board_that_stands_in_for_a_fielded_unit_is_served_the_same() {
+        let (table, _) = Table::read(DEVICES);
+        assert_eq!(table.get("c0ede53bcd3048b7"), Some(FIELDED));
+    }
+
     #[test]
     fn every_row_served_is_one_the_firmware_takes() {
         let (table, _) = Table::read(DEVICES);

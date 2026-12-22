@@ -1085,17 +1085,21 @@ mod tests {
         assert_eq!(clicks.turn(i32::MAX - 2), -2);
     }
 
-    /// The fold on the real program: a knob turned detent to detent through
-    /// the model, with chatter, read on a slow poll. The clicks reported add
-    /// up to the detents moved, and a nudge that does not reach the next
-    /// detent adds nothing.
-    #[test]
-    fn detents_turned_on_the_model_come_out_as_that_many_clicks() {
+    /// A knob turned detent to detent through the model, with chatter and
+    /// nudges, read on a slow poll: the clicks the fold reported in all, and
+    /// the detents the shaft really moved, forward counted positive.
+    /// `swapped` wires the machine the other way round: it counts channel B's
+    /// edges and takes its direction from channel A.
+    fn clicks_and_detents_turned(swapped: bool) -> (i64, i64) {
         let mut rng = Rng::new(0xC11C);
         // Both channels high: at rest.
-        let mut bench = Bench::new(2);
+        let mut bench = Bench::build(Setup {
+            swapped,
+            ..Setup::at(2)
+        });
         let mut clicks = Clicks::new(false);
         assert_eq!(clicks.turn(bench.read()), 0);
+        assert_eq!(bench.read() & 1, 1, "a rest count is odd");
         let mut detent = 0i64;
         let mut reported = 0i64;
         for _ in 0..2_000 {
@@ -1133,7 +1137,35 @@ mod tests {
         }
         reported += clicks.turn(bench.read()) as i64;
         assert_eq!(bench.position, 2 + 4 * detent, "back on a detent");
+        assert_eq!(bench.read() & 1, 1, "a rest count is odd");
+        (reported, detent)
+    }
+
+    /// The fold on the real program: the clicks reported add up to the
+    /// detents moved, and a nudge that does not reach the next detent adds
+    /// nothing.
+    #[test]
+    fn detents_turned_on_the_model_come_out_as_that_many_clicks() {
+        let (reported, detent) = clicks_and_detents_turned(false);
         // Forward lowers the count, so forward is negative until reversed.
         assert_eq!(reported, -detent);
+    }
+
+    /// A unit's description names the encoder's two terminals, `a` and `b`,
+    /// and the driver counts `a`'s edges by `b`'s level. Written the other
+    /// way round, the same shaft making the same moves with the same chatter
+    /// reports the same clicks with the opposite sign, and nothing else
+    /// changes: a detent is still one click, a nudge is still none, and the
+    /// knob still rests on an odd count, which is what the fold takes its
+    /// bearings from. So a knob that runs backwards on one board is put right
+    /// by swapping the two numbers in that board's description.
+    #[test]
+    fn swapping_the_two_channels_reverses_the_clicks_and_changes_nothing_else() {
+        let (as_wired, detents) = clicks_and_detents_turned(false);
+        let (swapped, the_same_detents) = clicks_and_detents_turned(true);
+        assert_eq!(detents, the_same_detents, "one shaft, one walk");
+        assert_ne!(detents, 0, "a walk that ends where it began shows nothing");
+        assert_eq!(as_wired, -detents);
+        assert_eq!(swapped, detents);
     }
 }

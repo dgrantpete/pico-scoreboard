@@ -258,16 +258,54 @@ pub(crate) fn set_percent(percent: u8) {
     PERCENT.store(percent, Ordering::Relaxed);
 }
 
+/// What the bootloader said of this boot: [`State::Trial`] if it swapped
+/// this image in, [`State::RolledBack`] if it put this image back, and
+/// [`State::Idle`] otherwise. Written once, by [`read_boot_state`], before
+/// anything can ask.
+///
+/// Apart from [`STATE`] on purpose. That byte is what `/api/status` shows,
+/// and a check in flight repaints it as `checking` while the image under it
+/// is exactly as unconfirmed as before. What the bootloader said does not
+/// change until [`confirm`] has answered it, and the questions below are
+/// about that.
+static BOOTED_AS: AtomicU8 = AtomicU8::new(State::Idle as u8);
+
+/// Record what the bootloader said of this boot, and show it.
+#[cfg_attr(
+    not(feature = "link-boot-integrated"),
+    allow(
+        dead_code,
+        reason = "only a bootloader can swap an image in or roll one back; a standalone image is neither"
+    )
+)]
+pub(crate) fn record_boot(state: State) {
+    BOOTED_AS.store(state as u8, Ordering::Relaxed);
+    set_state(state);
+}
+
 /// Whether this boot still owes the bootloader a `mark_booted`.
 ///
 /// True after a swap *and* after a revert: both leave the state machine
 /// somewhere the next update cannot start from, and only `mark_booted` puts it
-/// back to `Boot`. [`crate::supervise`] asks, gates, and calls [`confirm`].
+/// back to `Boot`. [`crate::supervise`] asks, gates, and calls [`confirm`];
+/// the check below asks too, and installs nothing while the answer is yes.
 pub fn needs_confirm() -> bool {
     matches!(
-        State::from_byte(STATE.load(Ordering::Relaxed)),
+        State::from_byte(BOOTED_AS.load(Ordering::Relaxed)),
         State::Trial | State::RolledBack
-    )
+    ) && !CONFIRMED_THIS_BOOT.load(Ordering::Relaxed)
+}
+
+/// Whether the running image is one the bootloader will swap back out at the
+/// next reset: it was swapped in by an update and nothing has confirmed it.
+///
+/// Narrower than [`needs_confirm`], and the difference matters to what asks
+/// this ([`crate::hardware`], which writes no flash on an image that could be
+/// rolled back). A boot the bootloader rolled back *to* needs confirming and
+/// is not on trial: there is nothing left to put in its place.
+pub fn on_trial() -> bool {
+    State::from_byte(BOOTED_AS.load(Ordering::Relaxed)) == State::Trial
+        && !CONFIRMED_THIS_BOOT.load(Ordering::Relaxed)
 }
 
 /// `(state, percent)` for `/api/status`.
@@ -380,6 +418,9 @@ async fn run(cx: Context<'_>) -> Answer {
         running: VERSION,
         enabled,
         record: record.as_ref(),
+        // Asked here, before anything is written, and not of the status
+        // byte, which reads `checking` at this moment whatever the image is.
+        unconfirmed: needs_confirm(),
     };
     match scoreboard_ota::decide(&manifest, &local) {
         Decision::Install => {}
@@ -398,6 +439,19 @@ async fn run(cx: Context<'_>) -> Answer {
             return Answer {
                 status: "error",
                 message: Some(message),
+            };
+        }
+        // BACKLOG 134. The attempt record is `install`'s first write, and
+        // this is before it: the check has run and said what is on offer,
+        // and it leaves flash as it found it.
+        Decision::Unconfirmed => {
+            crate::error!(
+                "ota: {} is on offer and this image is not yet confirmed; nothing is installed until it is",
+                manifest.version.as_str()
+            );
+            return Answer {
+                status: Decision::Unconfirmed.status(),
+                message: Some(scoreboard_ota::decide::UNCONFIRMED_MESSAGE),
             };
         }
         // Both re-checked above, before the fetch; unreachable here.

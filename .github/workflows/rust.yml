@@ -108,8 +108,14 @@ jobs:
       # root workspace's host builds) — hence its own working-directory and its
       # own Cargo.lock. Its .cargo/config.toml already sets build.target;
       # passing --target keeps the artifact path unambiguous here.
+      #
+      # The pins are named because the binary has no default: it drives
+      # fourteen GPIOs the moment it starts, and boards are wired differently.
+      # These are the two-button units'; nothing here runs the image.
       - name: Build hub75-diag (device binary)
         working-directory: firmware-rs/hub75-diag
+        env:
+          HUB75_DIAG_PINS: "16,26,28,11"
         run: cargo build --release --locked --target "$DEVICE_TARGET"
 
       # `scoreboard-layout` moved to the ROOT workspace in Phase 4 — the

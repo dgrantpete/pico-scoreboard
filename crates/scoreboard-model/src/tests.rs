@@ -7090,6 +7090,201 @@ mod health_gate {
 }
 
 // ---------------------------------------------------------------------------
+// Confirming an image the bootloader has not been told to keep
+// ---------------------------------------------------------------------------
+
+mod confirm {
+    use crate::poll::{
+        CONFIRM_DEADLINE_S, CONFIRM_MIN_UPTIME_S, Confirm, Evidence, Unconfirmed, Wiring, confirm,
+    };
+
+    /// A station that has been up a minute: never stalled, on its network,
+    /// answered by the backend, its hardware running from a description.
+    const GOOD: Unconfirmed = Unconfirmed {
+        ever_stalled: false,
+        uptime_s: 60,
+        provisioned: true,
+        answered: Some(true),
+        wiring: Wiring::Clear,
+    };
+
+    /// Every image a feeder can describe, at uptimes either side of every
+    /// number the decision reads.
+    fn every_image() -> impl Iterator<Item = Unconfirmed> {
+        let uptimes = [
+            0,
+            CONFIRM_MIN_UPTIME_S - 1,
+            CONFIRM_MIN_UPTIME_S,
+            299,
+            300,
+            CONFIRM_DEADLINE_S - 1,
+            CONFIRM_DEADLINE_S,
+            100_000,
+        ];
+        let answers = [None, Some(false), Some(true)];
+        let wirings = [Wiring::Clear, Wiring::Wait, Wiring::Revert];
+        uptimes.into_iter().flat_map(move |uptime_s| {
+            answers.into_iter().flat_map(move |answered| {
+                wirings.into_iter().flat_map(move |wiring| {
+                    [false, true].into_iter().flat_map(move |ever_stalled| {
+                        [false, true]
+                            .into_iter()
+                            .map(move |provisioned| Unconfirmed {
+                                ever_stalled,
+                                uptime_s,
+                                provisioned,
+                                answered,
+                                wiring,
+                            })
+                    })
+                })
+            })
+        })
+    }
+
+    #[test]
+    fn a_healthy_described_station_is_confirmed_on_its_first_answer() {
+        assert_eq!(confirm(&GOOD), Confirm::Now(Evidence::Whole));
+        assert_eq!(
+            confirm(&Unconfirmed {
+                uptime_s: CONFIRM_MIN_UPTIME_S,
+                ..GOOD
+            }),
+            Confirm::Now(Evidence::Whole)
+        );
+    }
+
+    #[test]
+    fn nothing_is_confirmed_before_the_floor() {
+        assert_eq!(
+            confirm(&Unconfirmed {
+                uptime_s: CONFIRM_MIN_UPTIME_S - 1,
+                ..GOOD
+            }),
+            Confirm::Wait
+        );
+    }
+
+    #[test]
+    fn an_image_that_ever_stalled_is_never_confirmed() {
+        for uptime_s in [60, CONFIRM_DEADLINE_S, 100_000] {
+            assert_eq!(
+                confirm(&Unconfirmed {
+                    ever_stalled: true,
+                    uptime_s,
+                    ..GOOD
+                }),
+                Confirm::Wait
+            );
+        }
+    }
+
+    #[test]
+    fn an_unresolved_network_phase_is_never_confirmed() {
+        for uptime_s in [60, CONFIRM_DEADLINE_S, 100_000] {
+            assert_eq!(
+                confirm(&Unconfirmed {
+                    provisioned: false,
+                    uptime_s,
+                    ..GOOD
+                }),
+                Confirm::Wait
+            );
+        }
+    }
+
+    #[test]
+    fn setup_mode_has_no_answer_to_wait_for() {
+        assert_eq!(
+            confirm(&Unconfirmed {
+                answered: None,
+                uptime_s: CONFIRM_MIN_UPTIME_S,
+                ..GOOD
+            }),
+            Confirm::Now(Evidence::Whole)
+        );
+    }
+
+    #[test]
+    fn a_station_nobody_answers_is_confirmed_at_the_deadline_and_says_so() {
+        let unanswered = Unconfirmed {
+            answered: Some(false),
+            ..GOOD
+        };
+        assert_eq!(
+            confirm(&Unconfirmed {
+                uptime_s: CONFIRM_DEADLINE_S - 1,
+                ..unanswered
+            }),
+            Confirm::Wait
+        );
+        assert_eq!(
+            confirm(&Unconfirmed {
+                uptime_s: CONFIRM_DEADLINE_S,
+                ..unanswered
+            }),
+            Confirm::Now(Evidence::Deadline)
+        );
+    }
+
+    /// The rule the crossing of a unit in the field rests on. Its new
+    /// firmware arrives with no description; confirmed like that, it could
+    /// never be taken back, and the panel would stay dark.
+    #[test]
+    fn an_image_that_is_not_driving_from_a_description_is_never_confirmed() {
+        for image in every_image() {
+            if image.wiring != Wiring::Clear {
+                assert!(
+                    !matches!(confirm(&image), Confirm::Now(_)),
+                    "confirmed {image:?}"
+                );
+            }
+        }
+        // Not even at the deadline that confirms an image nobody answers.
+        assert_eq!(
+            confirm(&Unconfirmed {
+                wiring: Wiring::Wait,
+                answered: Some(false),
+                uptime_s: CONFIRM_DEADLINE_S,
+                ..GOOD
+            }),
+            Confirm::Wait
+        );
+    }
+
+    #[test]
+    fn an_image_out_of_time_with_no_description_is_given_up_whatever_else_is_true() {
+        for image in every_image() {
+            assert_eq!(
+                confirm(&image) == Confirm::GiveUp,
+                image.wiring == Wiring::Revert,
+                "{image:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_confirmation_had_all_of_its_conditions() {
+        for image in every_image() {
+            let Confirm::Now(evidence) = confirm(&image) else {
+                continue;
+            };
+            assert!(!image.ever_stalled, "{image:?}");
+            assert!(image.uptime_s >= CONFIRM_MIN_UPTIME_S, "{image:?}");
+            assert!(image.provisioned, "{image:?}");
+            assert_eq!(image.wiring, Wiring::Clear, "{image:?}");
+            match evidence {
+                Evidence::Whole => assert_ne!(image.answered, Some(false), "{image:?}"),
+                Evidence::Deadline => {
+                    assert_eq!(image.answered, Some(false), "{image:?}");
+                    assert!(image.uptime_s >= CONFIRM_DEADLINE_S, "{image:?}");
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Setup mode's retry of a configured network
 // ---------------------------------------------------------------------------
 
@@ -7215,12 +7410,14 @@ mod led {
         Pattern::Heartbeat,
     ];
 
-    /// Station mode, polling happily, nothing in flight.
+    /// Station mode, polling happily, nothing in flight, the hardware running
+    /// from its description.
     const QUIET: Facts = Facts {
         ota_busy: false,
         needs_confirm: false,
         setup_mode: false,
         healthy: true,
+        described: true,
     };
 
     /// The waveform over `ticks` ticks, from tick 0.
@@ -7247,13 +7444,15 @@ mod led {
 
     #[test]
     fn an_update_outranks_everything() {
-        // Even a trial image in setup mode with a stalled render loop: if an
-        // update is in flight, the human must not pull the plug.
+        // Even a trial image in setup mode with a stalled render loop and no
+        // description: if an update is in flight, the human must not pull the
+        // plug.
         let busy = Facts {
             ota_busy: true,
             needs_confirm: true,
             setup_mode: true,
             healthy: false,
+            described: false,
         };
         assert_eq!(Pattern::choose(busy), Pattern::FastBlink);
         assert_eq!(
@@ -7288,6 +7487,40 @@ mod led {
             }),
             Pattern::InvertedHeartbeat
         );
+        // A unit in the field crosses over this way: its new firmware starts
+        // with no description, on trial. The look is the trial's until the
+        // image is confirmed, which it is only once a description drives it.
+        assert_eq!(
+            Pattern::choose(Facts {
+                described: false,
+                ..trial
+            }),
+            Pattern::InvertedHeartbeat
+        );
+    }
+
+    #[test]
+    fn a_unit_driving_nothing_asks_for_attention() {
+        // Confirmed firmware, on its network, polling happily, and no
+        // description: the panel is dark, and the LED is what says the unit
+        // is alive and waiting for one.
+        assert_eq!(
+            Pattern::choose(Facts {
+                described: false,
+                ..QUIET
+            }),
+            Pattern::SlowBlink
+        );
+        // It is the same look whatever else also wants attention.
+        assert_eq!(
+            Pattern::choose(Facts {
+                described: false,
+                setup_mode: true,
+                healthy: false,
+                ..QUIET
+            }),
+            Pattern::SlowBlink
+        );
     }
 
     #[test]
@@ -7321,13 +7554,14 @@ mod led {
     #[test]
     fn choose_never_picks_solid() {
         // Solid means "provisioning", and provisioning is over before there
-        // are facts. Exhaustive over the sixteen fact combinations.
-        for bits in 0u8..16 {
+        // are facts. Exhaustive over the thirty-two fact combinations.
+        for bits in 0u8..32 {
             let facts = Facts {
                 ota_busy: bits & 1 != 0,
                 needs_confirm: bits & 2 != 0,
                 setup_mode: bits & 4 != 0,
                 healthy: bits & 8 != 0,
+                described: bits & 16 != 0,
             };
             assert_ne!(Pattern::choose(facts), Pattern::Solid, "{facts:?}");
         }
