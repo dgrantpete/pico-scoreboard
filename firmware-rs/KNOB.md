@@ -768,3 +768,37 @@ record prevent arranging it over the air (BACKLOG 146). The rule is
 host-tested, and the revert is the watchdog starve the update path already
 used. A unit that sat unbound and unconfirmed would be put back on its old
 firmware by a power cycle.
+
+## 11. What has run on hardware (the slate release)
+
+Rehearsed on 2026-12-22 against the staging backend (mock ESPN, four
+leagues, 24 games) on the bare Pico 2 W of section 10: no panel, no buttons,
+no knob. It proves the update path in both directions, the requests and the
+logs. **Nobody has seen the list on a panel or turned a knob through it.**
+Candidate `2026.12.23-9902090`; released firmware `2026.12.23-c9a227f`.
+
+- **The cutover on a running unit.** With the unit more than four minutes
+  past its start, staging went to the new pair. The released firmware
+  logged `unsupported wire version 3 (expected 2)` for every league and
+  `poll failed (1/5)` to `(5/5)` thirty seconds apart, and at the fifth
+  logged `installing 2026.12.23-9902090 ... over 2026.12.23-c9a227f`. It
+  verified, swapped, bound its stored description at 0 s and was confirmed
+  at 30 s: about four minutes from the first failed poll to a confirmed unit
+  on the new firmware.
+- **The same hop from a fresh start** twice: the routine check two minutes
+  after a start found the update before five polls had failed.
+- **The new firmware against the new backend** read all four leagues' lists
+  (24 games), fetched crests for teams named in rows it had not shown, and
+  at the next refresh asked only the two leagues with games in play, both
+  answered 304.
+- **A rollback.** With the unit on the new firmware, staging went back to
+  the released pair. The two leagues in play failed to decode at once
+  (`unsupported wire version 2 (expected 3)`) without failing the poll; the
+  two quiet leagues came due three minutes later and the count began; the
+  fifth failure started the install 5 min 15 s after the rollback, and the
+  unit was confirmed on the released firmware about seven minutes after it.
+  Run twice, the same both times.
+
+Not run: a pinned unit at the cutover (the bare board has no buttons to pin
+with), the list on a panel, the knob, the bench route `POST /api/diag/knob`
+(published images do not carry it), and a real game day.
