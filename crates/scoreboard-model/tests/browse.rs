@@ -336,7 +336,7 @@ impl Board {
         };
         self.store
             .commit_pregame(&card, Logos::default(), self.now, CLOCK);
-        self.course.committed(source, &id);
+        self.course.committed(source, &id, Pregame);
         false
     }
 
@@ -521,7 +521,7 @@ fn a_rows_states_are_told_apart_and_its_text_is_folded_for_the_font() {
     });
     drop(update);
     course.listed(plan, true, 0);
-    course.committed(0, "1");
+    course.committed(0, "1", Live);
     course.turn(1, 1_000);
     let mut store = Store::new();
     course.show_list(&mut store, CLOCK, 1_000);
@@ -693,7 +693,7 @@ fn a_jump_that_fails_gives_the_list_back_for_ten_seconds_and_does_not_try_again(
         assert_eq!(view.framed.as_deref(), Some("b"), "the frame where it was");
         assert_eq!(board.asked_since(2_000), ["b"]);
         assert_eq!(board.place(), "a");
-        assert!(board.pinned());
+        assert!(!board.pinned(), "rotating before, rotating after");
         assert_eq!(board.course.wake(board.poll_ms), Wake::At(board.poll_ms));
 
         board.run(failed + LIST_PATIENCE_MS + 10);
@@ -742,6 +742,155 @@ fn a_failed_jump_off_a_held_game_goes_back_to_holding_it() {
     assert_eq!(board.place(), "a");
     assert_eq!(board.panel(), card("a"));
     board.run(100_100 + PIN_ABSENCE_MS - 60_000);
+    assert!(board.pinned());
+}
+
+/// How a jump can come to nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Undone {
+    Fails,
+    Gone,
+    /// Taken back by a turn, and the list then closed by the menu.
+    TakenBack,
+    /// It fails with the menu over it.
+    FailsUnderTheMenu,
+    GoneUnderTheMenu,
+    /// A league skip goes on from the game on the panel instead.
+    Skipped,
+}
+
+const UNDONE: [Undone; 6] = [
+    Undone::Fails,
+    Undone::Gone,
+    Undone::TakenBack,
+    Undone::FailsUnderTheMenu,
+    Undone::GoneUnderTheMenu,
+    Undone::Skipped,
+];
+
+/// Undo the jump to `b` that a person makes at `jumped`. The list is closed
+/// and the loop has ticked by twelve seconds later.
+fn undo(board: &mut Board, jumped: u64, how: Undone) {
+    board.latency = 1_000;
+    match how {
+        Undone::Fails | Undone::FailsUnderTheMenu => {
+            board.at(jumped + 10, |board| board.details_up = false);
+        }
+        Undone::Gone | Undone::GoneUnderTheMenu => {
+            board.at(jumped + 10, |board| board.gone.push("b"));
+        }
+        Undone::TakenBack => board.turn_at(jumped + 200, 1),
+        Undone::Skipped => board.at(jumped + 200, |board| {
+            assert_eq!(board.course.skip(SkipKind::League), SkipVerdict::Armed);
+            board.publish();
+        }),
+    }
+    if matches!(
+        how,
+        Undone::TakenBack | Undone::FailsUnderTheMenu | Undone::GoneUnderTheMenu
+    ) {
+        board.open_menu_at(jumped + 300);
+        board.close_menu_at(jumped + 5_000);
+    }
+    board.at(jumped + 5_001, |board| board.details_up = true);
+    board.run(jumped + 12_000);
+    assert!(!board.course.list_open(), "{how:?}");
+}
+
+#[test]
+fn a_jump_that_comes_to_nothing_leaves_the_pin_as_it_was() {
+    for how in UNDONE {
+        for pinned in [false, true] {
+            let mut board = day(Live, 4);
+            if pinned {
+                board.press_at(1_500);
+            }
+            board.turn_at(2_000, 1);
+            undo(&mut board, 2_000 + SLATE_DWELL_MS, how);
+            assert_eq!(board.pinned(), pinned, "{how:?}");
+            // The skip steps, and from the game on the panel.
+            let on = if how == Undone::Skipped { "b" } else { "a" };
+            assert_eq!(board.place(), on, "{how:?} {pinned}");
+            assert_eq!(board.panel(), card(on), "{how:?} {pinned}");
+
+            board.gone.clear();
+            board.run(3 * ROTATION_MS);
+            assert_eq!(board.panel() == card(on), pinned, "{how:?} {pinned}");
+        }
+    }
+}
+
+#[test]
+fn a_press_on_the_idle_list_that_comes_to_nothing_leaves_the_board_rotating() {
+    let pressed = ROTATION_MS - IDLE_LIST_MS + IDLE_REST_MS + 100;
+    for how in UNDONE {
+        let mut board = day(Final, 4);
+        board.press_at(pressed);
+        undo(&mut board, pressed, how);
+        assert!(!board.pinned(), "{how:?}");
+        board.gone.clear();
+        let on = board.panel();
+        board.run(pressed + 3 * ROTATION_MS);
+        assert!(
+            board
+                .seen_since(pressed + 12_000)
+                .iter()
+                .any(|(_, panel)| matches!(panel, Panel::Card(_)) && *panel != on),
+            "{how:?}"
+        );
+    }
+}
+
+#[test]
+fn a_jump_off_a_held_game_that_comes_to_nothing_does_not_start_its_hours_again() {
+    for how in UNDONE {
+        if how == Undone::Skipped {
+            continue;
+        }
+        let mut board = day(Live, 3);
+        board.press_at(2_000);
+        board.at(3_000, |board| {
+            board.lists[0].remove(0);
+            board.gone.push("a");
+        });
+        board.run(20 * 60_000);
+        assert!(board.course.slate().held());
+        let looked = *board
+            .passes
+            .iter()
+            .find(|at| **at > 3_000)
+            .expect("a pass that found it gone");
+
+        // Two hours in, on to the game that is first in the list.
+        let turned = 2 * 60 * 60_000;
+        board.run(turned - 100);
+        board.turn_at(turned, 1);
+        undo(&mut board, turned + SLATE_DWELL_MS, how);
+        assert!(board.course.slate().held(), "{how:?}");
+        assert!(board.pinned(), "{how:?}");
+        assert_eq!(board.place(), "a", "{how:?}");
+
+        board.run(looked + PIN_ABSENCE_MS - 1_000);
+        assert!(board.pinned(), "{how:?}");
+        board.run(looked + PIN_ABSENCE_MS + 5 * 60_000 + 2 * POLL_MS);
+        assert!(!board.pinned(), "{how:?}: counted from {looked}");
+    }
+}
+
+#[test]
+fn a_pin_pressed_while_a_jump_is_out_under_the_menu_is_the_persons_word() {
+    let mut board = day(Live, 4);
+    board.latency = 2_000;
+    board.turn_at(2_000, 1);
+    let jumped = 2_000 + SLATE_DWELL_MS;
+    board.at(jumped + 10, |board| board.details_up = false);
+    board.open_menu_at(jumped + 100);
+    board.close_menu_at(jumped + 200);
+    // Released, and pinned again.
+    board.press_at(jumped + 300);
+    board.press_at(jumped + 400);
+    board.run(jumped + 3_000);
+    assert_eq!(board.place(), "a");
     assert!(board.pinned());
 }
 
@@ -1120,7 +1269,7 @@ fn the_hours_of_a_game_that_vanished_under_the_list_count_from_the_close_and_not
         settled
     };
     pass(&mut course, &["a", "b"], 0);
-    course.committed(0, "a");
+    course.committed(0, "a", Live);
     course.toggle_pin();
     let mut store = Store::new();
     store.set_mode(Mode::Pregame);
@@ -1147,7 +1296,7 @@ fn the_hours_of_a_game_that_vanished_under_the_list_count_from_the_close_and_not
     let mut course = Course::new();
     course.set_sources(&sources()[..1]);
     pass(&mut course, &["a", "b"], 0);
-    course.committed(0, "a");
+    course.committed(0, "a", Live);
     course.toggle_pin();
     let mut store = Store::new();
     store.set_mode(Mode::Pregame);

@@ -259,10 +259,15 @@ impl ApiClient {
     }
 
     /// `GET /time`. JSON, not the struct format — the endpoint predates it.
+    ///
+    /// The chip ID goes along for the backend's log, which is where a wrong
+    /// offset for one unit can be seen.
     pub async fn time(&mut self, url: &str, buf: &mut [u8]) -> Result<BackendTime, PollError> {
-        let fetched = self
-            .get(url, &[("Accept", "application/json")], buf)
-            .await?;
+        let headers = [
+            ("Accept", "application/json"),
+            ("X-Device-Id", crate::storage::device_id()),
+        ];
+        let fetched = self.get(url, &headers, buf).await?;
         if fetched.status != 200 {
             return Err(error_from_body(fetched.status, fetched.body));
         }

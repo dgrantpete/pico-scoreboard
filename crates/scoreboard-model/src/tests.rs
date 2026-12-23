@@ -4503,7 +4503,7 @@ impl Backend {
         };
         if course.answered(source, &id, answer) == Verdict::Keep && course.on(source, &id) {
             self.store.set_mode(Mode::Pregame);
-            course.committed(source, &id);
+            course.committed(source, &id, GameState::Pregame);
             ticked.committed = Some(id);
         }
         ticked.end(course)
@@ -4866,7 +4866,7 @@ fn a_jump_that_fails_goes_back_to_the_panels_game_and_is_not_tried_again() {
         "the spinner does not outlive the attempt"
     );
     assert_eq!(on_board(&course), "m-live", "the card that is still up");
-    assert!(course.slate().locked());
+    assert!(!course.slate().locked(), "and it rotates, as it did");
     assert_eq!(course.due(), Due::Later, "nothing asks but a person");
 
     // The next polls are the panel's game's.
@@ -4900,48 +4900,67 @@ fn a_turn_after_a_jump_that_failed_counts_from_the_frame_and_later_from_the_pane
 }
 
 #[test]
-fn a_game_the_lists_still_name_and_the_backend_does_not_have_sends_the_pin_back_each_time() {
-    let mut backend = Backend::new();
-    let mut course = under_way(&mut backend);
-    backend.gone.push("n-pre");
-    let (jumped, ticked) = turn_and_rest(&mut course, &mut backend, 2, 1_000);
-    assert_eq!(ticked.asked.as_deref(), Some("n-pre"));
-    assert_eq!(ticked.committed, None);
-    assert!(!ticked.failed, "a 404 is an answer, not a failed poll");
-    assert!(ticked.spinner_down);
-    assert_eq!(on_board(&course), "m-live", "back on the panel's game");
-    assert!(course.slate().locked());
-    assert_eq!(
-        course.due(),
-        Due::Later,
-        "nothing a second tick could do would change the panel"
-    );
+fn a_game_the_lists_still_name_and_the_backend_does_not_have_sends_the_board_back_each_time() {
+    for pinned in [false, true] {
+        let mut backend = Backend::new();
+        let mut course = under_way(&mut backend);
+        if pinned {
+            course.toggle_pin();
+        }
+        backend.gone.push("n-pre");
+        let (jumped, ticked) = turn_and_rest(&mut course, &mut backend, 2, 1_000);
+        assert_eq!(ticked.asked.as_deref(), Some("n-pre"));
+        assert_eq!(ticked.committed, None);
+        assert!(!ticked.failed, "a 404 is an answer, not a failed poll");
+        assert!(ticked.spinner_down);
+        assert_eq!(on_board(&course), "m-live", "back on the panel's game");
+        assert_eq!(course.slate().locked(), pinned, "as it was before");
+        assert_eq!(
+            course.due(),
+            Due::Later,
+            "nothing a second tick could do would change the panel"
+        );
 
-    // One early look at the lists. They still name the game, so it keeps its
-    // place in the walk, and the lists go back to their own clock.
-    let ticked = backend.tick(&mut course, jumped + POLL_MS);
-    assert_eq!(ticked.plan, Plan::Refresh);
-    assert_eq!(ticked.settled, Some(Settled::Stayed));
-    assert_eq!(ticked.committed.as_deref(), Some("m-live"));
-    assert_eq!(course.slate().games(), 4);
-    assert_eq!(
-        backend.tick(&mut course, jumped + 2 * POLL_MS).plan,
-        Plan::Poll
-    );
+        if !pinned {
+            // The panel's game has its dwell from when the list went, and then
+            // the rotation goes on.
+            let ticked = backend.tick(&mut course, jumped + POLL_MS);
+            assert_eq!(ticked.plan, Plan::Poll);
+            assert_eq!(ticked.committed.as_deref(), Some("m-live"));
+            backend.tick(&mut course, jumped + 2 * POLL_MS);
+            let ticked = backend.tick(&mut course, jumped + 3 * POLL_MS);
+            assert_eq!(ticked.plan, Plan::Rotate);
+            assert_eq!(ticked.committed.as_deref(), Some("n-live"));
+            continue;
+        }
 
-    // Stopped on again, it answers the same and the pin goes back the same
-    // way, for one more early look.
-    let (again, ticked) = turn_and_rest(&mut course, &mut backend, 2, jumped + 2 * POLL_MS + 1_000);
-    assert_eq!(ticked.asked.as_deref(), Some("n-pre"));
-    assert_eq!(on_board(&course), "m-live");
-    assert_eq!(
-        backend.tick(&mut course, again + POLL_MS).plan,
-        Plan::Refresh
-    );
-    assert_eq!(
-        backend.tick(&mut course, again + 2 * POLL_MS).plan,
-        Plan::Poll
-    );
+        // One early look at the lists. They still name the game, so it keeps its
+        // place in the walk, and the lists go back to their own clock.
+        let ticked = backend.tick(&mut course, jumped + POLL_MS);
+        assert_eq!(ticked.plan, Plan::Refresh);
+        assert_eq!(ticked.settled, Some(Settled::Stayed));
+        assert_eq!(ticked.committed.as_deref(), Some("m-live"));
+        assert_eq!(course.slate().games(), 4);
+        assert_eq!(
+            backend.tick(&mut course, jumped + 2 * POLL_MS).plan,
+            Plan::Poll
+        );
+
+        // Stopped on again, it answers the same and the pin goes back the same
+        // way, for one more early look.
+        let (again, ticked) =
+            turn_and_rest(&mut course, &mut backend, 2, jumped + 2 * POLL_MS + 1_000);
+        assert_eq!(ticked.asked.as_deref(), Some("n-pre"));
+        assert_eq!(on_board(&course), "m-live");
+        assert_eq!(
+            backend.tick(&mut course, again + POLL_MS).plan,
+            Plan::Refresh
+        );
+        assert_eq!(
+            backend.tick(&mut course, again + 2 * POLL_MS).plan,
+            Plan::Poll
+        );
+    }
 }
 
 // -- A pinned game that is absent ------------------------------------------
@@ -5340,66 +5359,86 @@ fn a_game_that_came_back_during_an_outage_is_still_pinned_after_it() {
 
 #[test]
 fn a_knob_turned_onto_a_game_that_proves_absent_goes_back_to_the_game_on_the_panel() {
-    let mut backend = Backend::new();
-    let mut course = under_way(&mut backend);
+    for pinned in [false, true] {
+        let mut backend = Backend::new();
+        let mut course = under_way(&mut backend);
 
-    // The backend has dropped n-pre since the lists were fetched; the board's
-    // copy of the day still names it, so the knob can stop on it.
-    backend.lists[1] = vec![(GameState::Live, "n-live")];
-    backend.gone.push("n-pre");
-    let (jumped, ticked) = turn_and_rest(&mut course, &mut backend, 2, 1_000);
-    assert_eq!(ticked.asked.as_deref(), Some("n-pre"));
-    assert_eq!(
-        ticked.committed, None,
-        "m-live is still what the panel shows"
-    );
-    assert!(ticked.spinner_down);
-
-    // The pin does not stay on a game the panel never showed. It is on the
-    // game the panel does show: every turn ends pinned, and this one ends
-    // pinned to the game it left.
-    assert_eq!(on_board(&course), "m-live");
-    assert!(course.slate().locked());
-    assert!(!course.slate().held());
-    assert_eq!(course.due(), Due::Later);
-
-    // The next poll is that game's, so its score is moving again, and it
-    // looks at the lists once, early, which takes the vanished game out of
-    // the walk.
-    let ticked = backend.tick(&mut course, jumped + POLL_MS);
-    assert_eq!(ticked.plan, Plan::Refresh);
-    assert_eq!(ticked.settled, Some(Settled::Stayed));
-    assert_eq!(ticked.asked.as_deref(), Some("m-live"));
-    assert_eq!(ticked.committed.as_deref(), Some("m-live"));
-    assert_eq!(course.slate().games(), 3);
-
-    // From here it is an ordinary pinned board for as long as anyone likes:
-    // its game on the panel at every poll, the lists on their five minutes,
-    // nothing held and so nothing that three hours could release.
-    let mut now = jumped + POLL_MS;
-    let mut passes = Vec::new();
-    while now < jumped + PIN_ABSENCE_MS + 2 * PINNED_LIST_REFRESH_MS {
-        now += POLL_MS;
-        let ticked = backend.tick(&mut course, now);
-        assert_eq!(ticked.asked.as_deref(), Some("m-live"), "at {now} ms");
-        assert_eq!(ticked.committed.as_deref(), Some("m-live"), "at {now} ms");
-        assert!(course.slate().locked());
-        assert!(!course.slate().held());
-        if ticked.plan.lists().is_some() {
-            passes.push(now);
+        if pinned {
+            course.toggle_pin();
         }
-    }
-    assert_eq!(passes[0], jumped + POLL_MS + PINNED_LIST_REFRESH_MS);
-    assert!(
-        passes
-            .windows(2)
-            .all(|pair| pair[1] - pair[0] == PINNED_LIST_REFRESH_MS),
-        "{passes:?}"
-    );
 
-    // The same two clicks now stop on the game after the one that vanished.
-    let (_, ticked) = turn_and_rest(&mut course, &mut backend, 2, now + 1_000);
-    assert_eq!(ticked.committed.as_deref(), Some("m-final"));
+        // The backend has dropped n-pre since the lists were fetched; the board's
+        // copy of the day still names it, so the knob can stop on it.
+        backend.lists[1] = vec![(GameState::Live, "n-live")];
+        backend.gone.push("n-pre");
+        let (jumped, ticked) = turn_and_rest(&mut course, &mut backend, 2, 1_000);
+        assert_eq!(ticked.asked.as_deref(), Some("n-pre"));
+        assert_eq!(
+            ticked.committed, None,
+            "m-live is still what the panel shows"
+        );
+        assert!(ticked.spinner_down);
+
+        // The board does not stay on a game the panel never showed. It is on the
+        // game the panel does show, pinned only if it was pinned before.
+        assert_eq!(on_board(&course), "m-live");
+        assert_eq!(course.slate().locked(), pinned);
+        assert!(!course.slate().held());
+        assert_eq!(course.due(), Due::Later);
+
+        if !pinned {
+            // The next polls are that game's, and the rotation's next step is
+            // what takes the vanished game out of the walk.
+            for polls in 1..=2 {
+                let ticked = backend.tick(&mut course, jumped + polls * POLL_MS);
+                assert_eq!(ticked.plan, Plan::Poll);
+                assert_eq!(ticked.committed.as_deref(), Some("m-live"));
+            }
+            let ticked = backend.tick(&mut course, jumped + 3 * POLL_MS);
+            assert_eq!(ticked.plan, Plan::Rotate);
+            assert_eq!(ticked.committed.as_deref(), Some("n-live"));
+            assert_eq!(course.slate().games(), 3);
+            continue;
+        }
+
+        // The next poll is that game's, so its score is moving again, and it
+        // looks at the lists once, early, which takes the vanished game out of
+        // the walk.
+        let ticked = backend.tick(&mut course, jumped + POLL_MS);
+        assert_eq!(ticked.plan, Plan::Refresh);
+        assert_eq!(ticked.settled, Some(Settled::Stayed));
+        assert_eq!(ticked.asked.as_deref(), Some("m-live"));
+        assert_eq!(ticked.committed.as_deref(), Some("m-live"));
+        assert_eq!(course.slate().games(), 3);
+
+        // From here it is an ordinary pinned board for as long as anyone likes:
+        // its game on the panel at every poll, the lists on their five minutes,
+        // nothing held and so nothing that three hours could release.
+        let mut now = jumped + POLL_MS;
+        let mut passes = Vec::new();
+        while now < jumped + PIN_ABSENCE_MS + 2 * PINNED_LIST_REFRESH_MS {
+            now += POLL_MS;
+            let ticked = backend.tick(&mut course, now);
+            assert_eq!(ticked.asked.as_deref(), Some("m-live"), "at {now} ms");
+            assert_eq!(ticked.committed.as_deref(), Some("m-live"), "at {now} ms");
+            assert!(course.slate().locked());
+            assert!(!course.slate().held());
+            if ticked.plan.lists().is_some() {
+                passes.push(now);
+            }
+        }
+        assert_eq!(passes[0], jumped + POLL_MS + PINNED_LIST_REFRESH_MS);
+        assert!(
+            passes
+                .windows(2)
+                .all(|pair| pair[1] - pair[0] == PINNED_LIST_REFRESH_MS),
+            "{passes:?}"
+        );
+
+        // The same two clicks now stop on the game after the one that vanished.
+        let (_, ticked) = turn_and_rest(&mut course, &mut backend, 2, now + 1_000);
+        assert_eq!(ticked.committed.as_deref(), Some("m-final"));
+    }
 }
 
 #[test]
@@ -5544,7 +5583,7 @@ fn a_turn_from_a_held_game_onto_a_game_that_is_gone_goes_back_to_holding_it() {
     let mut backend = Backend::new();
     let (mut course, rained) = pinned_and_rained_off(&mut backend);
     let half_an_hour = 30 * 60 * 1_000;
-    let (now, _) = absent_until(
+    let (now, passes) = absent_until(
         &mut course,
         &mut backend,
         "n-live",
@@ -5552,6 +5591,7 @@ fn a_turn_from_a_held_game_onto_a_game_that_is_gone_goes_back_to_holding_it() {
         rained + half_an_hour,
     );
     assert!(course.slate().held());
+    let absent_since = passes[0];
 
     // One click back from a held game is the day's last game, and the
     // backend has dropped that one too.
@@ -5566,20 +5606,25 @@ fn a_turn_from_a_held_game_onto_a_game_that_is_gone_goes_back_to_holding_it() {
     assert!(course.slate().locked());
     assert!(course.slate().held());
 
-    // It is polled as it was before the turn, and the turn away cost it the
-    // count it had: its three hours run from the first look after it.
+    // It is polled as it was before the turn, and the turn away cost it
+    // nothing: its three hours run from when it was first found absent, and
+    // the first pass over the lists after them lets it go.
     backend.lists[0] = vec![(GameState::Live, "m-live")];
-    let found_absent = jumped + POLL_MS;
+    let early_look = jumped + POLL_MS;
+    let hours_up = absent_since + PIN_ABSENCE_MS;
+    let released = early_look
+        + (hours_up - early_look).div_ceil(PINNED_LIST_REFRESH_MS) * PINNED_LIST_REFRESH_MS;
     let (now, passes) = absent_until(
         &mut course,
         &mut backend,
         "n-live",
         jumped,
-        found_absent + PIN_ABSENCE_MS - POLL_MS,
+        released - POLL_MS,
     );
-    assert_eq!(passes[0], found_absent, "the one early look");
+    assert_eq!(passes[0], early_look, "the one early look");
     assert!(course.slate().held());
     let ticked = backend.tick(&mut course, now + POLL_MS);
+    assert_eq!(now + POLL_MS, released);
     assert_eq!(ticked.settled, Some(Settled::Released));
 }
 

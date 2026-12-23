@@ -118,6 +118,9 @@ struct Board {
     /// which is how the board was before.
     saving: bool,
     leagues: Vec<Vec<Fixture>>,
+    /// How much older than a list a detail is: the backend's machines can
+    /// disagree.
+    details_behind: u64,
     /// While requests go unanswered.
     down: (u64, u64),
     /// Leagues whose lists fail and nothing else does.
@@ -149,6 +152,7 @@ impl Board {
             clock_set: true,
             saving: true,
             leagues,
+            details_behind: 0,
             down: (NEVER, NEVER),
             dead: Vec::new(),
             inputs: VecDeque::new(),
@@ -360,6 +364,7 @@ impl Board {
             }
         };
         let as_of = self.request(Asked::Detail(id.clone()))?;
+        let as_of = as_of.saturating_sub(self.details_behind);
         let fixture = self
             .leagues
             .iter()
@@ -397,8 +402,9 @@ impl Board {
         };
         self.store
             .commit_pregame(&card, Logos::default(), self.now, clock);
-        self.course.committed(source, &id);
-        self.cards.push((self.now, id, fixture.state(as_of)));
+        let state = fixture.state(as_of);
+        self.course.committed(source, &id, state);
+        self.cards.push((self.now, id, state));
         Some(())
     }
 
@@ -745,6 +751,29 @@ fn a_game_that_ends_on_the_panel_is_fetched_once_more_after_its_list_says_so() {
 }
 
 #[test]
+fn a_card_still_in_play_after_its_list_says_final_is_polled_until_it_is_over() {
+    // The end at every second of the lists' five minutes, so that some pass
+    // falls between the list's word and the detail's.
+    for second in 0..PINNED_LIST_REFRESH_MS / 1_000 {
+        let ends = 20 * MINUTE + second * 1_000;
+        let mut board = Board::new(vec![vec![fixture("a", 0, ends), over("b")]]);
+        board.details_behind = 5_000;
+        board.pin_at(1_000);
+        board.run(ends + 30 * MINUTE);
+        let (shown, ..) = board
+            .cards
+            .iter()
+            .find(|(_, _, state)| *state == Final)
+            .unwrap();
+        let turned_final = ends + BACKEND_CACHE_MS + board.details_behind;
+        assert!(*shown <= turned_final + POLL_MS, "{second}: {shown}");
+        // And then it settles.
+        let settled = turned_final + PINNED_LIST_REFRESH_MS + POLL_MS;
+        assert!(board.detail_times(settled).len() <= 6, "{second}");
+    }
+}
+
+#[test]
 fn a_card_fetched_before_the_list_said_final_does_not_stay_up_for_five_minutes() {
     // The same calls without the loop: the list has the end first.
     let mut course = Course::new();
@@ -763,7 +792,7 @@ fn a_card_fetched_before_the_list_said_final_does_not_stay_up_for_five_minutes()
         let asked = matches!(course.target(), Target::Game(_));
         if asked {
             course.answered(0, "a", Answer::Found);
-            course.committed(0, "a");
+            course.committed(0, "a", state);
         }
         course.finish();
         course.poll_worked();
@@ -1022,7 +1051,7 @@ fn a_pass_with_no_league_due_does_not_release_a_pin() {
         (plan, asked, settled)
     };
     tick(&mut course, true, 0);
-    course.committed(0, "a");
+    course.committed(0, "a", Final);
     assert!(course.toggle_pin());
     let gone = PINNED_LIST_REFRESH_MS;
     assert_eq!(

@@ -60,11 +60,33 @@ pub async fn time(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Jso
     let now = Utc::now();
     let timestamp = now.timestamp();
     let utc_offset = resolve_utc_offset(&state, &headers, &now);
+    log_answer(&headers, utc_offset);
 
     Json(TimeResponse {
         timestamp,
         utc_offset,
     })
+}
+
+/// The unit's own name for itself, for the log.
+fn device_id(headers: &HeaderMap) -> &str {
+    headers
+        .get("x-device-id")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("-")
+}
+
+/// Log which offset a unit was given: a unit that shows start times in the
+/// wrong timezone is found here.
+///
+/// Never the address the offset was looked up from, nor the place found for
+/// it. The device ID is enough to tell the units apart.
+fn log_answer(headers: &HeaderMap, utc_offset: Option<i32>) {
+    tracing::info!(
+        device_id = device_id(headers),
+        utc_offset = utc_offset.map_or_else(|| "-".to_string(), |offset| offset.to_string()),
+        "time served"
+    );
 }
 
 /// Attempt to resolve the UTC offset for the client.
@@ -84,7 +106,7 @@ fn resolve_utc_offset(
     let city: maxminddb::geoip2::City = reader
         .lookup(ip)
         .map_err(|e| {
-            tracing::warn!(ip = %ip, error = %e, "GeoIP lookup failed");
+            tracing::warn!(device_id = device_id(headers), error = %e, "GeoIP lookup failed");
             e
         })
         .ok()?;
@@ -101,4 +123,100 @@ fn resolve_utc_offset(
     let offset_seconds = now.with_timezone(&tz).offset().fix().local_minus_utc();
 
     Some(offset_seconds)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{self, Write};
+    use std::sync::{Arc, Mutex};
+
+    use axum::http::{HeaderMap, StatusCode};
+    use tracing::subscriber::DefaultGuard;
+
+    use super::log_answer;
+    use crate::fw_update::FwImages;
+    use crate::hardware::Table;
+    use crate::testing;
+
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Log {
+        /// What this thread logs until the guard is dropped.
+        fn capture() -> (Log, DefaultGuard) {
+            let log = Log::default();
+            let writer = log.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .json()
+                .with_writer(move || writer.clone())
+                .finish();
+            (log, tracing::subscriber::set_default(subscriber))
+        }
+
+        fn lines(&self) -> Vec<serde_json::Value> {
+            serde_json::Deserializer::from_slice(&self.0.lock().unwrap())
+                .into_iter()
+                .map(Result::unwrap)
+                .collect()
+        }
+    }
+
+    const DEVICE: &str = "00000000000000aa";
+
+    #[tokio::test]
+    async fn an_answer_with_no_offset_is_one_line_with_the_unit_and_no_address() {
+        for (device, logged) in [(Some(DEVICE), DEVICE), (None, "-")] {
+            let mut headers = vec![("Fly-Client-IP", "203.0.113.7")];
+            headers.extend(device.map(|id| ("X-Device-Id", id)));
+            let (table, _) = Table::read("{}");
+            let state = testing::state(table, FwImages::default());
+
+            let (log, guard) = Log::capture();
+            let reply = testing::get(state, "/time", &headers).await;
+            drop(guard);
+
+            assert_eq!(reply.status, StatusCode::OK);
+            let body: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
+            assert!(body["utc_offset"].is_null());
+            let lines = log.lines();
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert_eq!(lines[0]["level"], "INFO");
+            assert_eq!(
+                lines[0]["fields"],
+                serde_json::json!({
+                    "message": "time served",
+                    "device_id": logged,
+                    "utc_offset": "-",
+                })
+            );
+            assert!(!lines[0].to_string().contains("203.0.113.7"));
+        }
+    }
+
+    #[test]
+    fn an_offset_is_logged_in_seconds() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-device-id", DEVICE.parse().unwrap());
+        let (log, guard) = Log::capture();
+        log_answer(&headers, Some(-18_000));
+        drop(guard);
+        assert_eq!(
+            log.lines()[0]["fields"],
+            serde_json::json!({
+                "message": "time served",
+                "device_id": DEVICE,
+                "utc_offset": "-18000",
+            })
+        );
+    }
 }

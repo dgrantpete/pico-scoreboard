@@ -319,7 +319,7 @@ fn on_the_panel(league: &League, body: &[u8], clock: LocalClock) -> (usize, Vec<
     course.listed(plan, true, 0).unwrap();
     let first = course.slate().current().unwrap();
     let (source, id) = (first.source, first.id.to_string());
-    course.committed(source, &id);
+    course.committed(source, &id, wire::GameState::Live);
 
     let mut lines: Vec<Option<Line>> = Vec::new();
     let mut now_ms = 1_000;

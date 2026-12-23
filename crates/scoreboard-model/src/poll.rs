@@ -34,7 +34,7 @@
 //! plus [`RESPONSE_BYTES`] and its split, which is a decision about the *wire*
 //! and belongs next to the code that reads it.
 
-use scoreboard_wire::DecodeError;
+use scoreboard_wire::{DecodeError, GameState};
 
 use crate::browse::{
     self, Browse, IDLE_LIST_MS, IDLE_MIN_ROTATION_MS, Idle, LIST_PATIENCE_MS, Rest,
@@ -1614,7 +1614,14 @@ pub struct Course {
     /// Since when the pinned game has been absent: in no list, and its detail
     /// not found. `None` while the board is on a game that is there. The pin
     /// is released when this is [`PIN_ABSENCE_MS`] old.
+    ///
+    /// While a jump is out this is still the absence of the game it left,
+    /// which the board goes back to if the jump comes to nothing.
     absent_since: Option<Millis>,
+    /// Whether the board was pinned before the jump that is out: one made
+    /// from the list, whose game has not been committed yet. `None` when none
+    /// is out. It outlives a list that something else took down.
+    pinned_before_jump: Option<bool>,
     /// What the tick in flight amounts to if nothing in it fails, as its
     /// [`Target`] has it.
     tick: Tick,
@@ -1631,8 +1638,9 @@ pub struct Course {
     /// not be.
     in_doubt: bool,
     /// When the card in [`Course::shown`] was asked for, if its game was
-    /// settled by then. A card fetched before its game was over is not the
-    /// game's last.
+    /// settled by then and the card does not show it in play. A card fetched
+    /// before its game was over is not the game's last, and neither is one
+    /// from a backend machine that had yet to hear of the end.
     settled_card_ms: Option<Millis>,
     /// What the wall clock, in unix seconds, is ahead of the uptime by.
     /// `None` until it has been set.
@@ -1667,6 +1675,7 @@ impl Course {
             pacer: Pacer::new(),
             shown: None,
             absent_since: None,
+            pinned_before_jump: None,
             tick: Tick::Polled,
             tick_ms: 0,
             asked_for: false,
@@ -1697,6 +1706,7 @@ impl Course {
     /// Install the configured leagues and start over on them, as the first
     /// tick after boot does. See [`Slate::set_sources`] for what is dropped.
     pub fn set_sources(&mut self, sources: &[LeagueId]) {
+        self.undo_jump();
         // First: its places are places in the slate that is about to go.
         self.browse = Browse::Closed;
         self.turns.forget();
@@ -1723,8 +1733,12 @@ impl Course {
     /// see [`Course::list_pressed`].
     pub fn skip(&mut self, kind: SkipKind) -> SkipVerdict {
         let verdict = self.skips.request(kind);
-        if verdict == SkipVerdict::Armed && self.list_open() {
-            self.close_list();
+        if verdict == SkipVerdict::Armed {
+            // The skip is instead of a jump that is still out.
+            self.undo_jump();
+            if self.list_open() {
+                self.close_list();
+            }
         }
         verdict
     }
@@ -1749,12 +1763,13 @@ impl Course {
         }
         let origin = match self.browse {
             Browse::Closed => {
+                self.undo_jump();
                 self.return_to_panel();
                 self.slate.position()
             }
             Browse::Hand { cursor, .. } => cursor,
             Browse::Loading { cursor, .. } => {
-                self.return_to_panel();
+                self.undo_jump();
                 cursor
             }
             Browse::Idle(idle) => {
@@ -1819,8 +1834,16 @@ impl Course {
 
     /// Pin the board to its game, or release it. Returns whether it is pinned
     /// now. For a press with the list closed ([`Course::list_pressed`]).
+    ///
+    /// With a jump still out under a list that has closed, it is also what
+    /// the board goes back to if the jump comes to nothing: the person has
+    /// said since.
     pub fn toggle_pin(&mut self) -> bool {
-        self.slate.toggle_lock()
+        let pinned = self.slate.toggle_lock();
+        if let Some(before) = &mut self.pinned_before_jump {
+            *before = pinned;
+        }
+        pinned
     }
 
     /// How soon the next tick is wanted.
@@ -1962,6 +1985,7 @@ impl Course {
 
     /// Go to a game in the list. Its fetch is owed from now.
     fn jump(&mut self, cursor: u8, pin: bool, now_ms: Millis) {
+        self.pinned_before_jump = Some(self.slate.locked());
         self.put_on(cursor, pin);
         self.browse = Browse::Loading {
             cursor,
@@ -1986,9 +2010,27 @@ impl Course {
         } else {
             self.slate.seat(source, &id);
         }
-        if !self.slate.held() {
+        if !self.slate.held() && self.pinned_before_jump.is_none() {
             // Off a game its pin was holding: that absence is no longer the
             // board's, and the next one starts its own count.
+            self.absent_since = None;
+        }
+    }
+
+    /// A jump that is out has come to nothing: it failed, its game is not
+    /// there, or a person did something else instead. The board goes back to
+    /// the game on the panel, pinned if it was pinned before and rotating if
+    /// it was not. A game it was holding is held again, and its absence has
+    /// lasted since it began.
+    fn undo_jump(&mut self) {
+        let Some(pinned) = self.pinned_before_jump.take() else {
+            return;
+        };
+        self.return_to_panel();
+        if self.slate.locked() != pinned {
+            self.slate.toggle_lock();
+        }
+        if !self.slate.held() {
             self.absent_since = None;
         }
     }
@@ -2039,7 +2081,7 @@ impl Course {
             self.pacer.dwell_again(now_ms);
         }
         let settled = self.close_list();
-        if self.slate.held() {
+        if self.slate.held() && self.pinned_before_jump.is_none() {
             self.absent_since.get_or_insert(now_ms);
         }
         settled
@@ -2392,7 +2434,9 @@ impl Course {
 
         // Read from where the board has ended up, not from what settling
         // said: a skip can have just stepped it off the game it was holding.
-        if self.slate.held() {
+        // While a jump is out the count is not of the game the board is on.
+        let jumping = self.pinned_before_jump.is_some();
+        if !jumping && self.slate.held() {
             let since = *self.absent_since.get_or_insert(now_ms);
             let looked = fetched && self.slate.current().is_some_and(|game| asked(game.source));
             if looked && !self.list_open() && now_ms.saturating_sub(since) >= PIN_ABSENCE_MS {
@@ -2401,7 +2445,7 @@ impl Course {
                 self.pacer.moved(now_ms);
                 settled = Settled::Released;
             }
-        } else {
+        } else if !jumping {
             self.absent_since = None;
         }
         Some(settled)
@@ -2457,7 +2501,8 @@ impl Course {
     /// that has stopped, with no sign that it has, for as long as the pin
     /// held. So the pin goes back to the game on the panel, which is polled
     /// again from the next tick, and what a pin holds through an absence is
-    /// only ever a game whose last screen is the one that is up.
+    /// only ever a game whose last screen is the one that is up. A pin that
+    /// only the jump to that game had set goes altogether.
     ///
     /// A game that is found is there, whatever the lists say, so a found
     /// detail ends an absence as surely as a list naming the game does.
@@ -2474,11 +2519,14 @@ impl Course {
         match answer {
             Answer::Found => {
                 self.pacer.game_found();
-                self.absent_since = None;
+                if self.pinned_before_jump.is_none() {
+                    self.absent_since = None;
+                }
                 Verdict::Keep
             }
             Answer::Gone => {
                 self.pacer.game_gone();
+                self.undo_jump();
                 if self.slate.locked() {
                     // Nothing changes when the game that is gone is the one
                     // on the panel: the pin is on it already. Refused only by
@@ -2501,15 +2549,21 @@ impl Course {
     /// This game is on the panel now, or under the list. It came from the
     /// slate, so its id is one the slate can keep.
     ///
+    /// `state` is the committed detail's own, which can be older than the
+    /// list's: two machines of the backend can disagree for a while. A card
+    /// that shows its game in play is not settled, whatever the list says.
+    ///
     /// The game that was chosen from the list takes the list down. So this
     /// comes before the publish, with [`Course::show_list`] between them, and
     /// the game replaces the list in one frame.
-    pub fn committed(&mut self, source: u8, id: &str) {
+    pub fn committed(&mut self, source: u8, id: &str, state: GameState) {
         self.shown = listed_id(id).map(|id| (source, id));
-        self.settled_card_ms = self
-            .slate
-            .settled(self.epoch_s(self.tick_ms))
-            .then_some(self.tick_ms);
+        let settled = state != GameState::Live && self.slate.settled(self.epoch_s(self.tick_ms));
+        self.settled_card_ms = settled.then_some(self.tick_ms);
+        if self.pinned_before_jump.take().is_some() {
+            // The jump is made. The absence was of the game it left.
+            self.absent_since = None;
+        }
         self.card_up = true;
         self.idle_gave_up = false;
         self.answer_idle_list();
@@ -2538,21 +2592,23 @@ impl Course {
     /// up waiting for it, the game could not be had: its request failed, or it
     /// is not there. The list is the person's again, with the frame where it
     /// was and the board back on the card beneath, and nothing asks again
-    /// until they do. It goes away by itself after [`LIST_PATIENCE_MS`].
+    /// until they do. It goes away by itself after [`LIST_PATIENCE_MS`]. If
+    /// something else has taken the list down meanwhile, the board goes back
+    /// all the same.
     pub fn finish(&mut self) -> Finished {
         // Both are asked, never one or the other: each has an in-flight mark
         // to clear.
         let skipped = self.skips.finish();
         let jumped = self.turns.finish();
-        if let Browse::Loading { cursor, scroll, .. } = self.browse
-            && !self.turns.pending()
-        {
-            self.return_to_panel();
-            self.browse = Browse::Hand {
-                cursor,
-                scroll,
-                rest: Rest::Halted { since: None },
-            };
+        if !self.turns.pending() {
+            self.undo_jump();
+            if let Browse::Loading { cursor, scroll, .. } = self.browse {
+                self.browse = Browse::Hand {
+                    cursor,
+                    scroll,
+                    rest: Rest::Halted { since: None },
+                };
+            }
         }
         Finished {
             spinner_down: skipped || jumped,

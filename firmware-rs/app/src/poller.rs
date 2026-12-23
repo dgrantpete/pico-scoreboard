@@ -1113,7 +1113,9 @@ impl Poller {
         );
         // Before the publish, which takes down the list this game was chosen
         // from: the one frame shows the game in its place.
-        board.course.committed(source, game_id.as_str());
+        board
+            .course
+            .committed(source, game_id.as_str(), detail.state());
         board.publish();
         // After the publish: these two slots are now the ones core 1 draws
         // from, and must not be evicted until a later commit replaces them.

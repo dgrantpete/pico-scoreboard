@@ -204,7 +204,7 @@ impl Board {
                 && self.course.on(source, &id)
             {
                 self.store.set_mode(Mode::Pregame);
-                self.course.committed(source, &id);
+                self.course.committed(source, &id, GameState::Pregame);
             }
         }
         self.course.finish();

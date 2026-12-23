@@ -387,7 +387,7 @@ fn a_day_without_a_single_row_polls_and_has_no_list_to_open() {
         .unwrap();
     course.listed(plan, true, 0).unwrap();
     assert_eq!(course.slate().current().unwrap().id, "401000002");
-    course.committed(0, "401000002");
+    course.committed(0, "401000002", Live);
     assert_eq!(course.turn(1, 1_000), Turned::Nowhere);
     assert!(!course.list_open());
     assert!(!course.slate().locked());
