@@ -33,12 +33,31 @@
 //! game to poll, and still the game a knob turns away from. How long a pin
 //! may hold a game nothing lists is a question of time, and the slate has no
 //! clock: whoever does asks [`Slate::held`] and calls [`Slate::release`].
+//!
+//! # Rows
+//!
+//! A version-3 list says of each game what one line of an on-screen list shows
+//! ([`SlateRow`]). The rows live in a pool smaller than the slate
+//! ([`MAX_ROWS`]), so an entry names its row by slot, and on a day with more
+//! games than that the finished ones go without first. A game without a row is
+//! a game like any other everywhere else: it rotates, pins and polls.
+//!
+//! # An order that holds still
+//!
+//! While a list is on the panel its lines must not move under the hand that is
+//! walking them, and its scores must go on changing. [`Slate::freeze`] is that:
+//! refreshes still land, each game's news in the place the game already has,
+//! and every arrival, departure and change of order waits for
+//! [`Slate::thaw`]. It works because a refresh overwrites entries rather than
+//! replacing them, and so needs no second copy of the order.
 
 use scoreboard_wire::GameState;
+use scoreboard_wire::games::{Game, InningArrow, MAX_STATUS_BYTES, Row};
 
+use crate::color::Rgb888;
 use crate::feed::{LeagueId, ListSink};
-use crate::snapshot::GAME_ID;
-use crate::text::{Text, set_folded};
+use crate::snapshot::ABBR;
+use crate::text::{Text, set_plain};
 
 /// Leagues that can be configured at once: exactly the registered leagues
 /// ([`crate::feed::LEAGUES`] — MLB, NBA, NHL, two football, four soccer), so
@@ -65,11 +84,164 @@ const _: () = assert!(MAX_SOURCES <= u16::BITS as usize);
 /// leagues already listed.
 pub const MAX_SLATE: usize = 160;
 
+/// The longest game id the slate keeps, in bytes.
+///
+/// Ids are at most nine digits in every corpus
+/// ([`crate::poll::MAX_GAME_ID_BYTES`]), and a byte here is [`MAX_SLATE`]
+/// bytes of RAM. A longer id is refused and never cut to fit: a cut id asks
+/// the backend for another game, or for none.
+pub const LISTED_ID: usize = 10;
+
+const _: () = assert!(crate::poll::MAX_GAME_ID_BYTES <= LISTED_ID);
+
+/// A game id as the slate keeps it.
+pub type ListedId = Text<LISTED_ID>;
+
+/// `id` as the slate keeps it, or `None` if it is longer than any the slate
+/// takes.
+pub fn listed_id(id: &str) -> Option<ListedId> {
+    ListedId::try_from(id).ok()
+}
+
+/// Rows held across every league, at 44 bytes each. The games in play and
+/// still to start fit on any day the corpus suggests; the finished ones go
+/// without first ([`SourceUpdate`]).
+pub const MAX_ROWS: usize = 64;
+
+/// The status's text bound: [`MAX_STATUS_BYTES`] rounded up to the even size
+/// the text's `u16` length pads it to anyway.
+pub const ROW_STATUS: usize = 6;
+
+const _: () = assert!(MAX_STATUS_BYTES <= ROW_STATUS);
+
+const STOPPED: u8 = 0x01;
+const ARROW_UP: u8 = 0x02;
+const ARROW_DOWN: u8 = 0x04;
+const CALLED_OFF: u8 = 0x08;
+
+/// What one line of the on-screen list shows of a game.
+///
+/// The texts are as the wire sent them, not folded for the panel's fonts: the
+/// abbreviations also name the crests to fetch ([`crate::prefetch`]). Whoever
+/// draws them folds them, as every other view does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlateRow {
+    pub away: Text<ABBR>,
+    pub home: Text<ABBR>,
+    /// The period or the result, ready to draw.
+    pub status: Text<ROW_STATUS>,
+    /// Unix epoch seconds, UTC; 0 is unknown.
+    pub start: u32,
+    /// Away, then home.
+    pub scores: [u16; 2],
+    /// Away, then home, as red, green and blue: three bytes each, where
+    /// [`Rgb888`] takes four.
+    colors: [[u8; 3]; 2],
+    flags: u8,
+}
+
+impl SlateRow {
+    /// Play is stopped: halftime, or the end of a period.
+    pub fn stopped(&self) -> bool {
+        self.flags & STOPPED != 0
+    }
+
+    /// Which half of a baseball inning is being played.
+    pub fn arrow(&self) -> Option<InningArrow> {
+        if self.flags & ARROW_UP != 0 {
+            Some(InningArrow::Up)
+        } else if self.flags & ARROW_DOWN != 0 {
+            Some(InningArrow::Down)
+        } else {
+            None
+        }
+    }
+
+    /// Postponed or cancelled.
+    pub fn called_off(&self) -> bool {
+        self.flags & CALLED_OFF != 0
+    }
+
+    /// The teams' display colours, away then home, already lifted to where
+    /// the panel can show them.
+    pub fn colors(&self) -> [Rgb888; 2] {
+        self.colors
+            .map(|[red, green, blue]| Rgb888::new(red, green, blue))
+    }
+
+    fn new(game: &Game<'_>, row: &Row<'_>) -> SlateRow {
+        let mut flags = match game.arrow {
+            None => 0,
+            Some(InningArrow::Up) => ARROW_UP,
+            Some(InningArrow::Down) => ARROW_DOWN,
+        };
+        if game.stopped {
+            flags |= STOPPED;
+        }
+        if game.called_off {
+            flags |= CALLED_OFF;
+        }
+        let mut kept = SlateRow {
+            away: Text::new(),
+            home: Text::new(),
+            status: Text::new(),
+            start: row.start,
+            scores: [row.away.score, row.home.score],
+            colors: [row.away.colors, row.home.colors].map(|colors| {
+                let color = Rgb888::from(colors);
+                [color.red(), color.green(), color.blue()]
+            }),
+            flags,
+        };
+        set_plain(&mut kept.away, row.away.abbreviation);
+        set_plain(&mut kept.home, row.home.abbreviation);
+        set_plain(&mut kept.status, row.status);
+        kept
+    }
+}
+
+/// [`SlateEntry::row`] of a game whose list gave it no row.
+const NO_ROW: u8 = u8::MAX;
+
+/// [`SlateEntry::row`] of a game whose list gave it a row the pool had no slot
+/// for, or whose slot another game took. Told apart from [`NO_ROW`] because
+/// this one can be had by asking again ([`Slate::short_of_rows`]).
+const LEFT_OUT: u8 = NO_ROW - 1;
+
+const _: () = assert!(MAX_ROWS <= LEFT_OUT as usize);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SlateEntry {
     source: u8,
     state: GameState,
-    id: Text<GAME_ID>,
+    /// The slot of this game's row in [`Slate::rows`], or [`NO_ROW`] or
+    /// [`LEFT_OUT`]. No two entries name one slot.
+    row: u8,
+    /// Its league's newest list names it. False only during that league's
+    /// update, for a game the update has not reached, and on a frozen slate,
+    /// for a game that has left the day and keeps its place until the thaw.
+    listed: bool,
+    id: ListedId,
+}
+
+// A byte more here is `MAX_SLATE` bytes of RAM.
+const _: () = assert!(core::mem::size_of::<SlateEntry>() == 16);
+
+impl SlateEntry {
+    /// What this entry's claim to a row is worth.
+    fn claim(&self) -> u8 {
+        if self.listed { claim(self.state) } else { 0 }
+    }
+}
+
+/// What a listed game's claim to a row is worth: games in play, then games to
+/// start, then finished ones.
+fn claim(state: GameState) -> u8 {
+    match state {
+        GameState::Live => 3,
+        GameState::Pregame => 2,
+        GameState::Final => 1,
+    }
 }
 
 /// One rotation entry, as [`Slate::at`] hands it out.
@@ -82,6 +254,10 @@ pub struct Entry<'a> {
     pub source: u8,
     pub league: &'a LeagueId,
     pub id: &'a str,
+    /// What the on-screen list shows of it. `None` when its league's list
+    /// sent no row, when the pool had no slot for it, and for a game only a
+    /// pin is holding.
+    pub row: Option<&'a SlateRow>,
 }
 
 /// What [`Slate::rebuild`] did with the board.
@@ -112,9 +288,13 @@ const _: () = assert!(MAX_SLATE < HELD as usize);
 #[derive(Debug, Clone)]
 pub struct Slate {
     sources: heapless::Vec<LeagueId, MAX_SOURCES, u8>,
-    /// Grouped by source only as an artifact of insertion; the order below is
-    /// what imposes the configured one, so removals never have to shift.
+    /// Every listed game, those of one source in its feed's order. The sources
+    /// are mixed in no particular way; the order below is what imposes the
+    /// configured one.
     entries: heapless::Vec<SlateEntry, MAX_SLATE, u8>,
+    /// The rows, in no order and with no gaps: each one belongs to the entry
+    /// that names its slot.
+    rows: heapless::Vec<SlateRow, MAX_ROWS, u8>,
     /// Indices into `entries`: every listed game, in play first, then still to
     /// start, then finished — and after them [`HELD`], when a pin is holding a
     /// game that none of them is. Never left pointing at entries that have
@@ -131,10 +311,13 @@ pub struct Slate {
     /// `order` ends in [`HELD`] and `index` is on it: the board leaving the
     /// game, by whatever road, ends the hold.
     held: bool,
+    /// A list is on the panel and the order must hold still:
+    /// [`Slate::freeze`].
+    frozen: bool,
     /// The `(source, game id)` on screen, cached so a slate rebuild can put
     /// the index back on it even though the entries themselves moved. All
     /// there is of a held game.
-    current: Option<(u8, Text<GAME_ID>)>,
+    current: Option<(u8, ListedId)>,
 }
 
 impl Default for Slate {
@@ -148,11 +331,13 @@ impl Slate {
         Self {
             sources: heapless::Vec::new(),
             entries: heapless::Vec::new(),
+            rows: heapless::Vec::new(),
             order: heapless::Vec::new(),
             rotating: 0,
             index: 0,
             locked: false,
             held: false,
+            frozen: false,
             current: None,
         }
     }
@@ -171,10 +356,12 @@ impl Slate {
             let _ = self.sources.push(source.clone());
         }
         self.entries.clear();
+        self.rows.clear();
         self.order.clear();
         self.rotating = 0;
         self.index = 0;
         self.held = false;
+        self.frozen = false;
         self.current = None;
     }
 
@@ -186,10 +373,11 @@ impl Slate {
     /// the same on the host and on `thumbv8m` (see [`crate::text::Text`]).
     pub const SIZE: usize = core::mem::size_of::<Self>();
 
-    /// Replace one source's games: drop what it had, then take what
-    /// [`crate::WireFeed::list`] decodes into the returned sink. What is on
-    /// screen is only settled against the result at the next
-    /// [`Slate::rebuild`].
+    /// Bring one source's games up to date with what
+    /// [`crate::WireFeed::list`] decodes into the returned sink: a game the
+    /// slate has is overwritten, a new one is added, and one the list does not
+    /// name goes when the sink is dropped. What is on screen is only settled
+    /// against the result at the next [`Slate::rebuild`].
     ///
     /// A source that fails to refresh simply never calls this, so it keeps its
     /// cached slate: a dead league feed must not blank the others. A payload
@@ -197,11 +385,51 @@ impl Slate {
     /// the next refresh — the transport failures that dominate in practice
     /// never get this far.
     pub fn update_source(&mut self, source: u8) -> SourceUpdate<'_> {
-        self.entries.retain(|entry| entry.source != source);
+        for entry in self.entries.iter_mut() {
+            if entry.source == source {
+                entry.listed = false;
+            }
+        }
         SourceUpdate {
             slate: self,
             source,
+            refused: 0,
         }
+    }
+
+    /// Whether this source has a game that was sent a row the slate did not
+    /// keep, and there is a place for one now.
+    ///
+    /// The row will not come by itself. The backend answers a list that has
+    /// not changed with a 304 and no body, and what it compares is what it
+    /// sent, not what was kept. Whoever fetches the lists has to ask for this
+    /// one unconditionally.
+    pub fn short_of_rows(&self, source: u8) -> bool {
+        self.entries.iter().any(|entry| {
+            entry.source == source
+                && entry.row == LEFT_OUT
+                && (!self.rows.is_full() || self.weakest_row(entry.claim()).is_some())
+        })
+    }
+
+    /// Hold the order still from here to [`Slate::thaw`], for a list that is
+    /// going up on the panel. Every place keeps its game: a refresh changes
+    /// what a game's row says and nothing about where it is, a game that
+    /// leaves the day stays where it was, and a new one is not shown yet.
+    ///
+    /// A rowless game can gain a row meanwhile if a slot is free, but no game
+    /// loses its row to another. The one way to lose it is a list that names
+    /// the game and sends no row.
+    pub fn freeze(&mut self) {
+        self.frozen = true;
+    }
+
+    /// The list has left the panel: let everything that waited happen, and
+    /// settle the board against it as [`Slate::rebuild`] does.
+    pub fn thaw(&mut self) -> Settled {
+        self.frozen = false;
+        self.drop_unlisted();
+        self.rebuild()
     }
 
     /// Settle the board against the lists as they now stand. Call once per
@@ -222,7 +450,18 @@ impl Slate {
     /// would not come back when the game did. A pin with no game under it —
     /// set on an empty board, or carried across a change of leagues — has
     /// nothing to hold and stays as it is.
+    ///
+    /// A frozen slate has nothing to settle: the board's game has the place it
+    /// had, whether or not a list still names it. The verdict on it is
+    /// [`Slate::thaw`]'s.
     pub fn rebuild(&mut self) -> Settled {
+        if self.frozen {
+            return if self.held {
+                Settled::Absent
+            } else {
+                Settled::Stayed
+            };
+        }
         let listed = self.reindex() && !self.held;
         let pinned_to_a_game = self.locked && self.current.is_some();
         let settled = if listed {
@@ -294,6 +533,69 @@ impl Slate {
             .and_then(|(source, id)| self.position_of(*source, id));
         self.index = found.unwrap_or(0);
         found.is_some()
+    }
+
+    /// Drop the games their lists no longer name, and their rows.
+    fn drop_unlisted(&mut self) {
+        for position in 0..self.entries.len() {
+            if !self.entries[position].listed {
+                self.set_rowless(position, NO_ROW);
+            }
+        }
+        self.entries.retain(|entry| entry.listed);
+    }
+
+    /// Take the entry's row away, if it has one, and note why it has none:
+    /// [`NO_ROW`] or [`LEFT_OUT`].
+    fn set_rowless(&mut self, position: usize, why: u8) {
+        let slot = core::mem::replace(&mut self.entries[position].row, why);
+        if usize::from(slot) >= self.rows.len() {
+            return;
+        }
+        // The last row moves into the gap, so its entry has to follow it.
+        let last = (self.rows.len() - 1) as u8;
+        self.rows.swap_remove(usize::from(slot));
+        if let Some(moved) = self.entries.iter_mut().find(|entry| entry.row == last) {
+            moved.row = slot;
+        }
+    }
+
+    /// Give the entry this row: in the slot it has, else in a free one, else
+    /// in that of the weakest game it outranks. Failing all three it is
+    /// [`LEFT_OUT`].
+    fn set_row(&mut self, position: usize, row: SlateRow) {
+        if let Some(held) = self.rows.get_mut(usize::from(self.entries[position].row)) {
+            *held = row;
+            return;
+        }
+        if self.rows.is_full()
+            && let Some(weakest) = self.weakest_row(self.entries[position].claim())
+        {
+            self.set_rowless(weakest, LEFT_OUT);
+        }
+        let slot = self.rows.len() as u8;
+        self.entries[position].row = match self.rows.push(row) {
+            Ok(()) => slot,
+            Err(_) => LEFT_OUT,
+        };
+    }
+
+    /// The game whose row would go first to a game with this claim, or `None`
+    /// if the claim outranks no row there is. The lowest claim goes first, and
+    /// among equals the one furthest down the order. On a frozen slate none
+    /// goes: the rows are on the panel.
+    fn weakest_row(&self, claim: u8) -> Option<usize> {
+        if self.frozen {
+            return None;
+        }
+        self.entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| usize::from(entry.row) < self.rows.len() && entry.claim() < claim)
+            .min_by_key(|(position, entry)| {
+                (entry.claim(), core::cmp::Reverse((entry.source, *position)))
+            })
+            .map(|(position, _)| position)
     }
 
     fn collect_order(&mut self) {
@@ -397,7 +699,16 @@ impl Slate {
             source,
             league: &self.sources[source as usize],
             id,
+            row: self.row_at(position),
         })
+    }
+
+    fn row_at(&self, position: u8) -> Option<&SlateRow> {
+        // A held game has no entry, and so no row.
+        let entry = self
+            .entries
+            .get(usize::from(*self.order.get(usize::from(position))?))?;
+        self.rows.get(usize::from(entry.row))
     }
 
     /// The game to poll now.
@@ -413,22 +724,14 @@ impl Slate {
             .is_some_and(|entry| entry.source == source && entry.id == id)
     }
 
-    /// Whether the merged slate still has this game — *anywhere*, not only in
-    /// the rotation, and a game a pin is holding counts.
-    ///
-    /// The distinction matters because one game starting drops every other
-    /// game out of the rotation without those games leaving the day. A
-    /// consumer that keys state to a game (the crest warmer's index) wants the
-    /// slate's answer, not the rotation's, or it discards and rebuilds that
-    /// state every time a game starts. A held game is the same case over a
-    /// longer wait: what is known about it is wanted again when it is back.
-    pub fn lists(&self, source: u8, id: &str) -> bool {
-        self.lists_for_itself(source, id)
-            || (self.held
-                && self
-                    .current
-                    .as_ref()
-                    .is_some_and(|(held_source, held_id)| *held_source == source && held_id == id))
+    /// Whether a row names this team as playing in this league today. Falls
+    /// short of the truth by the games without one.
+    pub fn names_team(&self, source: u8, abbreviation: &str) -> bool {
+        self.entries
+            .iter()
+            .filter(|entry| entry.source == source)
+            .filter_map(|entry| self.rows.get(usize::from(entry.row)))
+            .any(|row| row.away == abbreviation || row.home == abbreviation)
     }
 
     /// Whether a league's list names this game, pin or no pin.
@@ -505,7 +808,8 @@ impl Slate {
     /// game it was moved to turned out not to be there. The panel's game can
     /// itself be one that no list names: it was being held when the board
     /// left it, and its place went with the board. It is held again, in a
-    /// place of its own, and only a slate with no place to spare refuses.
+    /// place of its own. Refused by a slate with no place to spare, and for an
+    /// id no list could have put here ([`LISTED_ID`]).
     pub fn pin_to(&mut self, source: u8, id: &str) -> bool {
         if self.seat(source, id) {
             self.locked = true;
@@ -515,9 +819,10 @@ impl Slate {
         if !room || usize::from(source) >= self.sources.len() {
             return false;
         }
+        let Some(game) = listed_id(id) else {
+            return false;
+        };
         self.let_go();
-        let mut game = Text::new();
-        set_folded(&mut game, id);
         self.current = Some((source, game));
         self.locked = true;
         self.hold()
@@ -562,30 +867,110 @@ impl Slate {
 
 /// One source's list refresh in progress. Entries land as they decode.
 ///
-/// Dropping it puts the slate's order back in step with its entries. That is
-/// what lets the slate be read, and turned, between one source's refresh and
-/// the next: a refresh pass waits on the network between sources, a knob can
-/// move in that wait, and an order still indexing the entries this update
-/// replaced would send it to the wrong game or off the end of the list.
+/// **In place.** A game the slate already has keeps its entry and its row's
+/// slot. Unless the slate is frozen, it is also moved to where the list has it
+/// among its league's games, so that the league's order is its newest list's.
+/// A frozen slate adds new games at the end, and the first update after the
+/// thaw puts them where they belong.
+///
+/// Dropping it puts the slate's order back in step with its entries, and lets
+/// go of the games the list did not name. That is what lets the slate be read,
+/// and turned, between one source's refresh and the next: a refresh pass waits
+/// on the network between sources, a knob can move in that wait, and an order
+/// still indexing the entries this update moved would send it to the wrong
+/// game or off the end of the list. A frozen slate keeps both as they are, and
+/// may, because its entries never move.
 pub struct SourceUpdate<'a> {
     slate: &'a mut Slate,
     source: u8,
+    refused: u8,
+}
+
+impl SourceUpdate<'_> {
+    /// Games skipped so far because their id is longer than [`LISTED_ID`].
+    /// Nothing here can log, so the caller says so.
+    pub fn refused(&self) -> u8 {
+        self.refused
+    }
+
+    /// Where the slate has this game, or where it has just been added.
+    /// `None` if there is no room for it.
+    fn place(&mut self, state: GameState, id: ListedId) -> Option<usize> {
+        let source = self.source;
+        let slate = &mut *self.slate;
+        // The first of the league's games that this list has not named yet:
+        // the place of the next one it does.
+        let next = slate
+            .entries
+            .iter()
+            .position(|entry| entry.source == source && !entry.listed);
+        let known = slate
+            .entries
+            .iter()
+            .position(|entry| entry.source == source && entry.id == id);
+        let position = match known {
+            Some(position) => position,
+            None => {
+                if slate.entries.is_full() && !slate.frozen {
+                    // Room is made by the games this list has not named, of
+                    // which there may be as many as it has new ones. One that
+                    // it names further on is added again then.
+                    let spare = slate
+                        .entries
+                        .iter()
+                        .rposition(|entry| entry.source == source && !entry.listed)?;
+                    slate.set_rowless(spare, NO_ROW);
+                    slate.entries.remove(spare);
+                }
+                let added = SlateEntry {
+                    source,
+                    state,
+                    row: NO_ROW,
+                    listed: false,
+                    id,
+                };
+                slate.entries.push(added).ok()?;
+                slate.entries.len() - 1
+            }
+        };
+        match next {
+            // Moving the games between the two up by one keeps every other
+            // league's own order, which is all the order below reads.
+            Some(next) if !slate.frozen && next < position && !slate.entries[position].listed => {
+                slate.entries[next..=position].rotate_right(1);
+                Some(next)
+            }
+            _ => Some(position),
+        }
+    }
 }
 
 impl Drop for SourceUpdate<'_> {
     fn drop(&mut self) {
-        let _ = self.slate.reindex();
+        if !self.slate.frozen {
+            self.slate.drop_unlisted();
+            let _ = self.slate.reindex();
+        }
     }
 }
 
 impl ListSink for SourceUpdate<'_> {
-    fn entry(&mut self, state: GameState, id: &str) -> bool {
-        let mut entry = SlateEntry {
-            source: self.source,
-            state,
-            id: Text::new(),
+    fn entry(&mut self, game: Game<'_>) -> bool {
+        let Some(id) = listed_id(game.id) else {
+            self.refused = self.refused.saturating_add(1);
+            return true;
         };
-        set_folded(&mut entry.id, id);
-        self.slate.entries.push(entry).is_ok()
+        let Some(position) = self.place(game.state, id) else {
+            // A frozen slate still wants the news of the games it has.
+            return self.slate.frozen;
+        };
+        let entry = &mut self.slate.entries[position];
+        entry.state = game.state;
+        entry.listed = true;
+        match &game.row {
+            Some(row) => self.slate.set_row(position, SlateRow::new(&game, row)),
+            None => self.slate.set_rowless(position, NO_ROW),
+        }
+        true
     }
 }

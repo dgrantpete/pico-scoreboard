@@ -83,14 +83,6 @@ use crate::net::api_client::{ApiClient, url};
 /// see [`crate::poller`]'s warmer, which stops rather than thrash.
 pub const SLOTS: usize = 32;
 
-/// Games the warmer remembers the teams of — see
-/// [`scoreboard_model::prefetch`], which explains why it needs to remember any.
-///
-/// Two crests per game, so a pool of [`SLOTS`] can hold this many games and no
-/// more. Sizing the memory to the pool is what makes "the index is full" and
-/// "the pool is full" the same moment, and both of them mean *stop*.
-pub const WARM_GAMES: usize = SLOTS / 2;
-
 /// `{league key}/{abbreviation}` — `LeagueSource.logo_key`. League-namespaced
 /// because a soccer "POR" crest is not an MLB "POR".
 pub type CrestKey = heapless::String<{ LEAGUE_KEY + 1 + ABBR }>;

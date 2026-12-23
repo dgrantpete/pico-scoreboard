@@ -22,6 +22,7 @@ use scoreboard_model::poll::{
 };
 use scoreboard_model::{ListSink, Sport, Store};
 use scoreboard_wire::GameState;
+use scoreboard_wire::games::Game;
 
 /// The shipped rotation period and poll interval.
 const ROTATION_MS: u64 = 60_000;
@@ -31,6 +32,18 @@ const SETTINGS: Settings = Settings {
     leagues: 0b11,
     brightness: 100,
 };
+
+/// A game as a list without rows names it.
+fn rowless(state: GameState, id: &str) -> Game<'_> {
+    Game {
+        state,
+        id,
+        stopped: false,
+        arrow: None,
+        called_off: false,
+        row: None,
+    }
+}
 
 /// The poll loop's board, as far as a knob reaches into it, and a backend
 /// behind it that writes down what it was asked.
@@ -137,7 +150,7 @@ impl Board {
             for (source, games) in self.lists.iter().enumerate() {
                 let mut update = self.course.update_source(source as u8);
                 for (state, id) in games {
-                    update.entry(*state, id);
+                    update.entry(rowless(*state, id));
                 }
             }
             self.course

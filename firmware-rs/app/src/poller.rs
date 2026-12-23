@@ -159,14 +159,14 @@ use scoreboard_model::poll::{
     self, Answer, Course, Due, FailureTracker, Health, Lists, PollError, SkipKind, SkipVerdict,
     Target, Tick, Turned, Verdict, Wake,
 };
-use scoreboard_model::prefetch::{Step, WarmIndex};
-use scoreboard_model::slate::{MAX_SOURCES, Settled};
-use scoreboard_model::snapshot::{ABBR, GAME_ID, Millis};
+use scoreboard_model::prefetch::Warmer;
+use scoreboard_model::slate::{LISTED_ID, MAX_SOURCES, Settled};
+use scoreboard_model::snapshot::{GAME_ID, Millis};
 use scoreboard_model::store::Logos;
 use scoreboard_model::text::{Text, set_plain};
-use scoreboard_model::{LeagueId, Mode, Publisher, Sport, Store, WireFeed};
+use scoreboard_model::{LeagueId, Mode, Publisher, Store, WireFeed};
 
-use crate::logos::{CrestDirectory, WARM_GAMES, Warm};
+use crate::logos::{CrestDirectory, Warm};
 use crate::net::api_client::{ApiClient, Etag, ResponseBuffer, base_url, url};
 use crate::net::timesync;
 use crate::settings;
@@ -241,11 +241,9 @@ static KNOB: Signal<CriticalSectionRawMutex, i32> = Signal::new();
 /// the check, not the count.
 ///
 /// What the number actually decides is how fast a cold board converges, and it
-/// is set against that. A 15-game MLB slate is 15 probes and 30 crests; at six
-/// per 30 s window that is warm in four to six minutes from boot, which is
-/// inside the first sitting. At two it took three times as long — slower than
-/// the rotation warms the pool by simply visiting games, which made the warmer
-/// close to pointless on a board being watched.
+/// is set against that. A 15-game MLB slate is 30 crests; at six per 30 s
+/// window that is warm in two to three minutes from boot, which is inside the
+/// first sitting. At two it would take three times as long.
 ///
 /// Six rather than more is politeness to a backend that is ours and small:
 /// roughly 7 KB and a few seconds of a window that is otherwise idle. The
@@ -356,10 +354,9 @@ struct Poller {
     board: Board,
     client: ApiClient,
     crests: CrestDirectory,
-    /// Who is playing in each game the loop has heard of, so the warmer asks
-    /// the backend once per game rather than once per idle window. Filled by
-    /// every commit for free — see [`Poller::poll_current`].
-    warm: WarmIndex<WARM_GAMES>,
+    /// Which crest to fetch ahead of the rotation, and the ones that have
+    /// failed too often to go on asking for.
+    warm: Warmer,
     failures: FailureTracker,
     /// Per-source, parallel to the slate's sources. `None` until a list
     /// refresh has returned one.
@@ -429,7 +426,7 @@ pub async fn run(
         },
         client: ApiClient::new(stack),
         crests: CrestDirectory::new(),
-        warm: WarmIndex::new(),
+        warm: Warmer::new(),
         failures: FailureTracker::new(),
         etags: [const { None }; MAX_SOURCES],
         next_time_sync: Instant::now(),
@@ -479,8 +476,8 @@ pub async fn run(
                 FAILURE_STREAK.store(0, Ordering::Relaxed);
                 LAST_SUCCESS_S.store(Instant::now().as_secs() as u32, Ordering::Relaxed);
                 // Only after a tick that worked. Warming through an outage
-                // would spend every game's give-up count on the outage, and
-                // leave the whole slate marked unwarmable once it ended.
+                // would spend the crests' give-up counts on the outage, and
+                // leave them marked as not to be had once it ended.
                 poller.warm_crests(&cadence, deadline).await;
             }
             Err(error) => {
@@ -669,8 +666,9 @@ impl Poller {
         }
         self.board.course.set_sources(&sources);
         self.etags = [const { None }; MAX_SOURCES];
-        // Every record was keyed to a source index that no longer names the
-        // same league; the slate is empty now, so this drops them all.
+        // Every failure on record is keyed to a source index that no longer
+        // names the same league; the slate is empty now, so this drops them
+        // all.
         self.warm.prune(self.board.course.slate());
         crate::debug!("poll: sources changed");
         log_sources(&sources, dropped);
@@ -744,11 +742,8 @@ impl Poller {
                 Settled::Stayed | Settled::AtTop => {}
             }
             let slate = self.board.course.slate();
-            // The warmer's records are keyed to games, so the games that just
-            // left the day take theirs with them. Games that only left the
-            // *rotation* — every pregame, the moment one game goes live — keep
-            // theirs, which is what stops a first pitch costing a re-probe of
-            // the whole slate.
+            // A team whose crest could not be had is asked for afresh the next
+            // time it plays.
             self.warm.prune(slate);
             if passed.is_ok() {
                 // `poller.py:472-475` logged the merged-slate total alone.
@@ -809,6 +804,12 @@ impl Poller {
         let sources = board.course.slate().sources().len();
         for (index, etag_slot) in etags.iter_mut().enumerate().take(sources) {
             let key = board.course.slate().sources()[index].key.clone();
+            // A row this league sent and the slate had no room for has a place
+            // now, and a 304 would never bring it.
+            if board.course.slate().short_of_rows(index as u8) {
+                crate::debug!("poll: {} is short of rows, asking for all of it", key.as_str());
+                *etag_slot = None;
+            }
             let request = url(&cadence.base_url, format_args!("/{}/games", key.as_str()));
             let outcome = match request {
                 Ok(url) => {
@@ -838,7 +839,18 @@ impl Poller {
                 Ok(fetched) => {
                     let etag = fetched.etag;
                     let mut update = board.course.update_source(index as u8);
-                    match WireFeed.list(fetched.body, &mut update) {
+                    let decoded = WireFeed.list(fetched.body, &mut update);
+                    let refused = update.refused();
+                    drop(update);
+                    if refused > 0 {
+                        crate::error!(
+                            "poll: {} games of {} skipped, their ids are over {} bytes",
+                            refused,
+                            key.as_str(),
+                            LISTED_ID
+                        );
+                    }
+                    match decoded {
                         Ok(()) => *etag_slot = etag,
                         Err(error) => {
                             // The source's entries are whatever decoded before
@@ -892,7 +904,6 @@ impl Poller {
             board,
             client,
             crests,
-            warm,
             buffer,
             ..
         } = self;
@@ -900,8 +911,8 @@ impl Poller {
             return Ok(());
         };
         // Copied out so the slate is free for the rest of the tick; the commit
-        // needs the league's display name, which is 32 bytes, and the warmer's
-        // index is keyed by the other two.
+        // needs the league's display name, and the answer is judged by the
+        // other two.
         let source = entry.source;
         let league = entry.league.clone();
         let mut game_id = Text::<GAME_ID>::new();
@@ -953,11 +964,6 @@ impl Poller {
         // what lets crests be fetched without knowing which kind of game this
         // is.
         let (away, home) = detail.abbreviations();
-        // The warmer's index, filled for free. This tick has just decoded who
-        // is playing, and the only other way for the warmer to learn it is a
-        // request of its own — so a game the rotation has shown is a game the
-        // warmer never has to probe.
-        warm.learned(source, game_id.as_str(), away, home);
         let base = cadence.base_url.as_str();
         let key = league.key.as_str();
         // One statement each: a pinned request lives to the end of the
@@ -1012,15 +1018,19 @@ impl Poller {
     ///   expansion exists to fix. So a full pool ends the warming, for good —
     ///   which is also the right answer for a slate with more teams than the
     ///   pool holds.
-    /// * **It gives up on what it cannot have.** A game whose detail or crest
-    ///   keeps failing is retried on later windows and then left alone
+    /// * **It gives up on what it cannot have.** A crest that keeps failing is
+    ///   tried three times and then left alone
     ///   ([`scoreboard_model::prefetch`]), so one dead team never becomes the
     ///   thing the warmer proposes forever while the rest of the slate stays
     ///   cold.
     ///
+    /// It learns who is playing from the rows of the games lists. A list
+    /// without rows, which is what a version-2 list is, gives it nothing to do,
+    /// and every crest is fetched when the board first reaches its game.
+    ///
     /// What it is *not* is a second poller. It commits nothing, publishes
     /// nothing and touches neither the store nor the failure tracker; the only
-    /// state it changes is the crest pool and its own index.
+    /// state it changes is the crest pool and its own record of failures.
     ///
     /// `deadline` is the moment the next tick is due. Stopping there is what
     /// keeps the poll cadence exactly what it would be on a board that does no
@@ -1046,111 +1056,29 @@ impl Poller {
                 ..
             } = self;
             let slate = board.course.slate();
-            let Some(step) = warm.next(slate, |league, abbreviation| {
+            let Some(crest) = warm.next(slate, |league, abbreviation| {
                 crests.holds(league, abbreviation)
             }) else {
                 return;
             };
-
-            let (Step::Probe { position } | Step::Crest { position, .. }) = step;
-            let Some(entry) = slate.at(position) else {
-                return;
-            };
-            let source = entry.source;
-            let sport = entry.league.sport;
-            let league_key = entry.league.key.clone();
-            let mut game_id = Text::<GAME_ID>::new();
-            set_plain(&mut game_id, entry.id);
-
-            match step {
-                Step::Probe { .. } => {
-                    let teams = board
-                        .hear(pin!(Self::probe(
-                            client,
-                            buffer,
-                            cadence.base_url.as_str(),
-                            league_key.as_str(),
-                            sport,
-                            game_id.as_str(),
-                        )))
-                        .await;
-                    match teams {
-                        Some((away, home)) => {
-                            warm.learned(source, game_id.as_str(), away.as_str(), home.as_str())
-                        }
-                        None => warm.missed(source, game_id.as_str()),
-                    }
-                }
-                Step::Crest { abbreviation, .. } => {
-                    let outcome = board
-                        .hear(pin!(crests.prefetch(
-                            cadence.base_url.as_str(),
-                            league_key.as_str(),
-                            abbreviation.as_str(),
-                            client,
-                            &mut buffer[..],
-                        )))
-                        .await;
-                    match outcome {
-                        Warm::Cached => {}
-                        // Nothing later in this window, or any window, can find
-                        // room either.
-                        Warm::Full => return,
-                        Warm::Failed => warm.missed(source, game_id.as_str()),
-                    }
-                }
+            let league_key = slate.sources()[usize::from(crest.source)].key.clone();
+            let outcome = board
+                .hear(pin!(crests.prefetch(
+                    cadence.base_url.as_str(),
+                    league_key.as_str(),
+                    crest.abbreviation.as_str(),
+                    client,
+                    &mut buffer[..],
+                )))
+                .await;
+            match outcome {
+                Warm::Cached => {}
+                // Nothing later in this window, or any window, can find room
+                // either.
+                Warm::Full => return,
+                Warm::Failed => warm.missed(&crest),
             }
         }
-    }
-
-    /// Fetch a game's detail for the two abbreviations and throw the rest away.
-    ///
-    /// The one request the warmer would rather not make, and the reason
-    /// [`WarmIndex`] exists: the games list carries ids and states only, so
-    /// there is no other way to learn who is playing in a game the rotation has
-    /// not reached. The answer is remembered, so this is paid once per game and
-    /// not at all for the games the board has already shown.
-    ///
-    /// Every failure here is a debug line, not an error: nothing is waiting on
-    /// this, a 404 is an ordinary game that left today's scoreboard, and a
-    /// transport failure has already been logged by whatever the *tick* did
-    /// next.
-    async fn probe(
-        client: &mut ApiClient,
-        buffer: &mut ResponseBuffer,
-        base: &str,
-        league_key: &str,
-        sport: Sport,
-        game_id: &str,
-    ) -> Option<(Text<ABBR>, Text<ABBR>)> {
-        let url = url(base, format_args!("/{league_key}/games/{game_id}")).ok()?;
-        let payload = match client.game_detail(&url, &mut buffer[..]).await {
-            Ok(Some(payload)) => payload,
-            Ok(None) => {
-                crate::debug!("warm: {} is gone (404)", url.as_str());
-                return None;
-            }
-            Err(error) => {
-                crate::debug!("warm: {} failed, {}", url.as_str(), describe(&error));
-                return None;
-            }
-        };
-        let detail = match WireFeed.detail(sport, payload) {
-            Ok(detail) => detail,
-            Err(error) => {
-                crate::debug!(
-                    "warm: {} did not decode: {}",
-                    url.as_str(),
-                    describe(&PollError::Decode(error))
-                );
-                return None;
-            }
-        };
-        let (away, home) = detail.abbreviations();
-        let mut teams = (Text::new(), Text::new());
-        set_plain(&mut teams.0, away);
-        set_plain(&mut teams.1, home);
-        Some(teams)
     }
 }
 

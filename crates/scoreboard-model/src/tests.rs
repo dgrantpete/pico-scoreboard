@@ -8,11 +8,11 @@ use std::string::{String, ToString};
 use std::vec::Vec;
 use std::{format, vec};
 
+use scoreboard_wire::games::Game;
 use scoreboard_wire::{GameState, basketball, football, mlb, soccer};
 
 use crate::color::Rgb888;
 use crate::feed::{GameDetail, LeagueId, ListSink, Sport, WireFeed};
-use crate::prefetch::{Step, WarmIndex};
 use crate::slate::{Settled, Slate};
 use crate::snapshot::{self, MenuMark, Mode, ScoreboardSnapshot, SetupReason, ToastKind};
 use crate::sports::{LinescoreFinal, LocalClock, PregameInput};
@@ -1603,10 +1603,22 @@ fn sources() -> Vec<LeagueId> {
     ]
 }
 
+/// A game as a list without rows names it.
+fn rowless(state: GameState, id: &str) -> Game<'_> {
+    Game {
+        state,
+        id,
+        stopped: false,
+        arrow: None,
+        called_off: false,
+        row: None,
+    }
+}
+
 fn list(slate: &mut Slate, source: u8, games: &[(GameState, &str)]) {
     let mut update = slate.update_source(source);
     for (state, id) in games {
-        update.entry(*state, id);
+        update.entry(rowless(*state, id));
     }
 }
 
@@ -2041,10 +2053,6 @@ fn a_pin_holds_a_game_that_no_list_names() {
     assert!(slate.held());
     assert_eq!(shown(&slate), "m-live", "and the board is still on it");
     assert!(slate.shows(0, "m-live"));
-    assert!(
-        slate.lists(0, "m-live"),
-        "so whatever is known about the game is kept for when it is back"
-    );
 
     // It has a place of its own after the five games that are listed, and the
     // rotation does not come to it.
@@ -2087,7 +2095,6 @@ fn a_held_game_is_after_the_last_game_and_turning_off_it_lets_it_go() {
     assert!(!slate.held(), "the pin went with the turn");
     assert!(slate.locked());
     assert_eq!(slate.games(), 5, "and the game it held has no place left");
-    assert!(!slate.lists(0, "m-live"));
     slate.turn(-1);
     assert_eq!(shown(&slate), "n-final", "it is not there to turn back to");
 
@@ -2398,371 +2405,6 @@ fn shows_names_the_game_on_the_board_and_no_other() {
     slate.turn(1);
     assert!(!slate.shows(0, "m-live"));
     assert!(slate.shows(1, "n-live"));
-}
-
-// =========================================================================
-// The crest warmer's selector
-// =========================================================================
-
-/// The pool, as `WarmIndex::next` sees it: a set of `(league key,
-/// abbreviation)` pairs that are already cached.
-#[derive(Default)]
-struct Pool(Vec<(String, String)>);
-
-impl Pool {
-    fn hold(&mut self, league: &str, abbreviation: &str) {
-        self.0.push((league.to_string(), abbreviation.to_string()));
-    }
-
-    fn cached(&self) -> impl Fn(&str, &str) -> bool + '_ {
-        move |league, abbreviation| {
-            self.0
-                .iter()
-                .any(|(held, abbr)| held == league && abbr == abbreviation)
-        }
-    }
-}
-
-/// The rotation position and abbreviation of a [`Step::Crest`], for asserting.
-#[track_caller]
-fn crest(step: Option<Step>) -> (u8, String) {
-    match step {
-        Some(Step::Crest {
-            position,
-            abbreviation,
-        }) => (position, abbreviation.as_str().to_string()),
-        other => panic!("expected a crest fetch, got {other:?}"),
-    }
-}
-
-#[track_caller]
-fn probe(step: Option<Step>) -> u8 {
-    match step {
-        Some(Step::Probe { position }) => position,
-        other => panic!("expected a probe, got {other:?}"),
-    }
-}
-
-/// Three MLB games, all final, so every one of them rotates.
-fn three_mlb_games() -> Slate {
-    let mut slate = Slate::new();
-    slate.set_sources(&sources());
-    list(
-        &mut slate,
-        0,
-        &[
-            (GameState::Final, "m1"),
-            (GameState::Final, "m2"),
-            (GameState::Final, "m3"),
-        ],
-    );
-    slate.rebuild();
-    slate
-}
-
-const MLB: &str = "baseball/mlb";
-
-#[test]
-fn an_empty_rotation_has_nothing_to_warm() {
-    let mut slate = Slate::new();
-    slate.set_sources(&sources());
-    slate.rebuild();
-    let index = WarmIndex::<8>::new();
-    assert!(index.next(&slate, Pool::default().cached()).is_none());
-}
-
-#[test]
-fn a_game_with_unknown_teams_is_probed_before_any_crest_is_fetched() {
-    let slate = three_mlb_games();
-    let mut index = WarmIndex::<8>::new();
-    index.learned(0, "m2", "NYY", "BOS");
-
-    // m1 is on screen and nothing knows who is playing in it, so the probe
-    // comes first even though m2 has two crests outstanding.
-    assert_eq!(probe(index.next(&slate, Pool::default().cached())), 0);
-}
-
-#[test]
-fn crests_are_warmed_in_rotation_order_starting_at_the_game_on_screen() {
-    let slate = three_mlb_games();
-    let mut index = WarmIndex::<8>::new();
-    index.learned(0, "m1", "NYY", "BOS");
-    index.learned(0, "m2", "LAD", "SFG");
-    index.learned(0, "m3", "CHC", "STL");
-    let mut pool = Pool::default();
-
-    // Away before home, game before game, and the walk only moves on once the
-    // one in front of it is fully warm.
-    for (position, abbreviation) in [
-        (0, "NYY"),
-        (0, "BOS"),
-        (1, "LAD"),
-        (1, "SFG"),
-        (2, "CHC"),
-        (2, "STL"),
-    ] {
-        assert_eq!(
-            crest(index.next(&slate, pool.cached())),
-            (position, abbreviation.to_string())
-        );
-        pool.hold(MLB, abbreviation);
-    }
-    assert!(
-        index.next(&slate, pool.cached()).is_none(),
-        "everything is warm, so an idle board fetches nothing at all"
-    );
-}
-
-#[test]
-fn a_game_whose_crests_are_already_cached_is_skipped() {
-    let slate = three_mlb_games();
-    let mut index = WarmIndex::<8>::new();
-    index.learned(0, "m1", "NYY", "BOS");
-    index.learned(0, "m2", "LAD", "SFG");
-    let mut pool = Pool::default();
-    pool.hold(MLB, "NYY");
-    pool.hold(MLB, "BOS");
-
-    assert_eq!(
-        crest(index.next(&slate, pool.cached())),
-        (1, "LAD".to_string())
-    );
-}
-
-#[test]
-fn the_walk_wraps_past_the_end_of_the_rotation() {
-    let mut slate = three_mlb_games();
-    slate.advance();
-    slate.advance();
-    assert_eq!(slate.position(), 2);
-
-    let mut index = WarmIndex::<8>::new();
-    index.learned(0, "m1", "NYY", "BOS");
-    index.learned(0, "m2", "LAD", "SFG");
-    index.learned(0, "m3", "CHC", "STL");
-    let mut pool = Pool::default();
-    pool.hold(MLB, "CHC");
-    pool.hold(MLB, "STL");
-
-    // m3 is on screen and warm, so the next thing warmed is the game the
-    // rotation reaches next — which is back at the top.
-    assert_eq!(
-        crest(index.next(&slate, pool.cached())),
-        (0, "NYY".to_string())
-    );
-}
-
-#[test]
-fn a_board_pinned_outside_the_rotation_is_warmed_from_the_top_of_it() {
-    let mut slate = Slate::new();
-    slate.set_sources(&sources());
-    list(
-        &mut slate,
-        0,
-        &[
-            (GameState::Live, "m1"),
-            (GameState::Live, "m2"),
-            (GameState::Final, "m3"),
-        ],
-    );
-    slate.rebuild();
-    slate.turn(2);
-    assert_eq!(slate.current().unwrap().id, "m3");
-
-    let mut index = WarmIndex::<8>::new();
-    index.learned(0, "m1", "NYY", "BOS");
-    index.learned(0, "m2", "LAD", "SFG");
-    let mut pool = Pool::default();
-
-    // Only the two games in play, in order; the pinned final is not the
-    // warmer's business, and neither would any other game outside the
-    // rotation be.
-    for (position, abbreviation) in [(0, "NYY"), (0, "BOS"), (1, "LAD"), (1, "SFG")] {
-        assert_eq!(
-            crest(index.next(&slate, pool.cached())),
-            (position, abbreviation.to_string())
-        );
-        pool.hold(MLB, abbreviation);
-    }
-    assert!(index.next(&slate, pool.cached()).is_none());
-}
-
-#[test]
-fn the_same_abbreviation_in_two_leagues_is_two_crests() {
-    let mut slate = Slate::new();
-    slate.set_sources(&sources());
-    list(&mut slate, 0, &[(GameState::Final, "m1")]);
-    list(&mut slate, 2, &[(GameState::Final, "s1")]);
-    slate.rebuild();
-
-    let mut index = WarmIndex::<8>::new();
-    index.learned(0, "m1", "POR", "BOS");
-    index.learned(2, "s1", "POR", "SEA");
-    let mut pool = Pool::default();
-    pool.hold(MLB, "POR");
-    pool.hold(MLB, "BOS");
-
-    // A soccer POR is not the MLB POR the pool is holding — the league key is
-    // half of the crest's identity.
-    assert_eq!(
-        crest(index.next(&slate, pool.cached())),
-        (1, "POR".to_string())
-    );
-}
-
-#[test]
-fn a_full_index_stops_probing_rather_than_forgetting_a_game() {
-    let slate = three_mlb_games();
-    // Room for two games, and a three-game rotation to spend it on.
-    let mut index = WarmIndex::<2>::new();
-    index.learned(0, "m1", "NYY", "BOS");
-    index.learned(0, "m2", "LAD", "SFG");
-    let mut pool = Pool::default();
-    for abbreviation in ["NYY", "BOS", "LAD"] {
-        pool.hold(MLB, abbreviation);
-    }
-
-    // m3 is unknown and there is no room to record it, so the index finishes
-    // what it can and then goes quiet rather than churning its own records.
-    assert_eq!(
-        crest(index.next(&slate, pool.cached())),
-        (1, "SFG".to_string())
-    );
-    pool.hold(MLB, "SFG");
-    assert!(index.next(&slate, pool.cached()).is_none());
-}
-
-#[test]
-fn a_game_that_keeps_failing_stops_blocking_the_ones_behind_it() {
-    let slate = three_mlb_games();
-    let mut index = WarmIndex::<8>::new();
-    index.learned(0, "m2", "LAD", "SFG");
-    let pool = Pool::default();
-
-    // m1 is on screen, unknown, and its detail will not come. Three attempts
-    // is all it gets, and then the warmer moves on to the game behind it.
-    for _ in 0..3 {
-        assert_eq!(probe(index.next(&slate, pool.cached())), 0);
-        index.missed(0, "m1");
-    }
-    assert_eq!(
-        crest(index.next(&slate, pool.cached())),
-        (1, "LAD".to_string())
-    );
-}
-
-#[test]
-fn a_commit_teaches_the_index_and_clears_the_failures() {
-    let slate = three_mlb_games();
-    let mut index = WarmIndex::<8>::new();
-    for _ in 0..3 {
-        index.missed(0, "m1");
-    }
-    let pool = Pool::default();
-    assert_eq!(
-        probe(index.next(&slate, pool.cached())),
-        1,
-        "m1 is given up on, so the walk starts behind it"
-    );
-
-    // The rotation reaching m1 decodes its teams anyway; handing them over
-    // costs nothing and retires the probe entirely.
-    index.learned(0, "m1", "NYY", "BOS");
-    assert_eq!(
-        crest(index.next(&slate, pool.cached())),
-        (0, "NYY".to_string())
-    );
-}
-
-#[test]
-fn relearning_the_same_teams_does_not_clear_the_failures() {
-    let slate = three_mlb_games();
-    let mut index = WarmIndex::<8>::new();
-    let pool = Pool::default();
-
-    // The game on screen is re-polled every tick, so it hands over the same two
-    // teams every tick. A crest that does not exist has to be able to reach its
-    // give-up count anyway, or the warmer chases it for as long as the board
-    // sits on this game.
-    for _ in 0..3 {
-        index.learned(0, "m1", "NYY", "BOS");
-        assert_eq!(crest(index.next(&slate, pool.cached())).0, 0);
-        index.missed(0, "m1");
-    }
-    index.learned(0, "m1", "NYY", "BOS");
-    assert_eq!(
-        probe(index.next(&slate, pool.cached())),
-        1,
-        "m1 is given up on, so the walk moves to the game behind it"
-    );
-
-    // A *changed* lineup is new information, and gets a fresh three attempts.
-    index.learned(0, "m1", "NYY", "TOR");
-    assert_eq!(
-        crest(index.next(&slate, pool.cached())),
-        (0, "NYY".to_string())
-    );
-}
-
-#[test]
-fn pruning_keeps_games_that_only_left_the_rotation() {
-    let mut slate = three_mlb_games();
-    let mut index = WarmIndex::<8>::new();
-    index.learned(0, "m1", "NYY", "BOS");
-    index.learned(0, "m3", "CHC", "STL");
-
-    // m3 goes live, which drops both finals out of the rotation without
-    // dropping them off the day.
-    list(
-        &mut slate,
-        0,
-        &[
-            (GameState::Final, "m1"),
-            (GameState::Final, "m2"),
-            (GameState::Live, "m3"),
-        ],
-    );
-    slate.rebuild();
-    index.prune(&slate);
-    assert_eq!(slate.rotating(), 1);
-
-    let mut pool = Pool::default();
-    pool.hold(MLB, "CHC");
-    pool.hold(MLB, "STL");
-    assert!(index.next(&slate, pool.cached()).is_none());
-
-    // m1 kept its record through the live window: when the finals rotate again
-    // it is warmed without a second probe.
-    list(
-        &mut slate,
-        0,
-        &[
-            (GameState::Final, "m1"),
-            (GameState::Final, "m2"),
-            (GameState::Final, "m3"),
-        ],
-    );
-    slate.rebuild();
-    index.prune(&slate);
-    assert_eq!(
-        crest(index.next(&slate, pool.cached())),
-        (0, "NYY".to_string())
-    );
-}
-
-#[test]
-fn pruning_drops_games_that_left_the_slate() {
-    let mut slate = three_mlb_games();
-    let mut index = WarmIndex::<8>::new();
-    index.learned(0, "m1", "NYY", "BOS");
-
-    list(&mut slate, 0, &[(GameState::Final, "m2")]);
-    slate.rebuild();
-    index.prune(&slate);
-
-    // m1 is gone, so its record is too; m2 is all that is left to ask about.
-    assert_eq!(probe(index.next(&slate, Pool::default().cached())), 0);
-    assert_eq!(slate.current().unwrap().id, "m2");
 }
 
 // =========================================================================
@@ -3983,7 +3625,7 @@ impl Maxima {
 fn the_snapshot_stays_inside_its_budget_line() {
     assert_eq!(ScoreboardSnapshot::SIZE, 3_776);
     assert_eq!(crate::SnapshotChannel::SIZE, 11_336);
-    assert_eq!(Slate::SIZE, 4_816);
+    assert_eq!(Slate::SIZE, 6_348);
 }
 
 // =========================================================================
@@ -4831,7 +4473,7 @@ impl Backend {
                         continue;
                     }
                     for (state, id) in games {
-                        update.entry(*state, id);
+                        update.entry(rowless(*state, id));
                     }
                 }
             }

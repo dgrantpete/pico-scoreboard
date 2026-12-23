@@ -19,6 +19,19 @@ use scoreboard_model::feed::LeagueId;
 use scoreboard_model::poll::{SkipKind, SkipMachine, SkipVerdict};
 use scoreboard_model::{ListSink, Slate, Sport, Store};
 use scoreboard_wire::GameState;
+use scoreboard_wire::games::Game;
+
+/// A game as a list without rows names it.
+fn rowless(state: GameState, id: &str) -> Game<'_> {
+    Game {
+        state,
+        id,
+        stopped: false,
+        arrow: None,
+        called_off: false,
+        row: None,
+    }
+}
 
 /// A slate with one league and four games, so an advance is observable.
 fn slate() -> Slate {
@@ -28,7 +41,7 @@ fn slate() -> Slate {
     {
         let mut update = slate.update_source(0);
         for id in ["401000001", "401000002", "401000003", "401000004"] {
-            update.entry(GameState::Final, id);
+            update.entry(rowless(GameState::Final, id));
         }
     }
     slate.rebuild();

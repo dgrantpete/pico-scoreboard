@@ -11,7 +11,7 @@
 //! - [`Store`] — the authoritative state and every rule for changing it,
 //!   including the view-identity rule that decides when an animation restarts.
 //! - [`Slate`] — the merged games list and the live-first rotation over it,
-//!   and [`WarmIndex`] over the top of it: which crest an idle poller should
+//!   and [`Warmer`] over the top of it: which crest an idle poller should
 //!   fetch next, so a skip lands on a game whose logos are already in the pool.
 //! - [`WireFeed`] — decodes the backend's packed format, the one way upstream
 //!   data arrives.
@@ -43,8 +43,8 @@ pub use channel::{Publisher, Reader, SnapshotChannel};
 pub use color::{Rgb888, UiColors};
 pub use feed::{GameDetail, LeagueId, ListSink, Sport, WireFeed};
 pub use poll::{Course, FailureTracker, PollError, SkipKind, SkipMachine, SkipVerdict, Transport};
-pub use prefetch::{Step, WarmIndex};
-pub use slate::{Settled, Slate};
+pub use prefetch::{Crest, Warmer};
+pub use slate::{Settled, Slate, SlateRow};
 pub use snapshot::{Millis, Mode, ScoreboardSnapshot, SetupReason, ToastKind};
 pub use sports::{LocalClock, PregameInput, PregameSideInput};
 pub use store::{Logos, MenuRowInput, StartupExit, Store};

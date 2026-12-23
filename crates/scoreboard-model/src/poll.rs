@@ -36,8 +36,8 @@
 use scoreboard_wire::DecodeError;
 
 use crate::feed::LeagueId;
-use crate::slate::{Entry, Settled, Slate, SourceUpdate};
-use crate::snapshot::{ERROR_LINES, GAME_ID, LINE, Millis, SetupReason};
+use crate::slate::{Entry, ListedId, Settled, Slate, SourceUpdate, listed_id};
+use crate::snapshot::{ERROR_LINES, LINE, Millis, SetupReason};
 use crate::store::Store;
 use crate::text::{Text, set_capped, set_line, set_plain, write_args};
 
@@ -1433,7 +1433,7 @@ pub struct Course {
     /// panel is still a game's. `None` until the first commit, after a change
     /// of leagues, and from the moment the panel goes to `no games`
     /// ([`Course::target`]).
-    shown: Option<(u8, Text<GAME_ID>)>,
+    shown: Option<(u8, ListedId)>,
     /// Since when the pinned game has been absent: in no list, and its detail
     /// not found. `None` while the board is on a game that is there. The pin
     /// is released when this is [`PIN_ABSENCE_MS`] old.
@@ -1746,11 +1746,10 @@ impl Course {
         self.slate.shows(source, id)
     }
 
-    /// This game is on the panel now.
+    /// This game is on the panel now. It came from the slate, so its id is one
+    /// the slate can keep.
     pub fn committed(&mut self, source: u8, id: &str) {
-        let mut shown = Text::new();
-        set_plain(&mut shown, id);
-        self.shown = Some((source, shown));
+        self.shown = listed_id(id).map(|id| (source, id));
     }
 
     /// The tick is over, however it ended.
