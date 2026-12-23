@@ -822,3 +822,19 @@ Candidate `2026.12.23-9902090`; released firmware `2026.12.23-c9a227f`.
 Not run: a pinned unit at the cutover (the bare board has no buttons to pin
 with), the list on a panel, the knob, the bench route `POST /api/diag/knob`
 (published images do not carry it), and a real game day.
+
+## 12. The knob board on released firmware (2026-12-23)
+
+The owner's father's board was flashed once, by USB, with the `usb-image` of
+`2026.12.23-0b1b971`, and given its wiring over the network with
+`PUT /api/hardware`.
+
+- With no description stored, nothing on the panel was lit.
+- The description bound and was proven from the local source; the panel came
+  on and the list opened under the knob. This is the first time the list has
+  been seen on a panel and turned through by hand.
+- **Encoder order: A on GPIO 18, B on GPIO 19, with `KNOB_REVERSE` false, is
+  clockwise = down the list.** That settles the contradiction recorded in
+  section 2: the reading of 2026-12-20 that led to `true` was wrong.
+- Its update channel is `stable`, and its row is in the backend's table from
+  the release after this one, which the board takes over the air.

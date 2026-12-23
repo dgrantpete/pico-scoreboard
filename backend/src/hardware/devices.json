@@ -22,5 +22,13 @@
     "light_sensor": { "type": "veml7700", "i2c": 0 },
     "controls": { "type": "buttons", "a": 10, "b": 22 },
     "panel_power": null
+  },
+  "803bf36dfe877a65": {
+    "v": 1,
+    "i2c": [],
+    "display": { "data_base": 0, "clock_base": 6, "output_enable": 8, "address_base": 9 },
+    "light_sensor": null,
+    "controls": { "type": "encoder", "a": 18, "b": 19, "push": 20 },
+    "panel_power": null
   }
 }

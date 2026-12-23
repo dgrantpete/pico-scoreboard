@@ -267,6 +267,16 @@ mod tests {
         assert_eq!(table.get("c0ede53bcd3048b7"), Some(FIELDED));
     }
 
+    /// The knob board: the controller map, an encoder and no light sensor. Its
+    /// encoder order was settled on the board itself on 2026-12-23, where
+    /// A on GPIO 18 and B on GPIO 19 made clockwise move down the list; the
+    /// other order would turn it backwards.
+    #[test]
+    fn the_knob_board_is_served_its_own_wiring() {
+        let (table, _) = Table::read(DEVICES);
+        assert_eq!(table.get("803bf36dfe877a65"), Some(KNOB));
+    }
+
     #[test]
     fn every_row_served_is_one_the_firmware_takes() {
         let (table, _) = Table::read(DEVICES);
