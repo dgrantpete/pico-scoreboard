@@ -254,12 +254,14 @@ impl Board {
                 let failed = self.tick();
                 let finished = self.course.finish();
                 if failed {
+                    self.course.doubt();
                     let failure = self.failures.record_failure(began, &PollError::Timeout);
                     if let Some(screen) = failure.screen {
                         screen.commit(&mut self.store);
                     }
                 } else if finished.tick == Tick::Polled {
                     self.failures.record_success();
+                    self.course.poll_worked();
                 }
                 self.ticks.push((began, finished.tick));
                 self.publish();
@@ -296,7 +298,7 @@ impl Board {
         }
         let (source, id) = match self.course.target() {
             Target::Game(entry) => (entry.source, entry.id.to_string()),
-            Target::Turning => return false,
+            Target::Turning | Target::Settled => return false,
             Target::NoGames => {
                 self.store.set_mode(Mode::NoGames);
                 return false;
@@ -1458,6 +1460,7 @@ fn whatever_is_done_to_it_the_board_goes_on_polling_and_the_list_goes_away() {
 #[test]
 fn the_courses_part_of_the_list_is_small() {
     // The poller's arena holds one course, and BUDGET.md counts it. It was
-    // 100 B past its slate before it had a list.
-    assert_eq!(size_of::<Course>() - scoreboard_model::Slate::SIZE, 140);
+    // 100 B past its slate before it had a list, and 140 B before it kept a
+    // clock for each league: those are 80 B of what it has gained since.
+    assert_eq!(size_of::<Course>() - scoreboard_model::Slate::SIZE, 268);
 }

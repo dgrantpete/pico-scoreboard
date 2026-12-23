@@ -466,6 +466,9 @@ pub async fn run(
             // good poll's time and the screen are all as they were. Nor is
             // there anything to warm for, with a turn waiting on the loop.
             Ok(Tick::HeldBack) => {}
+            // No poll either, and nothing else is recorded for it. But nobody
+            // is waiting, and the window is as idle as after a poll.
+            Ok(Tick::Idle) => poller.warm_crests(&cadence, deadline).await,
             Ok(Tick::Polled) => {
                 if let Some(streak) = poller.failures.record_success() {
                     // ERROR level, as `poller.py:362-365` had it: a recovery is
@@ -779,6 +782,9 @@ impl Poller {
             // tick was in flight; its own tick is moments away. The course
             // reports this one as no poll at all (`Tick::HeldBack`).
             Target::Turning => Ok(()),
+            // The card on the panel is new enough for a game with nothing new
+            // to say, so nothing is asked for (`Tick::Idle`).
+            Target::Settled => Ok(()),
             Target::Game(_) => self.poll_current(cadence).await,
         }
     }

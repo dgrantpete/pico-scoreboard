@@ -51,6 +51,13 @@
 //! and every arrival, departure and change of order waits for
 //! [`Slate::thaw`]. It works because a refresh overwrites entries rather than
 //! replacing them, and so needs no second copy of the order.
+//!
+//! # What can wait
+//!
+//! Most of a day nothing in it can change, and the slate can say so of a
+//! league ([`Slate::quiet`]) and of the game on the board
+//! ([`Slate::settled`]). It is told the time for that. What is asked for less
+//! often because of it is [`Course`](crate::Course)'s to decide.
 
 use scoreboard_wire::GameState;
 use scoreboard_wire::games::{Game, InningArrow, MAX_STATUS_BYTES, Row};
@@ -114,6 +121,11 @@ pub const MAX_ROWS: usize = 64;
 pub const ROW_STATUS: usize = 6;
 
 const _: () = assert!(MAX_STATUS_BYTES <= ROW_STATUS);
+
+/// How long before its scheduled start a game is watched as one in play is,
+/// in seconds. Room for a start brought forward a little, and for a list
+/// asked for at the slow pace to be asked for once more before the hour.
+pub const START_WATCH_S: u32 = 10 * 60;
 
 const STOPPED: u8 = 0x01;
 const ARROW_UP: u8 = 0x02;
@@ -319,6 +331,9 @@ pub struct Slate {
     /// the index back on it even though the entries themselves moved. All
     /// there is of a held game.
     current: Option<(u8, ListedId)>,
+    /// The leagues a game in play has gone missing from since this was last
+    /// taken, one bit for each source ([`Slate::take_vanished`]).
+    vanished: u16,
 }
 
 impl Default for Slate {
@@ -340,6 +355,7 @@ impl Slate {
             held: false,
             frozen: false,
             current: None,
+            vanished: 0,
         }
     }
 
@@ -364,6 +380,7 @@ impl Slate {
         self.held = false;
         self.frozen = false;
         self.current = None;
+        self.vanished = 0;
     }
 
     pub fn sources(&self) -> &[LeagueId] {
@@ -534,6 +551,15 @@ impl Slate {
             .and_then(|(source, id)| self.position_of(*source, id));
         self.index = found.unwrap_or(0);
         found.is_some()
+    }
+
+    /// Note it if this entry is a game that was in play when its list stopped
+    /// naming it.
+    fn note_vanished(&mut self, position: usize) {
+        let entry = &self.entries[position];
+        if !entry.listed && entry.state == GameState::Live {
+            self.vanished |= 1 << entry.source;
+        }
     }
 
     /// Drop the games their lists no longer name, and their rows.
@@ -734,6 +760,64 @@ impl Slate {
             .any(|entry| entry.listed && entry.state == GameState::Live)
     }
 
+    /// Whether nothing in this league's newest list can change before
+    /// [`START_WATCH_S`] from now: no game in play, and none to start sooner
+    /// than that or at a time that is not known. A called-off game is not one
+    /// to start. A league with no games is quiet.
+    ///
+    /// Read from the lists and not from the order, as [`Slate::in_play`] is.
+    pub fn quiet(&self, source: u8, now_epoch_s: u32) -> bool {
+        self.entries
+            .iter()
+            .filter(|entry| entry.source == source && entry.listed)
+            .all(|entry| match entry.state {
+                GameState::Live => false,
+                GameState::Final => true,
+                // Without a row there is no start to go by, and an unknown one
+                // is 0: both are too soon.
+                GameState::Pregame => self.row_of(entry).is_some_and(|row| {
+                    row.called_off() || row.start >= now_epoch_s.saturating_add(START_WATCH_S)
+                }),
+            })
+    }
+
+    /// Whether the card of the game on the board has nothing new to say: its
+    /// list says that it is over, or called off, or that it starts more than
+    /// [`START_WATCH_S`] from now, for which the time has to be known. Never
+    /// so for a game that its newest list does not name.
+    pub fn settled(&self, now_epoch_s: Option<u32>) -> bool {
+        let entry = self
+            .order
+            .get(usize::from(self.index))
+            .and_then(|&place| self.entries.get(usize::from(place)))
+            .filter(|entry| entry.listed);
+        let Some(entry) = entry else {
+            return false;
+        };
+        let row = self.row_of(entry);
+        entry.state == GameState::Final
+            || row.is_some_and(SlateRow::called_off)
+            || (entry.state == GameState::Pregame
+                && row.zip(now_epoch_s).is_some_and(|(row, now_epoch_s)| {
+                    row.start > now_epoch_s.saturating_add(START_WATCH_S)
+                }))
+    }
+
+    fn row_of(&self, entry: &SlateEntry) -> Option<&SlateRow> {
+        self.rows.get(usize::from(entry.row))
+    }
+
+    /// The leagues a game in play has left without finishing since the last
+    /// time this was asked, one bit for each source.
+    ///
+    /// Such a game may be back: a baseball game that rain has stopped is left
+    /// out of its league's list until play resumes. On a frozen slate a game
+    /// that has gone is reported again at each of its league's updates, for as
+    /// long as it keeps its place.
+    pub fn take_vanished(&mut self) -> u16 {
+        core::mem::take(&mut self.vanished)
+    }
+
     /// Whether the newest lists name no game at all. A frozen slate can be
     /// this and still have every place it had.
     pub fn deserted(&self) -> bool {
@@ -924,6 +1008,7 @@ impl SourceUpdate<'_> {
                         .entries
                         .iter()
                         .rposition(|entry| entry.source == source && !entry.listed)?;
+                    slate.note_vanished(spare);
                     slate.set_rowless(spare, NO_ROW);
                     slate.entries.remove(spare);
                 }
@@ -952,6 +1037,9 @@ impl SourceUpdate<'_> {
 
 impl Drop for SourceUpdate<'_> {
     fn drop(&mut self) {
+        for position in 0..self.slate.entries.len() {
+            self.slate.note_vanished(position);
+        }
         if !self.slate.frozen {
             self.slate.drop_unlisted();
             let _ = self.slate.reindex();

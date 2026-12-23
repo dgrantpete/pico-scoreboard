@@ -21,7 +21,8 @@
 //!   and [`TurnSettle`], a knob's counterpart: when a turn has stopped and is
 //!   owed a fetch.
 //! - [`Pacer`] — what a tick does to the slate before it polls: refresh the
-//!   lists, move the board, both, or neither.
+//!   lists, move the board, both, or neither; and which leagues' lists can be
+//!   left for longer.
 //! - [`Course`] — those three and the [`Slate`](crate::Slate) put together:
 //!   every decision the poll loop makes between two requests, so that the
 //!   loop itself is requests and nothing else.
@@ -39,7 +40,7 @@ use crate::browse::{
     self, Browse, IDLE_LIST_MS, IDLE_MIN_ROTATION_MS, Idle, LIST_PATIENCE_MS, Rest,
 };
 use crate::feed::LeagueId;
-use crate::slate::{Entry, ListedId, Settled, Slate, SourceUpdate, listed_id};
+use crate::slate::{Entry, ListedId, MAX_SOURCES, Settled, Slate, SourceUpdate, listed_id};
 use crate::snapshot::{ERROR_LINES, LINE, Millis, SLATE_DWELL_MS, SetupReason};
 use crate::sports::LocalClock;
 use crate::store::Store;
@@ -1131,7 +1132,25 @@ impl TurnSettle {
 /// what starts its pin counting ([`PIN_ABSENCE_MS`]), and to keep the order a
 /// knob walks from going stale. Neither is worth a request per league every
 /// rotation, and the first has a faster road as well ([`Pacer::game_gone`]).
+///
+/// The scores a person reads in the list are not left to this: opening the
+/// list by hand brings them up to date ([`Course::begin_refresh`]).
 pub const PINNED_LIST_REFRESH_MS: Millis = 5 * 60 * 1_000;
+
+/// How often a rotating board asks for the list of a league in which nothing
+/// can change yet ([`Slate::quiet`]). The others are asked for at every
+/// rotation.
+pub const QUIET_LIST_REFRESH_MS: Millis = 5 * 60 * 1_000;
+
+/// How often the card on the panel is fetched while its game is settled
+/// ([`Slate::settled`]). Any other is fetched at every poll.
+pub const SETTLED_POLL_MS: Millis = 5 * 60 * 1_000;
+
+/// How long a league is not quiet after a game in play has gone missing from
+/// its list. The backend leaves a game out while rain has stopped it, and an
+/// unpinned board hears that play has resumed from the list alone. As long as
+/// a pin holds such a game, for the same reason ([`PIN_ABSENCE_MS`]).
+pub const VANISHED_WATCH_MS: Millis = PIN_ABSENCE_MS;
 
 /// How long a pin holds a game that no list names before it lets go.
 ///
@@ -1203,21 +1222,53 @@ enum Absence {
     Checked,
 }
 
+/// What is known of one league's list, in seconds of uptime. Both are times
+/// already past for a league nothing is known of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LeagueClock {
+    /// Until when the list last had is new enough, if the league is quiet:
+    /// [`QUIET_LIST_REFRESH_MS`] after it was asked for.
+    fresh_until_s: u32,
+    /// Until when the league is not quiet, whatever its list says
+    /// ([`VANISHED_WATCH_MS`]).
+    watched_until_s: u32,
+}
+
+impl LeagueClock {
+    const NEW: LeagueClock = LeagueClock {
+        fresh_until_s: 0,
+        watched_until_s: 0,
+    };
+}
+
+const fn seconds(ms: Millis) -> u32 {
+    (ms / 1_000) as u32
+}
+
 /// When the board last moved to a game and when its lists were last fetched:
-/// the two clocks a tick's [`Plan`] is read from.
+/// the clocks a tick's [`Plan`] is read from, and with them which leagues a
+/// pass over the lists can leave out.
 ///
 /// They were one clock while the lists were only ever refreshed in order to
 /// rotate, and that left a pinned board holding the lists it was pinned with
 /// (BACKLOG 133): games started and finished unnoticed, and a pinned game
 /// that left the day kept the panel, on its last screen, for as long as
 /// nobody touched the board.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Pacer {
     /// When the board last moved to a game. `None` until the lists have been
     /// fetched for the first time.
     moved_ms: Option<Millis>,
+    /// When every league's list was last asked for in one pass.
     listed_ms: Millis,
     absence: Absence,
+    leagues: [LeagueClock; MAX_SOURCES],
+}
+
+impl Default for Pacer {
+    fn default() -> Pacer {
+        Pacer::new()
+    }
 }
 
 impl Pacer {
@@ -1226,6 +1277,7 @@ impl Pacer {
             moved_ms: None,
             listed_ms: 0,
             absence: Absence::None,
+            leagues: [LeagueClock::NEW; MAX_SOURCES],
         }
     }
 
@@ -1280,6 +1332,30 @@ impl Pacer {
         if self.absence == Absence::Unchecked {
             self.absence = Absence::Checked;
         }
+    }
+
+    /// Whether a rotating board's pass leaves this league out. `quiet` is
+    /// what its list says ([`Slate::quiet`]).
+    fn can_wait(&self, source: u8, quiet: bool, now_ms: Millis) -> bool {
+        let league = &self.leagues[usize::from(source)];
+        let now_s = seconds(now_ms);
+        quiet && now_s >= league.watched_until_s && now_s < league.fresh_until_s
+    }
+
+    /// The backend answered for this league's list, in a pass that began at
+    /// `asked_ms`.
+    fn list_answered(&mut self, source: u8, asked_ms: Millis) {
+        self.leagues[usize::from(source)].fresh_until_s = seconds(asked_ms + QUIET_LIST_REFRESH_MS);
+    }
+
+    /// It did not, so the next pass asks again.
+    fn list_failed(&mut self, source: u8) {
+        self.leagues[usize::from(source)].fresh_until_s = 0;
+    }
+
+    /// A game in play has gone missing from this league.
+    fn vanished(&mut self, source: u8, now_ms: Millis) {
+        self.leagues[usize::from(source)].watched_until_s = seconds(now_ms + VANISHED_WATCH_MS);
     }
 
     /// The board moved to a game, by whichever road: the dwell starts over,
@@ -1366,6 +1442,10 @@ pub enum Target<'a> {
     /// rest brings fetches the one it stops on. A tick that ends here was no
     /// poll ([`Tick::HeldBack`]).
     Turning,
+    /// Nothing. The card on the panel is this game's, there is nothing new
+    /// for it to say ([`Slate::settled`]), and it was fetched less than
+    /// [`SETTLED_POLL_MS`] ago. The tick was no poll ([`Tick::Idle`]).
+    Settled,
     /// This game's detail.
     Game(Entry<'a>),
 }
@@ -1423,6 +1503,25 @@ pub enum Tick {
     /// minutes again from nothing and let the same outage ask for a second
     /// update check.
     HeldBack,
+    /// No poll. The board's game is settled and its card is new enough
+    /// ([`Target::Settled`]). Like [`Tick::HeldBack`] it neither ends a
+    /// failure streak nor adds to one; unlike it, nobody is waiting, and the
+    /// idle window after it is one to warm crests in.
+    Idle,
+}
+
+/// A pass over the games lists, from the call that began it to
+/// [`Course::listed`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Pass {
+    began_ms: Millis,
+    /// The leagues to ask, one bit for each source.
+    asking: u16,
+    /// It is every league there is.
+    whole: bool,
+    /// Made for a list opened by hand, between two ticks
+    /// ([`Course::begin_refresh`]).
+    by_hand: bool,
 }
 
 /// How a tick ended, as far as the course can say: [`Course::finish`].
@@ -1445,9 +1544,11 @@ pub struct Finished {
 /// device runs and not a copy of it. One tick is, in order:
 ///
 /// 1. [`begin`](Course::begin), which says what the tick is for: a [`Plan`].
-/// 2. If the plan wants the lists ([`Plan::lists`]), the loop fetches them
-///    into [`update_source`](Course::update_source) and reports how that went
-///    to [`listed`](Course::listed), which settles the board against them.
+/// 2. If the plan wants the lists ([`Plan::lists`]), the loop fetches those
+///    that [`wants_list`](Course::wants_list) asks for into
+///    [`update_source`](Course::update_source), says of each whether it was
+///    had ([`list_answered`](Course::list_answered)), and reports the pass to
+///    [`listed`](Course::listed), which settles the board against it.
 /// 3. [`target`](Course::target) names the game to fetch, if any.
 /// 4. The answer goes to [`answered`](Course::answered) before anything is
 ///    done with it, [`on`](Course::on) is asked again after the crests, and a
@@ -1459,10 +1560,27 @@ pub struct Finished {
 /// against where the board is when it arrives, and why nothing here assumes
 /// the board is where the tick left it.
 ///
+/// # What is not asked for
+///
+/// Two things are asked for every five minutes and not at every turn of the
+/// loop: the list of a league in which nothing can change yet
+/// ([`QUIET_LIST_REFRESH_MS`]), and the card of a game that is over, called
+/// off or hours away ([`SETTLED_POLL_MS`]).
+///
+/// **Neither is saved while there is doubt that the backend can be reached.**
+/// The failures that put the error screen up are counted in polls, and polls
+/// five minutes apart would take most of half an hour to count five. So the
+/// loop says how each poll went ([`poll_worked`](Course::poll_worked),
+/// [`doubt`](Course::doubt)), and there is doubt until the first has worked.
+/// Any other request that got no answer is a reason for doubt too: the
+/// watchdog resets a unit whose request has waited three poll intervals with
+/// nothing answering since ([`gate`]), and a board that had stopped asking
+/// would leave it waiting.
+///
 /// # The list
 ///
 /// The on-screen list of games ([`crate::browse`]) is the course's too, since
-/// all it does is move the board. The loop's part in it is four calls:
+/// all it does is move the board. The loop's part in it is five calls:
 ///
 /// * every turn goes to [`turn`](Course::turn), and every short press that
 ///   would skip or pin goes to [`list_pressed`](Course::list_pressed) first;
@@ -1472,6 +1590,8 @@ pub struct Finished {
 ///   so nothing else has to tell it;
 /// * the same, and a publish, when [`list_deadline`](Course::list_deadline)
 ///   comes, whether the loop is asleep or waiting on a request;
+/// * [`begin_refresh`](Course::begin_refresh) whenever the loop is about to
+///   sleep, for the scores in a list that has just been opened;
 /// * and the same again straight after [`begin`](Course::begin), so that what
 ///   the tick is about to fetch is on the panel while it does.
 ///
@@ -1492,9 +1612,28 @@ pub struct Course {
     /// not found. `None` while the board is on a game that is there. The pin
     /// is released when this is [`PIN_ABSENCE_MS`] old.
     absent_since: Option<Millis>,
-    /// The tick in flight was told [`Target::Turning`]: its fetch was held
-    /// back for a knob.
-    held_back: bool,
+    /// What the tick in flight amounts to if nothing in it fails, as its
+    /// [`Target`] has it.
+    tick: Tick,
+    /// When that tick began.
+    tick_ms: Millis,
+    /// A person asked for that tick, and what they asked for is fetched
+    /// whether or not it is settled.
+    asked_for: bool,
+    /// The pass over the lists that is out.
+    pass: Option<Pass>,
+    /// The list was opened by hand and its scores are owed a refresh.
+    refresh_owed: bool,
+    /// Nothing has shown that the backend can be reached since it last could
+    /// not be.
+    in_doubt: bool,
+    /// When the card in [`Course::shown`] was asked for, if its game was
+    /// settled by then. A card fetched before its game was over is not the
+    /// game's last.
+    settled_card_ms: Option<Millis>,
+    /// What the wall clock, in unix seconds, is ahead of the uptime by.
+    /// `None` until it has been set.
+    epoch_at_boot_s: Option<u32>,
     browse: Browse,
     /// The list is in the store. If it is not there at the next look, another
     /// screen has taken the panel.
@@ -1525,7 +1664,14 @@ impl Course {
             pacer: Pacer::new(),
             shown: None,
             absent_since: None,
-            held_back: false,
+            tick: Tick::Polled,
+            tick_ms: 0,
+            asked_for: false,
+            pass: None,
+            refresh_owed: false,
+            in_doubt: true,
+            settled_card_ms: None,
+            epoch_at_boot_s: None,
             browse: Browse::Closed,
             list_staged: false,
             card_up: false,
@@ -1553,6 +1699,8 @@ impl Course {
         self.turns.forget();
         self.slate.set_sources(sources);
         self.pacer.restart();
+        self.pass = None;
+        self.refresh_owed = false;
         self.shown = None;
         self.absent_since = None;
     }
@@ -1618,6 +1766,8 @@ impl Course {
             Turned::Continued
         } else {
             self.slate.freeze();
+            // A pass that is out already is bringing them.
+            self.refresh_owed = self.pass.is_none();
             Turned::Began
         };
         self.browse = Browse::Hand {
@@ -1649,11 +1799,10 @@ impl Course {
             Browse::Hand { cursor, .. } => self.jump(cursor, pin, now_ms),
             Browse::Idle(idle) => {
                 let cursor = if pin { idle.framed(now_ms) } else { idle.to };
-                let beneath = self.slate.at(cursor).is_some_and(|entry| {
-                    self.shown
-                        .as_ref()
-                        .is_some_and(|(source, id)| entry.source == *source && *id == entry.id)
-                });
+                let beneath = self
+                    .slate
+                    .at(cursor)
+                    .is_some_and(|entry| self.shown_is(entry.source, entry.id));
                 if beneath {
                     self.put_on(cursor, pin);
                     self.dismiss(now_ms);
@@ -1760,6 +1909,9 @@ impl Course {
         let snapshot = store.snapshot();
         let menu_up = snapshot.menu.active;
         self.card_up = snapshot.mode.is_game() && !menu_up;
+        // An unset clock reads 0.
+        self.epoch_at_boot_s =
+            (clock.now_epoch_s != 0).then(|| clock.now_epoch_s.saturating_sub(seconds(now_ms)));
         let taken = self.list_staged && !snapshot.slate.active;
         if self.list_open() && (menu_up || taken || !self.browse.framed_has_row(&self.slate)) {
             self.dismiss(now_ms);
@@ -1813,6 +1965,7 @@ impl Course {
             scroll: self.browse.scroll_to(&self.slate, cursor),
             since: now_ms,
         };
+        self.refresh_owed = false;
         self.turns.pressed(now_ms);
     }
 
@@ -1862,6 +2015,7 @@ impl Course {
             self.turns.forget();
         }
         self.browse = Browse::Closed;
+        self.refresh_owed = false;
         self.slate.thaw()
     }
 
@@ -1918,16 +2072,168 @@ impl Course {
         (from != to && has_row(from) && has_row(to)).then_some((from, to))
     }
 
+    // -- The lists, and what need not be asked -------------------------------
+
+    /// A poll worked: what can be saved may be saved. For a tick that ended
+    /// as [`Tick::Polled`].
+    pub fn poll_worked(&mut self) {
+        self.in_doubt = false;
+    }
+
+    /// Ask for everything until a poll has worked. For a failed poll, for any
+    /// other request that got no answer, and for a change of settings that a
+    /// card has to be fetched again to show.
+    pub fn doubt(&mut self) {
+        self.in_doubt = true;
+    }
+
+    /// Open a pass over the lists for a list that was opened by hand, so that
+    /// the scores a person is reading are the newest there are. Returns
+    /// whether there is a pass to make. Asked whenever the loop is about to
+    /// sleep and no tick is due; the answer is yes at most once for each
+    /// opening, however far the knob is turned.
+    ///
+    /// The pass is a tick's in every way ([`Course::wants_list`],
+    /// [`Course::list_answered`], and [`Course::listed`] with
+    /// [`Plan::Refresh`]) but it is not one: the poll that is due stays due
+    /// when it was, and a pass that fails is not a failed poll.
+    ///
+    /// It is made while the knob rests, in the dwell, and gives way to the
+    /// jump at its end ([`Course::pass_ends`]). Quiet leagues whose lists are
+    /// new enough are left out, on a pinned board as well: nothing they say
+    /// can have changed.
+    ///
+    /// The idle list is not refreshed by a turn that takes it over. It
+    /// opened with a pass.
+    pub fn begin_refresh(&mut self, now_ms: Millis) -> bool {
+        if !core::mem::take(&mut self.refresh_owed) {
+            return false;
+        }
+        let pass = Pass {
+            began_ms: now_ms,
+            asking: self.due_leagues(now_ms),
+            whole: false,
+            by_hand: true,
+        };
+        if pass.asking == 0 || self.gives_way_ms().is_none_or(|ends_ms| now_ms >= ends_ms) {
+            return false;
+        }
+        self.pass = Some(pass);
+        true
+    }
+
+    /// When the pass that is out has to be over, or `None` when it may take
+    /// the time it takes. A request still out then is dropped and not
+    /// reported. It moves with the knob, so it is read again after each click.
+    ///
+    /// Only a pass for an open list has such a time: the jump's, when the
+    /// knob will have rested, and in any case when a turn stops holding polls
+    /// back ([`TURN_HOLD_MS`]). It is 0, which is at once, when the list has
+    /// closed or the choice is made.
+    pub fn pass_ends(&self) -> Option<Millis> {
+        self.pass
+            .filter(|pass| pass.by_hand)
+            .map(|_| self.gives_way_ms().unwrap_or(0))
+    }
+
+    fn gives_way_ms(&self) -> Option<Millis> {
+        let choosing = matches!(
+            self.browse,
+            Browse::Hand {
+                rest: Rest::Dwelling { .. },
+                ..
+            }
+        );
+        if !choosing || self.skips.armed() {
+            return None;
+        }
+        self.turns
+            .deadline_ms()
+            .zip(self.turns.held_until_ms())
+            .map(|(rests_ms, held_until_ms)| rests_ms.min(held_until_ms))
+    }
+
+    /// Whether the pass that is out asks for this league's list. Asked before
+    /// each request, because a pass can be cut short.
+    pub fn wants_list(&self, source: u8, now_ms: Millis) -> bool {
+        self.pass
+            .is_some_and(|pass| pass.asking & (1 << source) != 0)
+            && self.pass_ends().is_none_or(|ends_ms| now_ms < ends_ms)
+    }
+
+    /// One league's request in a pass has ended. `had` is whether its list is
+    /// up to date now: it arrived and decoded, or has not changed.
+    pub fn list_answered(&mut self, source: u8, had: bool) {
+        let Some(pass) = self.pass else {
+            return;
+        };
+        if had {
+            self.pacer.list_answered(source, pass.began_ms);
+        } else {
+            self.pacer.list_failed(source);
+            self.doubt();
+        }
+    }
+
+    fn all_leagues(&self) -> u16 {
+        ((1u32 << self.slate.sources().len()) - 1) as u16
+    }
+
+    /// The leagues whose lists are worth asking for.
+    fn due_leagues(&self, now_ms: Millis) -> u16 {
+        let Some(now_epoch_s) = self.epoch_s(now_ms).filter(|_| !self.in_doubt) else {
+            return self.all_leagues();
+        };
+        (0..self.slate.sources().len() as u8)
+            .filter(|&source| {
+                let quiet = self.slate.quiet(source, now_epoch_s);
+                !self.pacer.can_wait(source, quiet, now_ms)
+            })
+            .fold(0, |leagues, source| leagues | 1 << source)
+    }
+
+    fn epoch_s(&self, now_ms: Millis) -> Option<u32> {
+        self.epoch_at_boot_s
+            .map(|epoch_s| epoch_s.saturating_add(seconds(now_ms)))
+    }
+
+    /// Whether this is the game whose card was last committed.
+    fn shown_is(&self, source: u8, id: &str) -> bool {
+        self.shown
+            .as_ref()
+            .is_some_and(|(shown, shown_id)| *shown == source && *shown_id == id)
+    }
+
+    /// Whether the board's card can stay as it is for this tick.
+    fn card_keeps(&self) -> bool {
+        let fresh = self
+            .settled_card_ms
+            .is_some_and(|at| self.tick_ms.saturating_sub(at) < SETTLED_POLL_MS);
+        fresh
+            && !self.in_doubt
+            && !self.asked_for
+            && !matches!(self.browse, Browse::Loading { .. })
+            // Whatever has taken the panel, the next commit puts it back.
+            && self.card_up
+            && self
+                .slate
+                .current()
+                .is_some_and(|entry| self.shown_is(entry.source, entry.id))
+            && self.slate.settled(self.epoch_s(self.tick_ms))
+    }
+
     // -- One tick -----------------------------------------------------------
 
     /// The top of a tick: take whatever a person has asked for, and say what
     /// this tick does about it.
     pub fn begin(&mut self, now_ms: Millis, rotation_ms: Millis) -> Plan {
-        self.held_back = false;
+        self.tick = Tick::Polled;
+        self.tick_ms = now_ms;
         self.rotation_ms = rotation_ms;
         self.attend(now_ms);
         let skip = self.skips.consume();
         let jump = self.turns.begin(now_ms);
+        self.asked_for = skip.is_some() || jump;
         let idle = self.idle_step();
         let dwell_ms = match idle {
             Some(_) => rotation_ms - IDLE_LIST_MS,
@@ -1956,12 +2262,38 @@ impl Course {
             }
             _ => {}
         }
+        self.pass = plan.lists().map(|_| {
+            let all = self.all_leagues();
+            let asking = match plan {
+                // A pinned board has the one timer, for all of them.
+                Plan::Start | Plan::Refresh => all,
+                _ => self.due_leagues(now_ms),
+            };
+            Pass {
+                began_ms: now_ms,
+                asking,
+                whole: asking == all,
+                by_hand: false,
+            }
+        });
+        if self.pass.is_some() {
+            self.refresh_owed = false;
+        }
         plan
     }
 
     /// The pass over the lists is done: settle the board against them and
     /// make the plan's move. `fetched` is whether the pass got anything — it
-    /// did not if every league's list failed.
+    /// did not if every list it asked for failed, and it did if it had none
+    /// to ask for.
+    ///
+    /// **A pass that had no league to ask proves nothing.** The plan's move is
+    /// made, from lists that are new enough, and nothing is concluded from
+    /// them that would take a new one: no pin is released. And a pass that
+    /// asked only some of the leagues, and got none, is not a failed tick:
+    /// that can be one league's feed and nothing else. The game's own fetch,
+    /// which comes next, says whether it is more, and if it is, the next pass
+    /// asks them all.
     ///
     /// Returns `None` when the tick ends here, as a failed one: the plan
     /// needed the lists and is still owed, so the next tick makes it again.
@@ -1998,10 +2330,25 @@ impl Course {
         // Even after a pass that got nothing: a league whose list arrived and
         // did not decode has had its entries replaced by whatever did.
         let mut settled = self.slate.rebuild();
-        if !fetched && plan != Plan::Refresh {
-            return None;
+        let pass = self.pass.take();
+        let vanished = self.slate.take_vanished();
+        for source in 0..self.slate.sources().len() as u8 {
+            if vanished & (1 << source) != 0 {
+                self.pacer.vanished(source, now_ms);
+            }
         }
-        self.pacer.listed(now_ms);
+        let asked = |source: u8| pass.is_none_or(|pass| pass.asking & (1 << source) != 0);
+        if !fetched {
+            self.doubt();
+            if plan != Plan::Refresh && pass.is_none_or(|pass| pass.whole) {
+                return None;
+            }
+        }
+        // The pinned board's timer is for every league, so only a pass over
+        // them all starts it again.
+        if pass.is_none_or(|pass| pass.whole) {
+            self.pacer.listed(now_ms);
+        }
         let started = matches!(self.browse, Browse::Idle(_)) && self.slate.in_play();
         if fetched && self.list_open() && (started || self.slate.deserted()) {
             settled = self.dismiss(now_ms);
@@ -2044,7 +2391,8 @@ impl Course {
         // said: a skip can have just stepped it off the game it was holding.
         if self.slate.held() {
             let since = *self.absent_since.get_or_insert(now_ms);
-            if fetched && !self.list_open() && now_ms.saturating_sub(since) >= PIN_ABSENCE_MS {
+            let looked = fetched && self.slate.current().is_some_and(|game| asked(game.source));
+            if looked && !self.list_open() && now_ms.saturating_sub(since) >= PIN_ABSENCE_MS {
                 self.slate.release();
                 self.absent_since = None;
                 self.pacer.moved(now_ms);
@@ -2068,14 +2416,25 @@ impl Course {
     /// flight, or moments before it. A tick that began with a turn already
     /// [`TURN_HOLD_MS`] old polls the game the board is on at this moment,
     /// turn or no turn.
+    ///
+    /// [`Target::Settled`] is never the answer to a person, who gets a fetch
+    /// for a press, nor to a game that no list names.
     pub fn target(&mut self) -> Target<'_> {
         if self.slate.current().is_none() {
             self.shown = None;
         }
-        self.held_back = self.slate.current().is_some() && self.turns.holding();
+        let keeps = self.card_keeps();
+        self.tick = Tick::Polled;
         match self.slate.current() {
             None => Target::NoGames,
-            Some(_) if self.held_back => Target::Turning,
+            Some(_) if self.turns.holding() => {
+                self.tick = Tick::HeldBack;
+                Target::Turning
+            }
+            Some(_) if keeps => {
+                self.tick = Tick::Idle;
+                Target::Settled
+            }
             Some(entry) => Target::Game(entry),
         }
     }
@@ -2144,6 +2503,10 @@ impl Course {
     /// the game replaces the list in one frame.
     pub fn committed(&mut self, source: u8, id: &str) {
         self.shown = listed_id(id).map(|id| (source, id));
+        self.settled_card_ms = self
+            .slate
+            .settled(self.epoch_s(self.tick_ms))
+            .then_some(self.tick_ms);
         self.card_up = true;
         self.idle_gave_up = false;
         self.answer_idle_list();
@@ -2188,14 +2551,9 @@ impl Course {
                 rest: Rest::Halted { since: None },
             };
         }
-        let tick = if core::mem::take(&mut self.held_back) {
-            Tick::HeldBack
-        } else {
-            Tick::Polled
-        };
         Finished {
             spinner_down: skipped || jumped,
-            tick,
+            tick: core::mem::replace(&mut self.tick, Tick::Polled),
         }
     }
 }
