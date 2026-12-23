@@ -37,3 +37,6 @@ memmap2 = "0.9"
 [dev-dependencies]
 # `ServiceExt::oneshot`, to put a request to the real router in a test.
 tower = { version = "0.5", features = ["util"] }
+# The unit's own decoder, slate and on-screen list, so that `device_tests.rs`
+# can follow a games list from this server's encoder to the panel's view.
+scoreboard-model = { path = "../crates/scoreboard-model" }

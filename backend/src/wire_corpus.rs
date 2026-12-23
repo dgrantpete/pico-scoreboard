@@ -9,7 +9,8 @@
 //! future Rust firmware's render-parity harness replays, which is why they are
 //! committed as bytes rather than recomputed.
 //!
-//! Regenerate deliberately (and only alongside a `WIRE_VERSION` bump):
+//! Regenerate deliberately (and only alongside a version bump, `WIRE_VERSION`
+//! for the details or `games::LIST_VERSION` for the lists):
 //! `UPDATE_WIRE_GOLDENS=1 cargo test -p backend`.
 
 use std::collections::BTreeMap;
@@ -639,7 +640,7 @@ mod tests {
         );
     }
 
-    /// The version-3 list of every league, pinned like the details. They live
+    /// The games list of every league, pinned like the details. They live
     /// beside `testdata/wire/` and not in it, because everything that walks
     /// that directory reads each file as one game's detail.
     #[test]
@@ -648,7 +649,7 @@ mod tests {
 
         let blessing = std::env::var_os("UPDATE_WIRE_GOLDENS").is_some();
         for (league, entries) in game_lists() {
-            let bytes = crate::shared::wire::encode_game_list_v3(&entries);
+            let bytes = crate::shared::wire::encode_game_list(&entries);
 
             // Nothing was cut: every listed fixture is in it, with its row.
             let decoded: Vec<games::Game<'_>> = games::decode(&bytes)

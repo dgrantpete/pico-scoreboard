@@ -98,36 +98,13 @@ impl From<GameState> for wire::GameState {
     }
 }
 
-/// Encode the games list, version 2: what every fielded unit reads, an id and
-/// a state a game. Entries past the wire's `u8` count are dropped by the
-/// encoder — unreachable for any real slate, but never silently.
-pub(crate) fn encode_game_list(entries: &[GameListEntry]) -> Vec<u8> {
-    if entries.len() > wire::MAX_GAMES {
-        tracing::warn!(
-            count = entries.len(),
-            "game list exceeds wire cap; truncating to {}",
-            wire::MAX_GAMES
-        );
-    }
-    let entries: Vec<wire::list::Entry<'_>> = entries
-        .iter()
-        .map(|entry| wire::list::Entry {
-            state: entry.state.into(),
-            id: &entry.id,
-        })
-        .collect();
-    encoded(2 + entries.len() * 13, |out| {
-        wire::list::encode(&entries, out)
-    })
-}
-
 /// The most games of one league that are sent with a row.
-pub const MAX_LIST_ROWS: usize = 48;
+pub(crate) const MAX_LIST_ROWS: usize = 48;
 
-/// The largest version-3 list body a unit can receive: its 4,096-byte response
+/// The largest list body a unit can receive: its 4,096-byte response
 /// buffer less the 512 bytes it allows for the header block
 /// (`RESPONSE_BYTES`, `MAX_HEADER_BLOCK` in `scoreboard-model`'s `poll.rs`).
-pub const MAX_LIST_BODY_BYTES: usize = 3584;
+pub(crate) const MAX_LIST_BODY_BYTES: usize = 3584;
 
 impl From<InningArrow> for wire::games::InningArrow {
     fn from(arrow: InningArrow) -> Self {
@@ -156,15 +133,14 @@ impl<'a> From<&'a GameListEntry> for wire::games::Game<'a> {
     }
 }
 
-/// Encode the games list, version 3, cut to what a unit can take. No handler
-/// serves it: fielded firmware reads version 2 and refuses this one.
+/// Encode the games list, cut to what a unit can take.
 ///
 /// Games in play matter most, then those still to start, then finished ones,
 /// feed order within each. From the far end of that priority the rows past
 /// [`MAX_LIST_ROWS`] go first, then rows until the body fits
 /// [`MAX_LIST_BODY_BYTES`], then whole games. What is left stays in feed
 /// order, and anything dropped is logged.
-pub fn encode_game_list_v3(entries: &[GameListEntry]) -> Vec<u8> {
+pub(crate) fn encode_game_list(entries: &[GameListEntry]) -> Vec<u8> {
     let mut games: Vec<Option<wire::games::Game<'_>>> =
         entries.iter().map(|entry| Some(entry.into())).collect();
 

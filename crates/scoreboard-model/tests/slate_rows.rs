@@ -2,9 +2,7 @@
 
 mod common;
 
-use common::{
-    game, order, pin_on, receive, refresh, rowless, scores, slate, sources, version_2, version_3,
-};
+use common::{game, list_body, order, pin_on, receive, refresh, rowless, scores, slate, sources};
 use scoreboard_model::color::Rgb888;
 use scoreboard_model::poll::{Course, Plan, Turned};
 use scoreboard_model::slate::{LISTED_ID, MAX_ROWS, MAX_SLATE, Settled};
@@ -71,27 +69,12 @@ fn a_row_costs_what_the_budget_says() {
 }
 
 #[test]
-fn both_list_versions_are_read_and_the_older_one_has_no_rows() {
-    let mut slate = slate();
-    let old = version_2(&[(Final, "1"), (Live, "2")]);
-    assert_eq!(receive(&mut slate, 0, &old), Ok(0));
-    assert_eq!(order(&slate), ["2", "1"]);
-    assert_eq!(scores(&slate), [None, None]);
-    assert!(!slate.short_of_rows(0), "none was sent, so none is owed");
-
-    // The backend moves to version 3 under a running unit, and back.
-    let new = version_3(&[game(Final, "1", TEAMS, 4), game(Live, "2", TEAMS, 5)]);
-    assert_eq!(receive(&mut slate, 0, &new), Ok(0));
-    assert_eq!(scores(&slate), [Some(5), Some(4)]);
-    assert_eq!(receive(&mut slate, 0, &old), Ok(0));
-    assert_eq!(scores(&slate), [None, None]);
-}
-
-#[test]
-fn a_body_that_is_neither_version_is_an_error_and_names_no_game() {
+fn a_body_of_another_version_is_an_error_and_names_no_game() {
     let mut slate = slate();
     refresh(&mut slate, 0, &[game(Final, "1", TEAMS, 0)]);
-    for body in [&b""[..], b"{\"games\":[]}", &[4, 0]] {
+    // Among them a list of ids and states behind version byte 2, which is what
+    // a backend rolled back past version 3 serves.
+    for body in [&b""[..], b"{\"games\":[]}", b"\x02\x01\x02\x011", &[4, 0]] {
         assert!(receive(&mut slate, 0, body).is_err());
         assert!(slate.is_empty());
     }
@@ -102,7 +85,7 @@ fn an_id_too_long_to_keep_is_skipped_and_counted_and_never_cut() {
     let longest = "1234567890";
     assert_eq!(longest.len(), LISTED_ID);
     let mut slate = slate();
-    let body = version_3(&[
+    let body = list_body(&[
         game(Final, "12345678901", TEAMS, 1),
         game(Final, longest, TEAMS, 2),
         rowless(Final, "123456789012"),
@@ -393,12 +376,12 @@ fn a_full_frozen_slate_leaves_new_games_out_and_updates_the_rest() {
 }
 
 #[test]
-fn a_day_of_version_2_lists_polls_and_has_no_list_to_open() {
+fn a_day_without_a_single_row_polls_and_has_no_list_to_open() {
     let mut course = Course::new();
     course.set_sources(&sources());
     let plan = course.begin(0, 60_000);
     assert_eq!(plan, Plan::Start);
-    let body = version_2(&[(Final, "401000001"), (Live, "401000002")]);
+    let body = list_body(&[rowless(Final, "401000001"), rowless(Live, "401000002")]);
     scoreboard_model::WireFeed
         .list(&body, &mut course.update_source(0))
         .unwrap();

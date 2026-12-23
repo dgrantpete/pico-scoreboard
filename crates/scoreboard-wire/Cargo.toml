@@ -11,3 +11,8 @@ description = "Packed binary wire format shared by the scoreboard backend and fi
 alloc = []
 
 [dependencies]
+
+[dev-dependencies]
+# `tests/fielded_list.rs` holds its copies of released source to their digests.
+sha2 = "0.10"
+hex = "0.4"

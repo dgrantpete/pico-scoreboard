@@ -57,19 +57,22 @@ use crate::text::{Text, set_capped, set_line, set_plain, write_args};
 /// derivation is not: **the games list is the largest body, not the logo**, and
 /// it is the only one that scales with anything.
 ///
-/// A list entry is `u8 state` + `u8 length` + the id
-/// ([`list`](scoreboard_wire::list)), and the count is a `u8`, so the format's
-/// own ceiling is [`MAX_GAMES`](scoreboard_wire::MAX_GAMES) entries. ESPN game
-/// ids are nine digits across every league the corpus covers
-/// ([`MAX_GAME_ID_BYTES`], asserted against it), so:
+/// The format alone does not bound it to this buffer: 255 games with a row
+/// each ([`games`](scoreboard_wire::games)) would be nearly four times its size. The
+/// backend does, by leaving rows out until the body is no larger than this
+/// buffer less [`MAX_HEADER_BLOCK`] (its own tests hold the two sides' numbers
+/// equal). It never has to leave out a game: ESPN game ids are nine digits
+/// across every league the corpus covers ([`MAX_GAME_ID_BYTES`], asserted
+/// against it), so:
 ///
 /// | | bytes |
 /// |---|---:|
-/// | list body at the format's ceiling: `2 + 255 × (2 + 9)` | 2,807 |
+/// | list body with no rows at the format's ceiling: `2 + 255 × (3 + 9)` | 3,062 |
+/// | list body as the backend caps it | 3,584 |
 /// | HTTP response header block, measured against the deployed backend | 386 |
-/// | **worst case** | **3,193** |
+/// | **worst case** | **3,970** |
 /// | [`RESPONSE_BYTES`] | 4,096 |
-/// | spare | 903 |
+/// | spare | 126 |
 ///
 /// The header block counts because reqwless reads headers and body into the
 /// same caller-owned buffer — it parses the headers in place, then moves the

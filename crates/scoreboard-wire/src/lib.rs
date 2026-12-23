@@ -11,8 +11,10 @@
 //! at a char boundary if they exceed [`MAX_STRING_BYTES`]. No trailing bytes
 //! follow the last field.
 //!
-//! `WIRE_VERSION = 2` and is **frozen**: devices in the field decode this
-//! layout, so a byte-level change is a breaking change, not a refactor.
+//! The layouts are **frozen**: devices in the field decode them, so a
+//! byte-level change is a breaking change, not a refactor. The game details
+//! ([`WIRE_VERSION`]) and the games list ([`games::LIST_VERSION`]) are
+//! versioned apart.
 //!
 //! There is one layout per payload and state, and nothing to negotiate about
 //! it. Released firmware still asks for game details with a media-type
@@ -26,9 +28,8 @@
 //! ([`GameState`]: `0 = pregame`, `1 = live`, `2 = final`). The variant payload
 //! follows at offset 2. The firmware picks the *sport* parser from the endpoint
 //! it polled, not by sniffing bytes; only the state is discriminated on the
-//! wire. The games list ([`list`]) uses the same version byte and state codes.
-//! Its version 3 ([`games`]) uses the same state codes behind its own version
-//! byte, [`games::LIST_VERSION`].
+//! wire. The games list ([`games`]) uses the same state codes behind its own
+//! version byte.
 //!
 //! # Both directions
 //!
@@ -58,7 +59,6 @@ pub mod error;
 pub mod football;
 pub mod games;
 pub mod hockey;
-pub mod list;
 pub mod mlb;
 pub mod soccer;
 
@@ -72,6 +72,7 @@ pub use error::{BufferFull, DecodeError, DecodeErrorKind};
 /// The `Accept` / `Content-Type` value that selects this format over JSON.
 pub const STRUCT_CONTENT_TYPE: &str = "application/x-scoreboard-struct";
 
+/// The version byte of every game detail.
 pub const WIRE_VERSION: u8 = 2;
 
 /// `u8 version` + `u8 state`.

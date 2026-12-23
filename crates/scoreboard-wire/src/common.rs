@@ -5,8 +5,7 @@ use crate::codec::{Reader, Sink, SinkExt, color_pairs, le_u16};
 use crate::error::{BufferFull, DecodeError, DecodeErrorKind};
 use crate::{HEADER_LEN, MAX_LINE_SCORE, WIRE_VERSION};
 
-/// Which payload follows the header. Also the per-entry tag in the games list
-/// and the state half of the backend's ETag cache tokens.
+/// Which payload follows the header. Also each game's state in the games list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GameState {
     Pregame,
@@ -142,14 +141,9 @@ pub(crate) fn read_version(buf: &[u8], expected: u8) -> Result<(), DecodeError> 
     }
 }
 
-/// [`read_version`] for everything at [`WIRE_VERSION`].
-pub(crate) fn read_header_version(buf: &[u8]) -> Result<(), DecodeError> {
-    read_version(buf, WIRE_VERSION)
-}
-
 /// Validate the 2-byte header and return the state the payload claims.
 pub(crate) fn read_header(buf: &[u8]) -> Result<GameState, DecodeError> {
-    read_header_version(buf)?;
+    read_version(buf, WIRE_VERSION)?;
     let state = *buf
         .get(1)
         .ok_or_else(|| DecodeError::at(1, DecodeErrorKind::Truncated("state byte")))?;

@@ -11,7 +11,8 @@ use crate::shared::team::TeamState;
 /// which detail payload to expect and to order its rotation (finals, then
 /// pregames) when no game is live.
 ///
-/// The packed list fielded units read carries the id and the state alone.
+/// The packed list carries the same, less the rows it has no room for
+/// (`encode_game_list` in `wire.rs`).
 #[derive(Serialize, ToSchema, Clone, PartialEq, Eq, Debug)]
 pub struct GameListEntry {
     pub id: String,
@@ -54,19 +55,6 @@ pub enum GameState {
     Pregame,
     Live,
     Final,
-}
-
-impl GameState {
-    /// The single source of the numeric state code, shared by the ETag cache
-    /// tokens (`"{id}:{code}"`) and the wire `state` byte. Pregame=0, Live=1,
-    /// Final=2.
-    pub fn code(self) -> u8 {
-        match self {
-            GameState::Pregame => 0,
-            GameState::Live => 1,
-            GameState::Final => 2,
-        }
-    }
 }
 
 #[derive(Serialize, ToSchema)]

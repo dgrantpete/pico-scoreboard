@@ -167,6 +167,7 @@ dependencies = [
  "reqwest",
  "scoreboard-espn",
  "scoreboard-hardware",
+ "scoreboard-model",
  "scoreboard-wire",
  "serde",
  "serde_json",
@@ -2226,6 +2227,10 @@ dependencies = [
 [[package]]
 name = "scoreboard-wire"
 version = "0.1.0"
+dependencies = [
+ "hex",
+ "sha2",
+]
 
 [[package]]
 name = "security-framework"

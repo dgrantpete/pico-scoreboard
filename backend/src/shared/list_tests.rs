@@ -1,18 +1,17 @@
-//! The games list as the backend builds it: what the packed version-2 list
-//! must not notice, what the version-3 list drops when a slate is too long,
-//! and what changes each representation's ETag.
+//! The games list as the backend builds it: what the packed list drops when a
+//! slate is too long, what changes each representation's ETag, and what
+//! released firmware is answered. What a unit makes of it is `device_tests.rs`.
 
 use axum::body::to_bytes;
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use scoreboard_wire::{self as wire, games};
+use sha1::{Digest, Sha1};
 
 use crate::shared::etag::{games_response, list_body_etag};
 use crate::shared::game::{GameListEntry, GameRow, GameState, InningArrow};
+use crate::shared::handler::list_response;
 use crate::shared::team::{TeamColors, TeamState};
-use crate::shared::wire::{
-    MAX_LIST_BODY_BYTES, MAX_LIST_ROWS, encode_game_list, encode_game_list_v3,
-};
-use crate::wire_corpus::game_lists;
+use crate::shared::wire::{MAX_LIST_BODY_BYTES, MAX_LIST_ROWS, encode_game_list};
 
 fn team(abbreviation: &str, score: u32) -> TeamState {
     TeamState {
@@ -55,7 +54,7 @@ fn slate(count: usize) -> Vec<GameListEntry> {
 fn decoded(bytes: &[u8]) -> Vec<games::Game<'_>> {
     games::decode(bytes)
         .and_then(Iterator::collect)
-        .expect("a valid version-3 list")
+        .expect("a valid list")
 }
 
 fn with_state(games: &[games::Game<'_>], state: GameState) -> (usize, usize) {
@@ -70,35 +69,6 @@ fn assert_feed_order(games: &[games::Game<'_>]) {
         games.windows(2).all(|pair| pair[0].id < pair[1].id),
         "feed order kept"
     );
-}
-
-// ------------------------------------------------- version 2 is untouched
-
-/// The list a fielded unit reads holds ids and states and nothing of the row.
-#[tokio::test]
-async fn the_packed_list_and_its_tag_ignore_the_row() {
-    for (league, entries) in game_lists() {
-        let bare: Vec<GameListEntry> = entries
-            .iter()
-            .map(|entry| GameListEntry {
-                id: entry.id.clone(),
-                state: entry.state,
-                stopped: false,
-                arrow: None,
-                called_off: false,
-                row: None,
-            })
-            .collect();
-        let body = encode_game_list(&entries);
-        assert_eq!(body, encode_game_list(&bare), "{league}");
-        assert_eq!(body[0], wire::WIRE_VERSION, "{league}");
-
-        let full = games_response(entries, None, true);
-        let bare = games_response(bare, None, true);
-        assert_eq!(full.headers(), bare.headers(), "{league}");
-        let sent = to_bytes(full.into_body(), usize::MAX).await.unwrap();
-        assert_eq!(sent, body, "{league}");
-    }
 }
 
 // ------------------------------------------------------------ the JSON form
@@ -152,27 +122,44 @@ async fn the_json_list_carries_the_row_under_a_tag_of_its_own() {
 
     let again = games_response(list.clone(), Some(&tag), false);
     assert_eq!(again.status(), StatusCode::NOT_MODIFIED);
-    // The packed list does not change with a score; the JSON one does.
     let mut scored = list.clone();
     scored[0].row.as_mut().unwrap().home.score += 2;
-    let packed = games_response(list, None, true);
-    let packed_tag = packed.headers()[header::ETAG].to_str().unwrap();
-    assert_eq!(
-        games_response(scored.clone(), Some(packed_tag), true).status(),
-        StatusCode::NOT_MODIFIED
-    );
     assert_eq!(
         games_response(scored, Some(&tag), false).status(),
         StatusCode::OK
     );
+    assert_eq!(
+        games_response(list, Some(&tag), true).status(),
+        StatusCode::OK,
+        "one representation's tag says nothing of the other"
+    );
 }
 
-// ------------------------------------------------------- the version-3 caps
+/// Why the JSON list does not share the packed list's tag: a finished game
+/// past the row cap can change without one packed byte moving.
+#[test]
+fn a_row_the_packed_list_leaves_out_still_changes_the_json_tag() {
+    let before = slate(70);
+    let mut after = before.clone();
+    let last_final = after
+        .iter_mut()
+        .rfind(|entry| entry.state == GameState::Final)
+        .unwrap();
+    last_final.row.as_mut().unwrap().home.score += 1;
+
+    let tag = |list: &[GameListEntry], packed| {
+        games_response(list.to_vec(), None, packed).headers()[header::ETAG].clone()
+    };
+    assert_eq!(tag(&before, true), tag(&after, true));
+    assert_ne!(tag(&before, false), tag(&after, false));
+}
+
+// ------------------------------------------------------- the caps
 
 #[test]
 fn a_slate_within_the_caps_keeps_every_row() {
     let slate = slate(MAX_LIST_ROWS);
-    let bytes = encode_game_list_v3(&slate);
+    let bytes = encode_game_list(&slate);
     let expected: Vec<games::Game<'_>> = slate.iter().map(Into::into).collect();
     assert_eq!(decoded(&bytes), expected);
 }
@@ -182,7 +169,7 @@ fn a_slate_within_the_caps_keeps_every_row() {
 #[test]
 fn past_the_row_cap_finished_games_lose_theirs_first() {
     let slate = slate(70);
-    let bytes = encode_game_list_v3(&slate);
+    let bytes = encode_game_list(&slate);
     let games = decoded(&bytes);
     assert!(bytes.len() <= MAX_LIST_BODY_BYTES);
     assert_eq!(games.len(), 70);
@@ -203,7 +190,7 @@ fn past_the_row_cap_finished_games_lose_theirs_first() {
 /// rows well under their cap and no game is lost.
 #[test]
 fn past_the_byte_limit_rows_go_before_games() {
-    let bytes = encode_game_list_v3(&slate(255));
+    let bytes = encode_game_list(&slate(255));
     let games = decoded(&bytes);
     assert!(bytes.len() <= MAX_LIST_BODY_BYTES);
     assert_eq!(games.len(), 255);
@@ -225,7 +212,7 @@ fn when_no_row_fits_whole_games_go() {
     for entry in &mut slate {
         entry.id = format!("{:0>30}", entry.id);
     }
-    let bytes = encode_game_list_v3(&slate);
+    let bytes = encode_game_list(&slate);
     let games = decoded(&bytes);
     assert!(bytes.len() <= MAX_LIST_BODY_BYTES);
     assert_feed_order(&games);
@@ -243,7 +230,7 @@ fn past_the_count_byte_the_least_urgent_games_go() {
     for (id, entry) in slate.iter_mut().enumerate() {
         entry.id = format!("{id:09}");
     }
-    let bytes = encode_game_list_v3(&slate);
+    let bytes = encode_game_list(&slate);
     let games = decoded(&bytes);
     assert_eq!(games.len(), wire::MAX_GAMES);
     assert_feed_order(&games);
@@ -262,16 +249,16 @@ fn the_row_cap_of_worst_rows_fits() {
         row.home.abbreviation = "ABCDEFGH".to_owned();
         row.status = "F/2OT".to_owned();
     }
-    let bytes = encode_game_list_v3(&slate);
+    let bytes = encode_game_list(&slate);
     let games = decoded(&bytes);
     assert_eq!(games.len(), 58);
     assert_eq!(with_state(&games, GameState::Live), (58, MAX_LIST_ROWS));
 }
 
-// ------------------------------------------------------ the version-3 ETag
+// ------------------------------------------------------ the packed ETag
 
 #[test]
-fn every_row_field_changes_the_version_3_tag() {
+fn every_row_field_changes_the_packed_tag() {
     type Change = fn(&mut GameListEntry);
     fn row(entry: &mut GameListEntry) -> &mut GameRow {
         entry.row.as_mut().unwrap()
@@ -300,7 +287,7 @@ fn every_row_field_changes_the_version_3_tag() {
         ("status", |e| row(e).status = "OT".to_owned()),
     ];
     let tag =
-        |entry: &GameListEntry| list_body_etag(&encode_game_list_v3(std::slice::from_ref(entry)));
+        |entry: &GameListEntry| list_body_etag(&encode_game_list(std::slice::from_ref(entry)));
     let before = game(1, GameState::Live);
     let mut seen = vec![tag(&before)];
     for (what, change) in changes {
@@ -312,14 +299,38 @@ fn every_row_field_changes_the_version_3_tag() {
     }
 }
 
-/// Were they equal, old firmware asking about an empty league would be told
-/// nothing had changed, and never learn that it cannot read the new list.
+// ------------------------------------------- what released firmware is sent
+
+/// Whatever a request says, there is one packed list. Released firmware is the
+/// case that matters: it holds a tag made from the ids and states of the list
+/// it last read, and a 304 to it would leave it on that list, polling happily,
+/// never learning that it cannot read the new one. The empty league is the
+/// near miss: its old tag is the hash of an empty string.
 #[tokio::test]
-async fn an_empty_list_has_a_different_tag_in_each_version() {
-    let v3 = list_body_etag(&encode_game_list_v3(&[]));
-    assert_eq!(v3.len(), 16);
-    let v2 = games_response(Vec::new(), None, true);
-    assert_ne!(v2.headers()[header::ETAG], format!("\"{v3}\"").as_str());
+async fn released_firmware_is_sent_the_body_and_never_a_304() {
+    let hash = |text: &str| hex::encode(&Sha1::digest(text.as_bytes())[..8]);
+    let live = game(1, GameState::Live);
+    let cases = [(Vec::new(), hash("")), (vec![live], hash("000000001:1"))];
+    assert_eq!(cases[0].1, "da39a3ee5e6b4b0d");
+    for (list, held) in cases {
+        let body = encode_game_list(&list);
+        for accept in [
+            "application/x-scoreboard-struct",
+            "application/x-scoreboard-struct; ext=2",
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::ACCEPT, accept.parse().unwrap());
+            headers.insert(
+                header::IF_NONE_MATCH,
+                format!("\"{held}\"").parse().unwrap(),
+            );
+            let response = list_response(list.clone(), &headers);
+            assert_eq!(response.status(), StatusCode::OK, "{accept}");
+            let sent = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            assert_eq!(sent, body, "{accept}");
+            assert_eq!(sent[0], games::LIST_VERSION);
+        }
+    }
 }
 
 // ------------------------------------------------------ the abbreviation cut

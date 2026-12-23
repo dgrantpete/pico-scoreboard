@@ -6286,10 +6286,11 @@ fn a_change_of_leagues_starts_the_course_over() {
 // -- Receive buffer sizing ------------------------------------------------
 
 /// [`poll::RESPONSE_BYTES`]'s derivation, checked against the corpus rather
-/// than asserted in a comment. The binding case is a games list at the wire
-/// format's own ceiling — not the logo `api_client.py` sized against.
+/// than asserted in a comment. Every game the wire format can count fits,
+/// though not every game's row: the backend leaves those out to fit, and its
+/// tests hold its limit to this buffer.
 #[test]
-fn the_receive_buffer_holds_the_largest_list_the_wire_format_can_encode() {
+fn the_receive_buffer_holds_every_game_a_list_can_name() {
     let longest = corpus()
         .iter()
         .map(|(name, bytes)| {
@@ -6307,11 +6308,12 @@ fn the_receive_buffer_holds_the_largest_list_the_wire_format_can_encode() {
         "game ids changed length; re-derive poll::RESPONSE_BYTES"
     );
 
-    // `u8 version` + `u8 count`, then per entry `u8 state` + `u8 length` + id.
-    let worst_list = 2 + scoreboard_wire::MAX_GAMES * (2 + poll::MAX_GAME_ID_BYTES);
+    // `u8 version` + `u8 count`, then per game `u8 state` + `u8 flags` +
+    // `u8 length` + id.
+    let worst_list = 2 + scoreboard_wire::MAX_GAMES * (3 + poll::MAX_GAME_ID_BYTES);
     assert!(
         worst_list + poll::MAX_HEADER_BLOCK <= poll::RESPONSE_BYTES,
-        "a full games list plus its headers is {} B, over the {} B buffer",
+        "a games list without rows plus its headers is {} B, over the {} B buffer",
         worst_list + poll::MAX_HEADER_BLOCK,
         poll::RESPONSE_BYTES
     );

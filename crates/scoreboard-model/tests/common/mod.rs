@@ -6,7 +6,7 @@
 
 use scoreboard_model::{LeagueId, Slate, Sport, WireFeed};
 use scoreboard_wire::games::{self, Game, Row};
-use scoreboard_wire::{DecodeError, GameState, SliceSink, TeamColors, TeamState, list};
+use scoreboard_wire::{DecodeError, GameState, SliceSink, TeamColors, TeamState};
 
 pub fn sources() -> Vec<LeagueId> {
     vec![
@@ -61,23 +61,10 @@ pub fn game<'a>(
     }
 }
 
-pub fn version_3(games: &[Game<'_>]) -> Vec<u8> {
+pub fn list_body(games: &[Game<'_>]) -> Vec<u8> {
     let mut buffer = vec![0; 32 * 1024];
     let mut sink = SliceSink::new(&mut buffer);
     games::encode(games, &mut sink).unwrap();
-    let written = sink.written().len();
-    buffer.truncate(written);
-    buffer
-}
-
-pub fn version_2(games: &[(GameState, &str)]) -> Vec<u8> {
-    let entries: Vec<list::Entry<'_>> = games
-        .iter()
-        .map(|&(state, id)| list::Entry { state, id })
-        .collect();
-    let mut buffer = vec![0; 32 * 1024];
-    let mut sink = SliceSink::new(&mut buffer);
-    list::encode(&entries, &mut sink).unwrap();
     let written = sink.written().len();
     buffer.truncate(written);
     buffer
@@ -92,7 +79,7 @@ pub fn receive(slate: &mut Slate, source: u8, body: &[u8]) -> Result<u8, DecodeE
 }
 
 pub fn refresh(slate: &mut Slate, source: u8, games: &[Game<'_>]) {
-    receive(slate, source, &version_3(games)).unwrap();
+    receive(slate, source, &list_body(games)).unwrap();
 }
 
 /// Every game in the order a knob walks them.

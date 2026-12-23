@@ -12,8 +12,7 @@ use std::{format, vec, vec::Vec};
 use crate::error::{DecodeError, DecodeErrorKind};
 use crate::{
     BufferFull, FinalTeam, GameState, LastPlay, LivePhase, Record, Side, SliceSink, TeamColors,
-    TeamState, basketball, clamp_temperature, football, games, hockey, list, mlb, saturate_score,
-    soccer,
+    TeamState, basketball, clamp_temperature, football, games, hockey, mlb, saturate_score, soccer,
 };
 
 /// Every corpus payload fits comfortably; the largest is a soccer live game
@@ -192,47 +191,6 @@ fn mlb_final_uneven_line_scores() {
 }
 
 // --- Games list ---
-
-const GOLDEN_LIST: &str = "0203000934303135373037323901093430313537303030310209343031353730303032";
-
-fn list_entries() -> [list::Entry<'static>; 3] {
-    [
-        list::Entry {
-            state: GameState::Pregame,
-            id: "401570729",
-        },
-        list::Entry {
-            state: GameState::Live,
-            id: "401570001",
-        },
-        list::Entry {
-            state: GameState::Final,
-            id: "401570002",
-        },
-    ]
-}
-
-#[test]
-fn game_list_mixed_states() {
-    let entries = list_entries();
-    assert_eq!(encoded(|out| list::encode(&entries, out)), GOLDEN_LIST);
-
-    let bytes = unhex(GOLDEN_LIST);
-    let iter = list::decode(&bytes).unwrap();
-    assert_eq!(iter.remaining(), 3);
-    let decoded: Vec<list::Entry<'_>> = iter.map(|entry| entry.unwrap()).collect();
-    assert_eq!(decoded, entries.to_vec());
-}
-
-#[test]
-fn empty_game_list_round_trips() {
-    let encoded_empty = encoded(|out| list::encode(&[], out));
-    assert_eq!(encoded_empty, "0200");
-    let bytes = unhex(&encoded_empty);
-    assert_eq!(list::decode(&bytes).unwrap().count(), 0);
-}
-
-// --- Games list, version 3 ---
 //
 // The golden was packed by a separate script from the layout tables in
 // `games.rs`, before this encoder ran.
@@ -323,10 +281,9 @@ fn games_golden_in_both_directions() {
 }
 
 #[test]
-fn games_empty_list_differs_from_the_version_2_one() {
+fn games_empty_list_round_trips() {
     let empty = encoded(|out| games::encode(&[], out));
     assert_eq!(empty, "0300");
-    assert_ne!(empty, encoded(|out| list::encode(&[], out)));
     assert_eq!(decode_games(&unhex(&empty)).unwrap(), []);
 }
 
@@ -429,7 +386,8 @@ fn games_past_the_count_byte_are_dropped() {
 #[test]
 fn games_other_versions_are_rejected_by_name() {
     assert_eq!(games_err(&[]).kind, DecodeErrorKind::Empty);
-    let error = games_err(&unhex(GOLDEN_LIST));
+    // One game as released backends list it: a state and an id.
+    let error = games_err(&unhex("02010209343031353730303032"));
     assert_eq!(
         error,
         DecodeError {
@@ -450,16 +408,6 @@ fn games_other_versions_are_rejected_by_name() {
             found: b'[',
             expected: 3,
         }
-    );
-
-    // And the other way: what fielded firmware says of a version-3 list.
-    let bytes = unhex(GOLDEN_GAMES);
-    let Err(error) = list::decode(&bytes) else {
-        panic!("a version-2 decoder must refuse a version-3 list");
-    };
-    assert_eq!(
-        format!("{error}"),
-        "@0: unsupported wire version 3 (expected 2)"
     );
 }
 
@@ -3016,47 +2964,6 @@ fn out_of_range_enum_codes_are_rejected() {
                 field: "full-time flavor",
                 code: 3,
             },
-        }
-    );
-}
-
-#[test]
-fn game_list_failures_stop_iteration() {
-    // Count claims three entries; only one is present.
-    let mut bytes = unhex(GOLDEN_LIST);
-    bytes.truncate(13);
-    let mut iter = list::decode(&bytes).unwrap();
-    assert!(iter.next().unwrap().is_ok());
-    assert!(iter.next().unwrap().is_err());
-    assert!(iter.next().is_none());
-
-    // A state byte outside 0..=2.
-    let mut bad_state = unhex(GOLDEN_LIST);
-    bad_state[2] = 5;
-    let mut iter = list::decode(&bad_state).unwrap();
-    assert_eq!(
-        iter.next().unwrap().unwrap_err(),
-        DecodeError {
-            offset: 2,
-            kind: DecodeErrorKind::InvalidCode {
-                field: "game state",
-                code: 5,
-            },
-        }
-    );
-
-    // Trailing bytes surface after the declared entries are read.
-    let mut trailing = unhex(GOLDEN_LIST);
-    let end = trailing.len();
-    trailing.push(0);
-    let iter = list::decode(&trailing).unwrap();
-    let results: Vec<_> = iter.collect();
-    assert_eq!(results.len(), 4);
-    assert_eq!(
-        results[3].unwrap_err(),
-        DecodeError {
-            offset: end,
-            kind: DecodeErrorKind::Trailing(1),
         }
     );
 }

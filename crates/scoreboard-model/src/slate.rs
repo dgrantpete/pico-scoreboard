@@ -37,7 +37,7 @@
 //!
 //! # Rows
 //!
-//! A version-3 list says of each game what one line of an on-screen list shows
+//! A games list says of each game what one line of an on-screen list shows
 //! ([`SlateRow`]). The rows live in a pool smaller than the slate
 //! ([`MAX_ROWS`]), so an entry names its row by slot, and on a day with more
 //! games than that the finished ones go without first. A game without a row is

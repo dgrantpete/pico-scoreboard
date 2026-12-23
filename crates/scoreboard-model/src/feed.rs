@@ -3,9 +3,7 @@
 //! into games*, not about fetching: URLs, ETags, sockets and retry policy stay
 //! in the app, where the I/O is.
 
-use scoreboard_wire::{
-    DecodeError, GameState, WIRE_VERSION, basketball, football, games, hockey, list, mlb, soccer,
-};
+use scoreboard_wire::{DecodeError, GameState, basketball, football, games, hockey, mlb, soccer};
 
 pub use crate::snapshot::Sport;
 
@@ -241,29 +239,9 @@ impl WireFeed {
 
     /// Decode a games list, handing each game to `sink` in feed order.
     ///
-    /// Both versions are read, told apart by their version byte. Version 2 is
-    /// a state and an id, so its games have no row.
-    ///
     /// A visitor rather than an iterator: the consumer is a fixed-capacity
     /// slate that may stop early.
     pub fn list(&self, payload: &[u8], sink: &mut dyn ListSink) -> Result<(), DecodeError> {
-        if payload.first() == Some(&WIRE_VERSION) {
-            for entry in list::decode(payload)? {
-                let entry = entry?;
-                let game = games::Game {
-                    state: entry.state,
-                    id: entry.id,
-                    stopped: false,
-                    arrow: None,
-                    called_off: false,
-                    row: None,
-                };
-                if !sink.entry(game) {
-                    break;
-                }
-            }
-            return Ok(());
-        }
         for game in games::decode(payload)? {
             if !sink.entry(game?) {
                 break;

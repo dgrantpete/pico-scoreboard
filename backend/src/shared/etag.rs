@@ -8,23 +8,11 @@ use crate::shared::game::GameListEntry;
 use crate::shared::wire::encode_game_list;
 use scoreboard_wire as wire;
 
-/// First 16 hex chars of SHA-1 over the sorted, comma-joined cache tokens.
-/// Tokens are `"{id}:{state_code}"` per game, so a state flip (pregame →
-/// live) with the same id set busts a client's 304. Mirrors the firmware's
-/// `_compute_index_etag` pattern so both sides agree on truncation length.
-pub(crate) fn compute_games_etag(tokens: &[String]) -> String {
-    let mut sorted: Vec<&str> = tokens.iter().map(String::as_str).collect();
-    sorted.sort_unstable();
-    let joined = sorted.join(",");
-    let digest = Sha1::digest(joined.as_bytes());
-    hex::encode(&digest[..8])
-}
-
 /// First 16 hex chars of SHA-1 over a list body as it is sent, so the tag
-/// changes with every field the body carries — its version byte included,
-/// which is what keeps an empty list of one version from answering 304 to a
-/// client holding another's.
-pub fn list_body_etag(body: &[u8]) -> String {
+/// changes with every field the body carries. Its version byte is one of them:
+/// a unit that cannot read this version must never be told 304, or it would
+/// count its poll as good and not find out that it needs an update.
+pub(crate) fn list_body_etag(body: &[u8]) -> String {
     hex::encode(&Sha1::digest(body)[..8])
 }
 
@@ -41,32 +29,24 @@ pub(crate) fn wants_struct(headers: &HeaderMap) -> bool {
 
 /// Build a 200-or-304 response for a games-list endpoint from the entries,
 /// the client's `If-None-Match` header, and the negotiated format. Shared by
-/// every sport — the list wire encoding is sport-agnostic (`state` + id).
+/// every sport — the list wire encoding is sport-agnostic.
 ///
-/// Each representation has its own ETag (with `Vary: Accept`), because they
-/// carry different things: the packed list's covers ids and states, all it
-/// holds, while the JSON one's covers its whole body, or a browser asking
-/// again would be told a changed score had not changed.
+/// Each representation has its own ETag (with `Vary: Accept`), over its own
+/// body, because they do not carry the same things: the packed list leaves out
+/// the rows a unit has no room for, and under its tag a browser would be told
+/// that a score in one of those had not changed.
 pub(crate) fn games_response(
     entries: Vec<GameListEntry>,
     if_none_match: Option<&str>,
     use_struct: bool,
 ) -> Response {
-    let (etag, content_type, body) = if use_struct {
-        let tokens: Vec<String> = entries
-            .iter()
-            .map(|e| format!("{}:{}", e.id, e.state.code()))
-            .collect();
-        (
-            compute_games_etag(&tokens),
-            wire::STRUCT_CONTENT_TYPE,
-            encode_game_list(&entries),
-        )
+    let (content_type, body) = if use_struct {
+        (wire::STRUCT_CONTENT_TYPE, encode_game_list(&entries))
     } else {
         let body = serde_json::to_vec(&entries).expect("plain fields always serialize");
-        (list_body_etag(&body), "application/json", body)
+        ("application/json", body)
     };
-    let quoted = format!("\"{}\"", etag);
+    let quoted = format!("\"{}\"", list_body_etag(&body));
 
     if if_none_match == Some(quoted.as_str()) {
         return (
@@ -114,13 +94,6 @@ mod tests {
             .unwrap()
     }
 
-    fn tokens(entries: &[GameListEntry]) -> Vec<String> {
-        entries
-            .iter()
-            .map(|e| format!("{}:{}", e.id, e.state.code()))
-            .collect()
-    }
-
     #[tokio::test]
     async fn returns_200_with_etag_when_no_if_none_match() {
         let resp = games_response(
@@ -145,7 +118,7 @@ mod tests {
             ("401570002", GameState::Live),
             ("401570001", GameState::Pregame),
         ]);
-        let tag = format!("\"{}\"", compute_games_etag(&tokens(&list)));
+        let tag = etag_header(&games_response(list.clone(), None, true)).to_string();
         let resp = games_response(list, Some(tag.as_str()), true);
         assert_eq!(resp.status(), StatusCode::NOT_MODIFIED);
         assert_eq!(etag_header(&resp), tag);
@@ -160,7 +133,7 @@ mod tests {
             ("401570001", GameState::Pregame),
             ("401570002", GameState::Live),
         ]);
-        let before_tag = format!("\"{}\"", compute_games_etag(&tokens(&before)));
+        let before_tag = etag_header(&games_response(before, None, true)).to_string();
 
         let after = entries(&[
             ("401570001", GameState::Live),
@@ -173,7 +146,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn struct_list_encodes_version_2_and_per_entry_state() {
+    async fn struct_list_opens_with_its_version_and_count() {
         let list = entries(&[
             ("401570729", GameState::Pregame),
             ("401570001", GameState::Live),
@@ -185,8 +158,8 @@ mod tests {
             wire::STRUCT_CONTENT_TYPE
         );
         let body = to_bytes(resp.into_body(), 4096).await.unwrap();
-        assert_eq!(body[0], wire::WIRE_VERSION);
+        assert_eq!(body[0], wire::games::LIST_VERSION);
         assert_eq!(body[1], 2); // count
-        assert_eq!(body[2], GameState::Pregame.code()); // first entry's state byte
+        assert_eq!(body[2], wire::GameState::Pregame.code()); // first game's state byte
     }
 }

@@ -1138,9 +1138,9 @@ impl Poller {
     ///   thing the warmer proposes forever while the rest of the slate stays
     ///   cold.
     ///
-    /// It learns who is playing from the rows of the games lists. A list
-    /// without rows, which is what a version-2 list is, gives it nothing to do,
-    /// and every crest is fetched when the board first reaches its game.
+    /// It learns who is playing from the rows of the games lists. A game listed
+    /// without a row gives it nothing to do, and its crests are fetched when
+    /// the board first reaches it.
     ///
     /// What it is *not* is a second poller. It commits nothing, publishes
     /// nothing and touches neither the store nor the failure tracker; the only

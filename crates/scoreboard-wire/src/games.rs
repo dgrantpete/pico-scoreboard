@@ -1,6 +1,5 @@
-//! The games list, version 3: each game with what one row of an on-screen list
-//! shows. Identical for every sport, and laid out beside the version-2 list
-//! ([`crate::list`]), whose bytes it does not touch.
+//! The games list (`GET /{sport}/{league}/games`): each game with what one row
+//! of an on-screen list shows. Identical for every sport.
 //!
 //! `u8 version = 3` ([`LIST_VERSION`]), `u8 count`, then per game, in backend
 //! (feed) order:
@@ -33,6 +32,10 @@
 //!
 //! With today's 9-digit ids a game is 12 bytes without a row and at most 60
 //! with one.
+//!
+//! Firmware released before this version reads a list of ids and states behind
+//! version byte 2, and refuses this one at that byte
+//! (`tests/fielded_list.rs`).
 
 use crate::codec::{Reader, Sink, SinkExt, color_pairs, le_u16, le_u32, truncate_utf8};
 use crate::common::{check_flags, invalid_code, out_of_range, read_version};
