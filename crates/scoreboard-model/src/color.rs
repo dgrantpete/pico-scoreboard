@@ -75,7 +75,7 @@ impl Rgb888 {
     /// the remaining gap over the remaining headroom. No result lands one
     /// short.
     ///
-    /// The frozen MicroPython firmware still applies only step 1
+    /// The MicroPython firmware applied only step 1
     /// (`state._team_color_to_rgb565`); the luma floor is Rust-only.
     pub const fn brightened(self) -> Self {
         let (mut red, mut green, mut blue) = (self.0 >> 16 & 0xFF, self.0 >> 8 & 0xFF, self.0 & 0xFF);

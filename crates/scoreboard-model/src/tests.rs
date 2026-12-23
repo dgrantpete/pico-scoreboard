@@ -3604,7 +3604,7 @@ fn the_snapshot_stays_inside_its_budget_line() {
 
 use crate::poll::{
     self, Answer, Course, DETAIL_LINE_CHARS, Due, ErrorScreen, FailureTracker, Friendly,
-    MAX_FAILURES, PIN_ABSENCE_MS, PINNED_LIST_REFRESH_MS, Pacer, Plan, PollError, SkipKind,
+    MAX_FAILURES, PIN_ABSENCE_MS, Pacer, Pace, Plan, PollError, SkipKind,
     SkipMachine, SkipVerdict, TURN_HOLD_MS, TURN_SETTLE_MS, Target, Tick, Transport, TurnSettle,
     Turned, Verdict, Wake,
 };
@@ -4119,13 +4119,19 @@ fn a_turn_holds_a_ticks_fetch_back_until_it_is_five_seconds_old_and_no_longer() 
 
 /// The shipped rotation period.
 const ROTATION_MS: Millis = 60_000;
+/// The quiet period a unit ships with (`quiet_refresh_seconds`).
+const QUIET_MS: Millis = 5 * 60 * 1_000;
+const PACE: Pace = Pace {
+    rotation_ms: ROTATION_MS,
+    quiet_ms: QUIET_MS,
+};
 
 /// A pacer whose first tick is behind it: lists fetched and the dwell begun
 /// at `now_ms`.
 fn started(now_ms: Millis) -> Pacer {
     let mut pacer = Pacer::new();
     assert_eq!(
-        pacer.plan(now_ms, ROTATION_MS, None, false, false),
+        pacer.plan(now_ms, PACE, None, false, false),
         Plan::Start
     );
     pacer.listed(now_ms);
@@ -4143,7 +4149,7 @@ fn the_first_tick_starts_whatever_else_is_asked() {
         (None, false, true),
     ] {
         assert_eq!(
-            pacer.plan(0, ROTATION_MS, skip, jump, pinned),
+            pacer.plan(0, PACE, skip, jump, pinned),
             Plan::Start,
             "there are no lists yet to skip, jump or rotate through"
         );
@@ -4154,11 +4160,11 @@ fn the_first_tick_starts_whatever_else_is_asked() {
 fn an_unpinned_board_rotates_when_its_dwell_is_up_and_only_then() {
     let mut pacer = started(1_000);
     assert_eq!(
-        pacer.plan(1_000 + ROTATION_MS - 1, ROTATION_MS, None, false, false),
+        pacer.plan(1_000 + ROTATION_MS - 1, PACE, None, false, false),
         Plan::Poll
     );
     assert_eq!(
-        pacer.plan(1_000 + ROTATION_MS, ROTATION_MS, None, false, false),
+        pacer.plan(1_000 + ROTATION_MS, PACE, None, false, false),
         Plan::Rotate
     );
     // A rotation whose refresh failed never reports itself, so it is still
@@ -4166,7 +4172,7 @@ fn an_unpinned_board_rotates_when_its_dwell_is_up_and_only_then() {
     assert_eq!(
         pacer.plan(
             1_000 + ROTATION_MS + 30_000,
-            ROTATION_MS,
+            PACE,
             None,
             false,
             false
@@ -4176,7 +4182,7 @@ fn an_unpinned_board_rotates_when_its_dwell_is_up_and_only_then() {
     pacer.listed(100_000);
     pacer.moved(100_000);
     assert_eq!(
-        pacer.plan(100_000 + ROTATION_MS - 1, ROTATION_MS, None, false, false),
+        pacer.plan(100_000 + ROTATION_MS - 1, PACE, None, false, false),
         Plan::Poll
     );
 }
@@ -4187,18 +4193,18 @@ fn a_pinned_board_never_rotates_and_refreshes_its_lists_on_their_own_timer() {
     // Long past its dwell, and pinned: BACKLOG 133's board. It stays, and its
     // lists are refreshed all the same.
     assert_eq!(
-        pacer.plan(PINNED_LIST_REFRESH_MS - 1, ROTATION_MS, None, false, true),
+        pacer.plan(QUIET_MS - 1, PACE, None, false, true),
         Plan::Poll
     );
     assert_eq!(
-        pacer.plan(PINNED_LIST_REFRESH_MS, ROTATION_MS, None, false, true),
+        pacer.plan(QUIET_MS, PACE, None, false, true),
         Plan::Refresh
     );
-    pacer.listed(PINNED_LIST_REFRESH_MS);
+    pacer.listed(QUIET_MS);
     assert_eq!(
         pacer.plan(
-            PINNED_LIST_REFRESH_MS + 30_000,
-            ROTATION_MS,
+            QUIET_MS + 30_000,
+            PACE,
             None,
             false,
             true
@@ -4207,7 +4213,7 @@ fn a_pinned_board_never_rotates_and_refreshes_its_lists_on_their_own_timer() {
         "one refresh, then the timer runs again"
     );
     assert_eq!(
-        pacer.plan(2 * PINNED_LIST_REFRESH_MS, ROTATION_MS, None, false, true),
+        pacer.plan(2 * QUIET_MS, PACE, None, false, true),
         Plan::Refresh
     );
 }
@@ -4218,8 +4224,8 @@ fn a_refresh_that_fails_is_tried_again_on_the_next_tick() {
     for tick in 0..3 {
         assert_eq!(
             pacer.plan(
-                PINNED_LIST_REFRESH_MS + tick * 30_000,
-                ROTATION_MS,
+                QUIET_MS + tick * 30_000,
+                PACE,
                 None,
                 false,
                 true
@@ -4234,18 +4240,18 @@ fn a_refresh_that_fails_is_tried_again_on_the_next_tick() {
 fn a_pinned_game_that_is_gone_refreshes_the_lists_at_once() {
     let mut pacer = started(0);
     assert_eq!(
-        pacer.plan(30_000, ROTATION_MS, None, false, true),
+        pacer.plan(30_000, PACE, None, false, true),
         Plan::Poll
     );
     pacer.game_gone();
     assert_eq!(
-        pacer.plan(60_000, ROTATION_MS, None, false, true),
+        pacer.plan(60_000, PACE, None, false, true),
         Plan::Refresh,
         "the lists still name a game the backend no longer has"
     );
     pacer.listed(60_000);
     assert_eq!(
-        pacer.plan(90_000, ROTATION_MS, None, false, true),
+        pacer.plan(90_000, PACE, None, false, true),
         Plan::Poll
     );
 
@@ -4253,11 +4259,11 @@ fn a_pinned_game_that_is_gone_refreshes_the_lists_at_once() {
     pacer.moved(60_000);
     pacer.game_gone();
     assert_eq!(
-        pacer.plan(90_000, ROTATION_MS, None, false, false),
+        pacer.plan(90_000, PACE, None, false, false),
         Plan::Poll
     );
     assert_eq!(
-        pacer.plan(60_000 + ROTATION_MS, ROTATION_MS, None, false, false),
+        pacer.plan(60_000 + ROTATION_MS, PACE, None, false, false),
         Plan::Rotate
     );
 }
@@ -4269,15 +4275,15 @@ fn a_game_that_stays_missing_hurries_one_refresh_and_then_waits_for_the_timer() 
     // game. The first of them brings one refresh forward.
     pacer.game_gone();
     assert_eq!(
-        pacer.plan(30_000, ROTATION_MS, None, false, true),
+        pacer.plan(30_000, PACE, None, false, true),
         Plan::Refresh
     );
     pacer.listed(30_000);
     pacer.game_gone();
     let mut refreshes = 0;
     let mut now = 60_000;
-    while now < 30_000 + PINNED_LIST_REFRESH_MS {
-        if pacer.plan(now, ROTATION_MS, None, false, true) == Plan::Refresh {
+    while now < 30_000 + QUIET_MS {
+        if pacer.plan(now, PACE, None, false, true) == Plan::Refresh {
             refreshes += 1;
             pacer.listed(now);
         }
@@ -4289,7 +4295,7 @@ fn a_game_that_stays_missing_hurries_one_refresh_and_then_waits_for_the_timer() 
         "the lists have been checked for this absence; they go back to their timer"
     );
     assert_eq!(
-        pacer.plan(now, ROTATION_MS, None, false, true),
+        pacer.plan(now, PACE, None, false, true),
         Plan::Refresh
     );
 }
@@ -4297,15 +4303,15 @@ fn a_game_that_stays_missing_hurries_one_refresh_and_then_waits_for_the_timer() 
 #[test]
 fn a_press_or_a_turn_comes_before_anything_the_clocks_ask_for() {
     let pacer = started(0);
-    let late = 10 * PINNED_LIST_REFRESH_MS;
+    let late = 10 * QUIET_MS;
     for pinned in [false, true] {
         assert_eq!(
-            pacer.plan(late, ROTATION_MS, Some(SkipKind::League), false, pinned),
+            pacer.plan(late, PACE, Some(SkipKind::League), false, pinned),
             Plan::Skip(SkipKind::League),
             "a skip moves a pinned board too"
         );
         assert_eq!(
-            pacer.plan(late, ROTATION_MS, None, true, pinned),
+            pacer.plan(late, PACE, None, true, pinned),
             Plan::Jump,
             "a jump does not wait behind a list refresh"
         );
@@ -4318,12 +4324,12 @@ fn a_jump_starts_the_dwell_over() {
     // The knob stops on a game at 50 s and the pin is released straight away.
     pacer.moved(50_000);
     assert_eq!(
-        pacer.plan(ROTATION_MS, ROTATION_MS, None, false, false),
+        pacer.plan(ROTATION_MS, PACE, None, false, false),
         Plan::Poll,
         "the game the knob chose gets a full dwell before the rotation moves on"
     );
     assert_eq!(
-        pacer.plan(50_000 + ROTATION_MS, ROTATION_MS, None, false, false),
+        pacer.plan(50_000 + ROTATION_MS, PACE, None, false, false),
         Plan::Rotate
     );
 }
@@ -4335,7 +4341,7 @@ fn a_change_of_leagues_starts_over() {
     pacer.restart();
     assert_eq!(pacer, Pacer::new());
     assert_eq!(
-        pacer.plan(5_000, ROTATION_MS, None, false, true),
+        pacer.plan(5_000, PACE, None, false, true),
         Plan::Start
     );
 }
@@ -4455,7 +4461,7 @@ impl Backend {
         during_lists: impl FnOnce(&mut Course),
         during_detail: impl FnOnce(&mut Course),
     ) -> Ticked {
-        let plan = course.begin(now_ms, ROTATION_MS);
+        let plan = course.begin(now_ms, PACE);
         let mut ticked = Ticked {
             plan,
             settled: None,
@@ -4658,7 +4664,7 @@ fn a_pinned_boards_failed_list_pass_neither_stops_its_games_poll_nor_repeats_eve
     // The lists' five minutes come round with every league's list failing.
     backend.lists_up = false;
     let mut now = jumped + POLL_MS;
-    while now < PINNED_LIST_REFRESH_MS {
+    while now < QUIET_MS {
         assert_eq!(backend.tick(&mut course, now).plan, Plan::Poll);
         now += POLL_MS;
     }
@@ -4680,7 +4686,7 @@ fn a_pinned_boards_failed_list_pass_neither_stops_its_games_poll_nor_repeats_eve
     // period on.
     let failed_at = now;
     now += POLL_MS;
-    while now < failed_at + PINNED_LIST_REFRESH_MS {
+    while now < failed_at + QUIET_MS {
         let ticked = backend.tick(&mut course, now);
         assert_eq!(ticked.plan, Plan::Poll);
         assert_eq!(ticked.committed.as_deref(), Some("n-pre"));
@@ -4739,7 +4745,7 @@ fn a_pinned_game_that_stays_missing_costs_one_early_list_pass_and_no_more() {
     let asked_before = backend.asked.len();
     let mut polls = 0;
     now += POLL_MS;
-    while now < checked_at + PINNED_LIST_REFRESH_MS {
+    while now < checked_at + QUIET_MS {
         assert_eq!(backend.tick(&mut course, now).plan, Plan::Poll);
         polls += 1;
         now += POLL_MS;
@@ -5036,7 +5042,7 @@ fn a_pinned_game_absent_for_less_than_the_limit_holds_its_screen_and_resumes_pin
     assert!(
         passes
             .windows(2)
-            .all(|pair| pair[1] - pair[0] == PINNED_LIST_REFRESH_MS),
+            .all(|pair| pair[1] - pair[0] == QUIET_MS),
         "{passes:?}"
     );
     assert!(course.slate().held());
@@ -5179,7 +5185,7 @@ fn a_list_that_names_the_game_again_ends_an_absence_whatever_its_detail_says() {
         &mut backend,
         "n-live",
         now,
-        now + PINNED_LIST_REFRESH_MS,
+        now + QUIET_MS,
     );
     assert_eq!(passes.len(), 1);
     assert!(!course.slate().held());
@@ -5216,7 +5222,7 @@ fn a_detail_that_is_found_ends_an_absence_whatever_the_lists_say() {
     // and three hours on from the first absence must not take it away.
     backend.gone.clear();
     let mut later = now;
-    while later < found_absent + PIN_ABSENCE_MS + PINNED_LIST_REFRESH_MS {
+    while later < found_absent + PIN_ABSENCE_MS + QUIET_MS {
         later += POLL_MS;
         let ticked = backend.tick(&mut course, later);
         assert_eq!(ticked.committed.as_deref(), Some("n-live"), "at {later}");
@@ -5237,7 +5243,7 @@ fn a_pinned_leagues_list_that_does_not_decode_holds_the_pin() {
     backend.garbled = Some(1);
     let mut now = jumped;
     let mut held_since = None;
-    while now < jumped + PIN_ABSENCE_MS + 2 * PINNED_LIST_REFRESH_MS {
+    while now < jumped + PIN_ABSENCE_MS + 2 * QUIET_MS {
         now += POLL_MS;
         let ticked = backend.tick(&mut course, now);
         assert!(!ticked.failed);
@@ -5253,7 +5259,7 @@ fn a_pinned_leagues_list_that_does_not_decode_holds_the_pin() {
     }
     assert_eq!(
         held_since,
-        Some(jumped + PINNED_LIST_REFRESH_MS),
+        Some(jumped + QUIET_MS),
         "held from the first pass that lost the list, on the lists' own clock"
     );
     assert!(course.slate().held());
@@ -5348,7 +5354,7 @@ fn a_game_that_came_back_during_an_outage_is_still_pinned_after_it() {
 
     // Play resumed while the board could not see it.
     play_resumes(&mut backend);
-    for _ in 0..(2 * PINNED_LIST_REFRESH_MS / POLL_MS) {
+    for _ in 0..(2 * QUIET_MS / POLL_MS) {
         now += POLL_MS;
         let ticked = backend.tick(&mut course, now);
         assert_eq!(ticked.committed.as_deref(), Some("n-live"));
@@ -5416,7 +5422,7 @@ fn a_knob_turned_onto_a_game_that_proves_absent_goes_back_to_the_game_on_the_pan
         // nothing held and so nothing that three hours could release.
         let mut now = jumped + POLL_MS;
         let mut passes = Vec::new();
-        while now < jumped + PIN_ABSENCE_MS + 2 * PINNED_LIST_REFRESH_MS {
+        while now < jumped + PIN_ABSENCE_MS + 2 * QUIET_MS {
             now += POLL_MS;
             let ticked = backend.tick(&mut course, now);
             assert_eq!(ticked.asked.as_deref(), Some("m-live"), "at {now} ms");
@@ -5427,11 +5433,11 @@ fn a_knob_turned_onto_a_game_that_proves_absent_goes_back_to_the_game_on_the_pan
                 passes.push(now);
             }
         }
-        assert_eq!(passes[0], jumped + POLL_MS + PINNED_LIST_REFRESH_MS);
+        assert_eq!(passes[0], jumped + POLL_MS + QUIET_MS);
         assert!(
             passes
                 .windows(2)
-                .all(|pair| pair[1] - pair[0] == PINNED_LIST_REFRESH_MS),
+                .all(|pair| pair[1] - pair[0] == QUIET_MS),
             "{passes:?}"
         );
 
@@ -5613,7 +5619,7 @@ fn a_turn_from_a_held_game_onto_a_game_that_is_gone_goes_back_to_holding_it() {
     let early_look = jumped + POLL_MS;
     let hours_up = absent_since + PIN_ABSENCE_MS;
     let released = early_look
-        + (hours_up - early_look).div_ceil(PINNED_LIST_REFRESH_MS) * PINNED_LIST_REFRESH_MS;
+        + (hours_up - early_look).div_ceil(QUIET_MS) * QUIET_MS;
     let (now, passes) = absent_until(
         &mut course,
         &mut backend,
@@ -6010,7 +6016,7 @@ fn a_click_during_a_pinned_boards_failed_list_pass_does_not_end_an_outage() {
 
     // An outage, up to the poll before the pinned board's own look at its
     // lists.
-    let polls = ((PINNED_LIST_REFRESH_MS - pinned) / POLL_MS) as u32;
+    let polls = ((QUIET_MS - pinned) / POLL_MS) as u32;
     let now = panel.outage(&mut backend, &mut course, pinned, polls, "n-live");
     backend.lists_up = false;
     backend.details_up = false;

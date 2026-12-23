@@ -7,18 +7,17 @@
 //!
 //! # Why this is not `/app/manifest`
 //!
-//! `firmware/src/ota.py` polls `/app/manifest`, whose body is `{"sha256":
-//! ..., "size": ...}` and whose bytes are a MicroPython ROMFS image. That
-//! contract is, in its own words, "spoken by every device FOREVER once
-//! flashed", and gift units in the field will keep speaking it long after the
-//! Rust firmware ships. So the Rust fleet gets a **different noun**, not a
-//! version of the same one: `/fw/*` serves a signed whole-flash image for the
-//! active partition, `/app/*` serves a ROMFS, and the day the last gift unit
-//! migrates is the day `/app/*` is deleted — with nothing to rename.
+//! `firmware/src/ota.py` polled `/app/manifest`, whose body is `{"sha256":
+//! ..., "size": ...}` and whose bytes are a MicroPython ROMFS image. Units
+//! still ran that firmware when this one first shipped, so the Rust firmware
+//! got a **different noun**, not a version of the same one: `/fw/*` serves a
+//! signed whole-flash image for the active partition, `/app/*` serves a ROMFS.
+//! No unit runs the MicroPython firmware now (the owner, 2026-12-23), and
+//! `/app/*` can be deleted with nothing to rename.
 //!
-//! A `/v2/app/manifest` would have invited the opposite: eventually somebody
-//! repoints `/app` at the newer thing, and every gift unit downloads a Rust
-//! image into its ROMFS partition.
+//! A `/v2/app/manifest` would have invited somebody to repoint `/app` at the
+//! newer thing, and every MicroPython unit to download a Rust image into its
+//! ROMFS partition.
 //!
 //! # Three fields the MicroPython manifest did not need
 //!

@@ -3,7 +3,8 @@
 > **History only.** Direct-to-ESPN mode (Phase S) was deleted from `main` on
 > 2026-11-08 (BACKLOG 100); the backend is the only data path. The code this
 > document describes is preserved at the git tag `archive/phase-s`. Nothing
-> here describes the current tree or a live plan.
+> here describes the current tree or a live plan. Its "gift fleet" on
+> MicroPython is gone too: no unit runs that firmware (2026-12-23).
 
 Written 2026-08-16, the day the OTA drill closed Phase 4 and the owner asked
 for this handoff. You are building **direct-to-ESPN standalone mode**: the

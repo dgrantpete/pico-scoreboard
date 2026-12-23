@@ -1,6 +1,6 @@
 //! Wire errors. Decode failures carry the byte offset they were detected at and
 //! render as `@29: truncated inside game_id: need 9 bytes, have 3` — the same
-//! diagnostic shape the MicroPython parsers have used since v1, which is worth
+//! diagnostic shape the MicroPython parsers used from v1, which is worth
 //! keeping: on a device the offset is often the only clue available.
 
 use core::fmt;

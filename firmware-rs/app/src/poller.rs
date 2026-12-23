@@ -172,7 +172,7 @@ use scoreboard_input::menu::{
     Action, Button as MenuButton, Changes, Knob, MenuController, Position, Settings,
 };
 use scoreboard_model::poll::{
-    self, Answer, Course, Due, FailureTracker, Health, Lists, Plan, PollError, SkipKind,
+    self, Answer, Course, Due, FailureTracker, Health, Lists, Pace, Plan, PollError, SkipKind,
     SkipVerdict, Target, Tick, Verdict, Wake,
 };
 use scoreboard_model::prefetch::Warmer;
@@ -320,14 +320,17 @@ pub fn health() -> Health {
 /// object the API route mutated.
 struct Cadence {
     poll_interval: Duration,
-    rotation_ms: Millis,
+    pace: Pace,
     base_url: heapless::String<{ crate::net::api_client::URL_BYTES }>,
 }
 
 fn cadence() -> Cadence {
     crate::config::with(|config| Cadence {
         poll_interval: Duration::from_secs(config.display.poll_interval_seconds as u64),
-        rotation_ms: config.display.game_rotation_seconds as Millis * 1_000,
+        pace: Pace {
+            rotation_ms: config.display.game_rotation_seconds as Millis * 1_000,
+            quiet_ms: config.display.quiet_refresh_seconds as Millis * 1_000,
+        },
         base_url: base_url(&config.api.url),
     })
 }
@@ -749,7 +752,7 @@ impl Poller {
         self.board.publish();
 
         // Doubt makes a tick ask for its game and its lists, but with no game
-        // there may be neither: for five minutes on a pinned board, for good
+        // there may be neither: for the quiet period on a pinned board, for good
         // with no sport enabled. The clock is the one question every unit
         // has, so it is asked instead, and a healthy link gets to answer for
         // the request that is still waiting.
@@ -788,7 +791,7 @@ impl Poller {
         // pressed or a knob can come to rest while it is out. Whatever has
         // been asked for by now is this tick's.
         let now = Instant::now().as_millis();
-        let plan = self.board.course.begin(now, cadence.rotation_ms);
+        let plan = self.board.course.begin(now, cadence.pace);
         // What the tick is about to fetch is on the panel while it does: the
         // chosen game loading, or the list an idle rotation passes through.
         self.board.publish();

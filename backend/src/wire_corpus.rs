@@ -4,10 +4,10 @@
 //! shared `scoreboard-espn` streaming extraction plus each sport's adapter —
 //! encoded, and pinned byte-for-byte to a committed golden under
 //! `testdata/wire/`. The goldens are the format's identity contract: they were
-//! captured from the encoder that shipped to the deployed firmware, so any diff
+//! captured from the encoder that units in the field are served by, so any diff
 //! here is a wire break, not a refactor artifact. They are also the input the
-//! future Rust firmware's render-parity harness replays, which is why they are
-//! committed as bytes rather than recomputed.
+//! render crate's golden frames replay, which is why they are committed as bytes
+//! rather than recomputed.
 //!
 //! Regenerate deliberately (and only alongside a version bump, `WIRE_VERSION`
 //! for the details or `games::LIST_VERSION` for the lists):

@@ -123,7 +123,8 @@ COPY --from=builder /app/target/release/backend /app/backend
 # Copy the configuration file (provides defaults; secrets come from env vars)
 COPY --from=builder /app/backend/config /app/config
 
-# Device app ROMFS image for OTA (produced by `tools/build.py publish-app`).
+# The last MicroPython app image (produced by `tools/build.py publish-app`),
+# served at /app/*. No unit runs that firmware.
 # Own layer, after the binary, so app-image-only publishes reuse the cached
 # cargo build. The endpoints 404 gracefully if the image is absent.
 COPY backend/app_dist/ /app/app_dist/

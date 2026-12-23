@@ -12,7 +12,9 @@
 	const POLL_MS = 3000;
 	const MAX_CLIENT_ENTRIES = 500;
 
-	// MicroPython's embedded epoch is 2000-01-01; Unix is 1970. A synced-RTC
+	// For the MicroPython firmware, which no unit runs any more; the Rust
+	// firmware stamps Unix seconds. MicroPython's embedded epoch is
+	// 2000-01-01; Unix is 1970. A synced-RTC
 	// timestamp in this decade is ~8.3e8 on the 2000 epoch vs ~1.7e9 on Unix,
 	// so < 1e9 reliably means "2000 epoch, add the offset".
 	const MICROPYTHON_EPOCH_OFFSET = 946_684_800;

@@ -135,7 +135,7 @@ use picoserve::request::Path;
 use picoserve::response::{IntoResponse, Response, StatusCode, chunked};
 use picoserve::routing::{MethodHandler as _, get, post};
 use picoserve::{ResponseSent, io};
-use scoreboard_config::ConfigPatch;
+use scoreboard_config::{CadenceError, ConfigPatch, QUIET_REFRESH_MAX_S};
 
 use crate::http::scratch::{self, Lease};
 use crate::http::{spa, status::Status};
@@ -589,7 +589,7 @@ fn render_config() -> Option<JsonBody> {
 /// The order matters and is `api_routes.py`'s: validate and merge first, then
 /// re-apply, then echo the config back. A rejected request applies nothing at
 /// all — see [`DeviceConfig::apply`], which checks the cadence against the
-/// merged pair before it moves a single field.
+/// merged periods before it moves a single field.
 async fn put_config(body: ConfigBody) -> impl IntoResponse {
     let patch = match body.0 {
         Some(patch) => patch,
@@ -618,18 +618,37 @@ async fn put_config(body: ConfigBody) -> impl IntoResponse {
     let (applied, planned, colors, level) = match outcome {
         Ok(outcome) => outcome,
         Err(error) => {
-            crate::error!(
-                "api: PUT /api/config rejected, poll {} s is not under rotation {} s",
-                error.poll_interval_seconds,
-                error.game_rotation_seconds
-            );
-            return Either::A(error_response(
-                StatusCode::BAD_REQUEST,
-                // `invalid_cadence` is the code the SPA's settings form keys
-                // its inline error on; the message is for a human reading a
-                // response body.
-                r#"{"error":"invalid_cadence","message":"poll_interval_seconds must be < game_rotation_seconds"}"#,
-            ));
+            // `invalid_cadence` is the code for all three periods; the message
+            // is for a human reading a response body.
+            let body = match error {
+                CadenceError::PollNotUnderRotation {
+                    poll_interval_seconds,
+                    game_rotation_seconds,
+                } => {
+                    crate::error!(
+                        "api: PUT /api/config rejected, poll {} s is not under rotation {} s",
+                        poll_interval_seconds,
+                        game_rotation_seconds
+                    );
+                    r#"{"error":"invalid_cadence","message":"poll_interval_seconds must be < game_rotation_seconds"}"#
+                }
+                CadenceError::QuietRefreshOutOfRange {
+                    quiet_refresh_seconds,
+                    poll_interval_seconds,
+                } => {
+                    const {
+                        assert!(QUIET_REFRESH_MAX_S == 1_800, "the message below names it");
+                    }
+                    crate::error!(
+                        "api: PUT /api/config rejected, quiet refresh {} s is not from poll {} s to {} s",
+                        quiet_refresh_seconds,
+                        poll_interval_seconds,
+                        QUIET_REFRESH_MAX_S
+                    );
+                    r#"{"error":"invalid_cadence","message":"quiet_refresh_seconds must be >= poll_interval_seconds and <= 1800"}"#
+                }
+            };
+            return Either::A(error_response(StatusCode::BAD_REQUEST, body));
         }
     };
 

@@ -4,7 +4,7 @@ mod common;
 
 use common::{game, list_body, order, pin_on, receive, refresh, rowless, scores, slate, sources};
 use scoreboard_model::color::Rgb888;
-use scoreboard_model::poll::{Course, Plan, Turned};
+use scoreboard_model::poll::{Course, Pace, Plan, Turned};
 use scoreboard_model::slate::{LISTED_ID, MAX_ROWS, MAX_SLATE, Settled};
 use scoreboard_model::{Slate, SlateRow};
 use scoreboard_wire::GameState::{Final, Live, Pregame};
@@ -379,7 +379,13 @@ fn a_full_frozen_slate_leaves_new_games_out_and_updates_the_rest() {
 fn a_day_without_a_single_row_polls_and_has_no_list_to_open() {
     let mut course = Course::new();
     course.set_sources(&sources());
-    let plan = course.begin(0, 60_000);
+    let plan = course.begin(
+        0,
+        Pace {
+            rotation_ms: 60_000,
+            quiet_ms: 300_000,
+        },
+    );
     assert_eq!(plan, Plan::Start);
     let body = list_body(&[rowless(Final, "401000001"), rowless(Live, "401000002")]);
     scoreboard_model::WireFeed

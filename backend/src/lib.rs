@@ -151,7 +151,7 @@ use espn::league::AnyLeague;
         (name = "hockey", description = "NHL live game data (ESPN-backed)"),
         (name = "football", description = "Football live game data — NFL + NCAAF (ESPN-backed)"),
         (name = "soccer", description = "Soccer live game data (ESPN-backed)"),
-        (name = "app", description = "Device app OTA image + manifest (MicroPython fleet)"),
+        (name = "app", description = "The retired MicroPython firmware's OTA image + manifest; no unit uses it"),
         (name = "fw", description = "Rust firmware OTA image + manifest"),
         (name = "hw", description = "Hardware descriptions: what is wired to each unit"),
     )
@@ -169,7 +169,7 @@ impl utoipa::Modify for SecurityAddon {
                     utoipa::openapi::security::ApiKey::Header(
                         utoipa::openapi::security::ApiKeyValue::with_description(
                             "X-Api-Key",
-                            "API key for the OTA endpoints only — game data, logos, and /time are unauthenticated (the scoreboard polls them over plain HTTP). /app/* (MicroPython fleet, fetched over TLS) and /fw/* (Rust firmware, fetched over plain HTTP) use SEPARATE keys — APP_API_KEY and APP_FW_API_KEY — so that the Rust firmware's cleartext key cannot reach the gift units' endpoint. When a key is not configured on the server, authentication is disabled for its endpoints and this header is ignored.",
+                            "API key for the OTA endpoints only — game data, logos, and /time are unauthenticated (the scoreboard polls them over plain HTTP). /fw/* (Rust firmware, fetched over plain HTTP) and /app/* (the retired MicroPython firmware, which no unit runs) use SEPARATE keys — APP_FW_API_KEY and APP_API_KEY — so that the Rust firmware's cleartext key opens nothing else. When a key is not configured on the server, authentication is disabled for its endpoints and this header is ignored.",
                         ),
                     ),
                 ),

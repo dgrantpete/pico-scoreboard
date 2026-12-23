@@ -17,8 +17,7 @@ use scoreboard_input::button::Press;
 use scoreboard_input::menu::{Action, Changes, Knob, MenuController, Position, Settings};
 use scoreboard_model::feed::LeagueId;
 use scoreboard_model::poll::{
-    Answer, Course, Due, PIN_ABSENCE_MS, PINNED_LIST_REFRESH_MS, Plan, TURN_SETTLE_MS, Target,
-    Turned, Verdict,
+    Answer, Course, Due, PIN_ABSENCE_MS, Pace, Plan, TURN_SETTLE_MS, Target, Turned, Verdict,
 };
 use scoreboard_model::{ListSink, LocalClock, Mode, Sport, Store};
 use scoreboard_wire::GameState;
@@ -27,6 +26,12 @@ use scoreboard_wire::{TeamColors, TeamState};
 
 /// The shipped rotation period and poll interval.
 const ROTATION_MS: u64 = 60_000;
+/// The quiet period a unit ships with (`quiet_refresh_seconds`).
+const QUIET_MS: u64 = 5 * 60 * 1_000;
+const PACE: Pace = Pace {
+    rotation_ms: ROTATION_MS,
+    quiet_ms: QUIET_MS,
+};
 const POLL_MS: u64 = 30_000;
 
 const SETTINGS: Settings = Settings {
@@ -178,7 +183,7 @@ impl Board {
     /// for call. `during_detail` is what the board hears while the detail
     /// request is out.
     fn tick_hearing(&mut self, now_ms: u64, during_detail: impl FnOnce(&mut Board)) -> Plan {
-        let plan = self.course.begin(now_ms, ROTATION_MS);
+        let plan = self.course.begin(now_ms, PACE);
         if plan.lists().is_some() {
             self.refreshes += 1;
             for (source, games) in self.lists.iter().enumerate() {
@@ -474,7 +479,7 @@ fn a_pinned_board_keeps_its_lists_fresh_and_holds_a_game_that_leaves_them() {
     // Polls come and go; the lists are refreshed on their own timer and on
     // nothing else, and the board does not move.
     let mut now = POLL_MS;
-    while now < PINNED_LIST_REFRESH_MS {
+    while now < QUIET_MS {
         assert_eq!(board.tick(now), Plan::Poll);
         now += POLL_MS;
     }
@@ -516,7 +521,7 @@ fn a_pinned_board_keeps_its_lists_fresh_and_holds_a_game_that_leaves_them() {
     );
     assert_eq!(
         board.refreshes - refreshes,
-        (PIN_ABSENCE_MS / PINNED_LIST_REFRESH_MS) as usize - 1
+        (PIN_ABSENCE_MS / QUIET_MS) as usize - 1
     );
 
     // Then it lets go, and the rotation is running again from a fresh dwell.

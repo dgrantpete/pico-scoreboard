@@ -2,7 +2,7 @@
 
 Task #16's runbook. **Run in full on 2026-08-16 — all eight steps, on the seated
 unit.** What follows is kept as the procedure, not as a to-do list: it is what to
-re-run before any gift unit migrates, and the notes marked *(drill day)* are what
+re-run after a change to the update path, and the notes marked *(drill day)* are what
 the hardware said the first time.
 
 **Outcome.** The Rust firmware is the shipping firmware on the living-room unit,
@@ -13,7 +13,7 @@ and fixed in the running — the watchdog contract under a bootloader (8303b79),
 the blocking DFU hash (705c761), the breadcrumb's address (7f41099), a mid-trial
 `/api/status` repaint (df70e8a), and the two-connection HTTP pool (108bc85) —
 which is roughly one per two steps, and the argument for having done it before
-the gift fleet rather than after.
+the gifts were moved over rather than after.
 
 **Read this first, still.** The living-room unit at `192.168.50.57` is *in
 service*. Step 2 deliberately bricks an image and step 5 deliberately starves a
@@ -342,9 +342,9 @@ what guarantees the configuration survives).
 - [x] Bootloader + published boot-integrated image, by probe
 - [x] Confirm the stored wifi credentials and league selection survived
 - [x] Switch it to `channel: stable` and publish there
-- [ ] Two-week soak before any gift unit is considered — **started 2026-08-16**,
-      running now. The gift fleet stays on MicroPython and on the backend's
-      `/app/*` surface until it finishes.
+- Two-week soak before any gift unit is considered: started 2026-08-16. No
+  longer a step to wait for. Every unit runs the Rust firmware and none runs
+  MicroPython (the owner, 2026-12-23).
 
 ## What to write down
 

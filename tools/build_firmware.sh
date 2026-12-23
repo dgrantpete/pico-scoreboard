@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Build the custom MicroPython firmware for the scoreboard (Pico 2 W).
+# Build the custom MicroPython firmware for the scoreboard (Pico 2 W). Retired:
+# no unit runs it. The firmware units run is firmware-rs/.
 #
 # Produces firmware/dist/scoreboard-fw-<git>-mp<version>.uf2 from the pinned
 # micropython submodule plus the out-of-tree board definition in

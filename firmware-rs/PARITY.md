@@ -3,16 +3,16 @@
 > **What this document is, as of 2026-08-16.** A record, phase by phase, of a
 > port being held to a reference — not a description of the present. Parity was
 > an exit criterion and it has been met; the Rust firmware has shipped and is in
-> soak on the seated unit, and the MicroPython firmware it is compared against
-> is now the gift fleet's only. Sections are dated by the task that produced
+> soak on the seated unit, and as of 2026-12-23 no unit runs the MicroPython
+> firmware it is compared against. Sections are dated by the task that produced
 > them and are left in their own tense; where a later run changed the verdict,
 > the change is noted inline rather than folded in. The one section written for
 > the present is **Post-parity divergences** at the end, which is the register
 > of places the firmware now deliberately behaves differently.
 >
 > **Update, 2026-10-01: the pixel harness is no longer a parity harness.** The
-> MicroPython firmware is frozen on the gift fleet — no feature or visual work
-> lands there — and the 180 golden frames are now the Rust renderer's own:
+> MicroPython firmware is frozen — no feature or visual work lands there, and
+> no unit runs it — and the 180 golden frames are now the Rust renderer's own:
 > `crates/scoreboard-render/tests/golden_frames.rs` over
 > `tests/golden_frames/`, re-blessed with `SCOREBOARD_BLESS_FRAMES=1` when a
 > change is deliberate. `gen_parity.py` and the one accepted-diff class it
@@ -1072,8 +1072,8 @@ default is the one setting that cannot show the difference.
 
 **The 180-frame pixel harness is unaffected**, and not by luck: brightness is
 OE duty in the driver's timing buffer, not pixel data, so no golden frame has
-ever contained it. What this change does break is *visual* parity with the
-MicroPython unit standing next to it — that is the point, and it is why the item
+ever contained it. What this change did break is *visual* parity with a
+MicroPython unit standing next to it — that was the point, and it is why the item
 was gated on the old curve's hardware sweep being recorded first.
 
 20 host tests in `crates/scoreboard-input/src/brightness.rs`, including a
@@ -1165,7 +1165,7 @@ raises the reboot dialog for the Sports card.
 **Unchanged:** the rotation lock, which stays session state; every exit of
 the menu applies and there is no cancel; the last checked league cannot be
 unchecked; the menu does not open over an OTA progress screen. The frozen
-MicroPython keeps its session filter and its reboot.
+MicroPython tree keeps its session filter and its reboot.
 
 
 ## The drawing surface is eight bits a channel, 2026-11-08
@@ -1256,8 +1256,8 @@ ran. The league menu has ten rows and the mask ten bits.
 
 **Was:** the NBA's live court was the flat B5 drawing (NBA.md D1, D14): a
 top-down floor stretched 1.8× across, no centre circle, a three-row board
-and a one-pixel rim. The gift fleet's MicroPython NBA screen never had a
-court; it draws the frozen v2 payload its own way.
+and a one-pixel rim. The MicroPython NBA screen never had a
+court; it drew the frozen v2 payload its own way.
 
 **Is:** NCAAB.md D5's arena court for every basketball league: a perspective
 camera fitted to the same rectangle, the keys and the centre oval drawn as
@@ -1265,8 +1265,8 @@ regions, pixel-art hoops with a one-pixel knockout, the lines by league.
 Thirty-four NBA live frames were re-blessed, changing only in the court's
 rows. NCAA men's basketball (13 golden cases, 52 frames) has no MicroPython
 counterpart: no frozen decoder has ever polled `/basketball/mens-college-basketball`,
-so none of its bytes are frozen. The gift fleet's `/basketball/nba` v2
-bytes are byte-identical.
+so none of its bytes are frozen. The `/basketball/nba` v2
+bytes it decoded are byte-identical.
 
 ## Update checks are hourly, and a new error screen asks for one, 2026-12-20
 
@@ -1295,8 +1295,7 @@ day from each unit, each one `GET /fw/manifest`, about a kilobyte in all.
 The settings page's Automatic Updates row says "hourly" where it said "daily".
 
 **Unchanged:** the 120 s settle, the on-demand path, the attempt record and
-its three tries, and everything from the manifest onwards. The frozen
-MicroPython keeps its daily check.
+its three tries, and everything from the manifest onwards.
 
 ## A knob, and a loop that listens while it waits, 2026-12-20
 
@@ -1424,12 +1423,13 @@ game on the panel at every poll, whether or not anything in them could change.
 * **The games list is version 3**, a row for each game, and version 2 is gone
   at both ends. `poller.py`'s decoder refuses it at the version byte.
 * **Basketball has one detail format**, the longest of the three. `nba.py`
-  refuses it for its trailing bytes. With the line above, the frozen
-  firmware gets no scores from a backend of this version.
-* **Quiet leagues and settled cards are asked for every five minutes**
-  (`Slate::quiet`, `Slate::settled`), and at the full pace again after any
-  failure until a poll has worked. A pinned board's lists keep their five
-  minutes and are also refreshed when the list is opened by hand.
+  refuses it for its trailing bytes. With the line above, that
+  firmware would get no scores from a backend of this version, and no unit
+  runs it.
+* **Quiet leagues and settled cards are asked for every five minutes**, or
+  whatever `quiet_refresh_seconds` says (`Slate::quiet`, `Slate::settled`), and at the full pace again after any
+  failure until a poll has worked. A pinned board's lists keep the same
+  period and are also refreshed when the list is opened by hand.
 * **The crest warmer reads the teams from the rows** and fetches no details.
 * **One list request can be dropped half way**, connection and all: the pass
   made for a list opened by hand, when its jump is due. Everything else is

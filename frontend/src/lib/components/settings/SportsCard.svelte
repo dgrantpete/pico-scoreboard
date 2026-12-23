@@ -6,8 +6,8 @@
 	// sport, in the board's rotation order (NHL.md D6); another is one entry
 	// here. Multi-league sports ({leagues[]} shape) get a slug list like
 	// SOCCER_LEAGUES below. A row shows only when the device's config has its
-	// key — capability by presence, so a firmware without hockey (the frozen
-	// MicroPython) shows no NHL switch (NHL.md D7).
+	// key — capability by presence, so a firmware without hockey shows no
+	// NHL switch (NHL.md D7).
 	type ToggleSport = keyof Config["sports"] & ("mlb" | "nhl");
 	const ENABLED_SPORTS: {
 		key: ToggleSport;

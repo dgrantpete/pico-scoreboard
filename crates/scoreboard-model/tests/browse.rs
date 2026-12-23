@@ -13,7 +13,7 @@ use scoreboard_model::browse::{
     IDLE_LIST_MS, IDLE_MIN_ROTATION_MS, IDLE_PATIENCE_MS, IDLE_REST_MS, LIST_PATIENCE_MS,
 };
 use scoreboard_model::poll::{
-    Answer, Course, Due, PIN_ABSENCE_MS, PollError, SkipKind, SkipVerdict, TURN_HOLD_MS,
+    Answer, Course, Due, PIN_ABSENCE_MS, Pace, PollError, SkipKind, SkipVerdict, TURN_HOLD_MS,
     TURN_SETTLE_MS, Target, Tick, Turned, Verdict, Wake,
 };
 use scoreboard_model::slate::Settled;
@@ -29,6 +29,12 @@ use scoreboard_wire::games::Game;
 
 const POLL_MS: u64 = 30_000;
 const ROTATION_MS: u64 = 60_000;
+/// The quiet period a unit ships with (`quiet_refresh_seconds`).
+const QUIET_MS: u64 = 5 * 60 * 1_000;
+const PACE: Pace = Pace {
+    rotation_ms: ROTATION_MS,
+    quiet_ms: QUIET_MS,
+};
 const CLOCK: LocalClock = LocalClock {
     now_epoch_s: 1_772_323_200,
     utc_offset_s: Some(-18_000),
@@ -66,7 +72,7 @@ struct Board {
     failures: FailureTracker,
     now: u64,
     poll_ms: u64,
-    rotation_ms: u64,
+    pace: Pace,
     /// How long each request takes. A pass over the lists is one here.
     latency: u64,
     lists: [Vec<(GameState, &'static str, u16)>; 2],
@@ -95,7 +101,7 @@ impl Board {
             failures: FailureTracker::new(),
             now: 0,
             poll_ms: 0,
-            rotation_ms: ROTATION_MS,
+            pace: PACE,
             latency: 100,
             lists: [scored(first), scored(second)],
             rowless: Vec::new(),
@@ -272,7 +278,7 @@ impl Board {
 
     /// Returns whether it failed.
     fn tick(&mut self) -> bool {
-        let plan = self.course.begin(self.now, self.rotation_ms);
+        let plan = self.course.begin(self.now, self.pace);
         self.publish();
         let began = self.now;
         if plan.lists().is_some() {
@@ -502,7 +508,7 @@ fn a_day_without_rows_has_no_list_to_open() {
 fn a_rows_states_are_told_apart_and_its_text_is_folded_for_the_font() {
     let mut course = Course::new();
     course.set_sources(&sources()[..1]);
-    let plan = course.begin(0, ROTATION_MS);
+    let plan = course.begin(0, PACE);
     let plain = |state, id| game(state, id, ("MTL", "NY"), 3);
     let mut update = course.update_source(0);
     update.entry(Game {
@@ -1257,7 +1263,7 @@ fn the_hours_of_a_game_that_vanished_under_the_list_count_from_the_close_and_not
     let mut course = Course::new();
     course.set_sources(&sources()[..1]);
     let pass = |course: &mut Course, ids: &[&str], now| {
-        let plan = course.begin(now, ROTATION_MS);
+        let plan = course.begin(now, PACE);
         assert!(plan.lists().is_some(), "at {now}");
         let mut update = course.update_source(0);
         for &id in ids {
@@ -1289,7 +1295,7 @@ fn the_hours_of_a_game_that_vanished_under_the_list_count_from_the_close_and_not
     // The next pass is hours later, and does not start them again.
     let settled = pass(&mut course, &["b"], closed + PIN_ABSENCE_MS - 1);
     assert_eq!(settled, Some(Settled::Absent));
-    let settled = pass(&mut course, &["b"], closed + PIN_ABSENCE_MS + 300_000);
+    let settled = pass(&mut course, &["b"], closed + PIN_ABSENCE_MS + QUIET_MS);
     assert_eq!(settled, Some(Settled::Released));
 
     // And with no pass between, the first one after them lets go.
@@ -1344,7 +1350,7 @@ fn when_the_idle_list_does_not_show() {
         ("a game in play", |board| board.lists[0][2].0 = Live),
         ("a pinned board", |board| board.press_at(500)),
         ("a period too short", |board| {
-            board.rotation_ms = IDLE_MIN_ROTATION_MS - 1;
+            board.pace.rotation_ms = IDLE_MIN_ROTATION_MS - 1;
         }),
         ("a next game without a row", |board| {
             board.rowless = vec!["b"];
@@ -1378,7 +1384,7 @@ fn when_the_idle_list_does_not_show() {
 
     // And the shortest period that does.
     let mut board = day(Final, 3);
-    board.rotation_ms = IDLE_MIN_ROTATION_MS;
+    board.pace.rotation_ms = IDLE_MIN_ROTATION_MS;
     board.run(40_000);
     assert!(
         board
@@ -1610,6 +1616,7 @@ fn whatever_is_done_to_it_the_board_goes_on_polling_and_the_list_goes_away() {
 fn the_courses_part_of_the_list_is_small() {
     // The poller's arena holds one course, and BUDGET.md counts it. It was
     // 100 B past its slate before it had a list, and 140 B before it kept a
-    // clock for each league: those are 80 B of what it has gained since.
-    assert_eq!(size_of::<Course>() - scoreboard_model::Slate::SIZE, 268);
+    // clock for each league: those are 80 B of what it has gained since, and
+    // the quiet period, once it became a setting, is 8.
+    assert_eq!(size_of::<Course>() - scoreboard_model::Slate::SIZE, 276);
 }

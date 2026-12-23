@@ -37,7 +37,7 @@ use core::cell::RefCell;
 
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
-use scoreboard_config::{CadenceError, DeviceConfig, LoadComplaint};
+use scoreboard_config::{CadenceError, DeviceConfig, LoadComplaint, QUIET_REFRESH_MAX_S};
 
 static CONFIG: Mutex<CriticalSectionRawMutex, RefCell<Option<DeviceConfig>>> =
     Mutex::new(RefCell::new(None));
@@ -63,10 +63,24 @@ pub fn load(keep_alive: &mut impl FnMut()) -> DeviceConfig {
         Some(LoadComplaint::Unparseable) => crate::error!(
             "config: the stored configuration did not parse; every value is a default"
         ),
-        Some(LoadComplaint::InvalidCadence(error)) => crate::error!(
+        Some(LoadComplaint::InvalidCadence(CadenceError::PollNotUnderRotation {
+            poll_interval_seconds,
+            game_rotation_seconds,
+        })) => crate::error!(
             "config: stored poll {} s is not under rotation {} s; both keys reset to defaults",
-            error.poll_interval_seconds,
-            error.game_rotation_seconds
+            poll_interval_seconds,
+            game_rotation_seconds
+        ),
+        Some(LoadComplaint::InvalidCadence(CadenceError::QuietRefreshOutOfRange {
+            quiet_refresh_seconds,
+            poll_interval_seconds,
+        })) => crate::error!(
+            "config: stored quiet refresh {} s is not from poll {} s to {} s; using {} s, poll {} s",
+            quiet_refresh_seconds,
+            poll_interval_seconds,
+            QUIET_REFRESH_MAX_S,
+            config.display.quiet_refresh_seconds,
+            config.display.poll_interval_seconds
         ),
         None if stored.present => crate::debug!("config: loaded from storage"),
         None => {

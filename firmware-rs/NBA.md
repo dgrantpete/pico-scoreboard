@@ -29,8 +29,7 @@ grown, a new summary table) → `scoreboard-wire` (an extension on the
 existing endpoint) → backend routes (the summary fetched for live games) →
 `scoreboard-model` → `scoreboard-render` (the court, the leaders final) →
 mock/staging → docs. The Rust firmware is the only firmware that gets the
-new screens (the MicroPython tree is frozen; it keeps decoding the frozen
-NBA layout, D9), and the backend is the only data path.
+new screens (no unit runs the MicroPython tree), and the backend is the only data path.
 
 Out of scope: WNBA and college basketball (BACKLOG 51 keeps WNBA; the
 league registry shape leaves room), the lead chart (layout C, not chosen),
@@ -54,7 +53,7 @@ primitives rule. The last column keeps what was turned down.
 | D6 | Fouls and timeouts | **Five count dots above the score** = team fouls this quarter, the row **red when the side has no fouls to give** (the opponent shoots on its next foul); **seven 2 × 2 blocks below the score** = timeouts remaining, burned ones dark; a **"BONUS" caption on the floor** with the arrow at the side that shoots, so the dots name themselves within a quarter (owner, 2026-11-08: B5 plus the caption) | Dots and blocks in a labelled "FOUL"/"TO" ledger between the scores (B); the ledger on the floor (B3); fouls-to-give pips |
 | D7 | Floor caption | One 56 px slot painted on the wood at the bottom centre; **run > newest score > BONUS > nothing**: a run while it lasts, else "FAMILY-NAME pts" of the newest scorer for the news window, else BONUS while a side is in the bonus, else bare floor (B5's rule; the priority order is this spec's) | An always-on situation line (B2: eight court rows); the game's leading scorer in the slot |
 | D8 | Play flash | **Proposed:** the flash is for **stoppages and news** — timeouts (with the calling team), coach's-challenge and review outcomes, flagrant and technical fouls, ejections — and **made baskets do not flash**: the court's blink and the caption already announce them, and a make every ~80 s of wall time against a 15–20 s flash window would hide the court a fifth of the time, more in hot stretches | Every `lastPlay` (today: rebounds, substitutions and all); every make with ESPN's full text; a short "JOHNSON 3PT" flash (duplicates the caption and hides the court exactly when the new mark blinks) |
-| D9 | Wire | **Proposed:** the new fields ride a **second extension level, `ext=2`**, appended after the frozen v2 payload and after the `ext=1` block on the existing `/basketball/nba/games/{id}`; the gift fleet (no `ext`) and every Rust firmware before this change (`ext=1`) keep decoding what they decode today, and a backend that predates the level answers plain v2, which the new decoder accepts as "groups absent". **Replaced 2026-12-22** by one format, level 2's bytes with every block required and nothing negotiated (owner; §4) | A breaking relayout of the frozen NBA payload (deployed decoders on both fleets); a new endpoint |
+| D9 | Wire | **Proposed:** the new fields ride a **second extension level, `ext=2`**, appended after the frozen v2 payload and after the `ext=1` block on the existing `/basketball/nba/games/{id}`; the MicroPython firmware (no `ext`) and every Rust firmware before this change (`ext=1`) keep decoding what they decode today, and a backend that predates the level answers plain v2, which the new decoder accepts as "groups absent". **Replaced 2026-12-22** by one format, level 2's bytes with every block required and nothing negotiated (owner; §4) | A breaking relayout of the frozen NBA payload (two firmwares' decoders); a new endpoint |
 | D10 | Pregame | **Proposed:** the shared "Big time" screen as today (records, venue, the betting line) with the info cycle's second line filled from the scoreboard: `notes[0].headline` ("NBA CUP - GROUP PLAY", "NBA FINALS - GAME 4"), plus " - " and `series.summary` in the playoffs — hockey's shape, free | The injury report as the second line (mocked; needs the 122 KB pregame summary per game per cache window for a cosmetic line — a BACKLOG candidate) |
 | D11 | Primitives | **Everything through the shared helpers**: `big_score`, `chip`, `font::draw` with the one `Scroll`, the bottom-strip flash mechanism, `count_dots`, `pulse`, the toast overlay, the scroll rails. What the mockups invented becomes a **shared widget the moment two sports want it**: football's three timeout bars generalise to N and both sports call them; the possession arrow leaves `football.rs` for `widgets`; hockey's `mix`/`scale` move to the crate root beside `rgb565` and `pulse` (colour arithmetic, not a drawn primitive) and the court composites with them. No private copies in `nba.rs` (owner, 2026-11-08; landed as 6.5a) | Per-sport copies |
 | D12 | Default | **Open (owner):** `sports.nba` defaults **off** today. NHL D5's reasoning (friends' units should rotate the sport without opening the settings page) applies once these screens ship | — |
@@ -510,11 +509,9 @@ before a block is truncated, and refused. There is no level to ask for.
 
 The bytes are exactly what level 2 was, so released Rust firmware, which
 still sends `ext=2`, reads them unchanged; the backend ignores the parameter.
-Two readers are not served by this. The frozen MicroPython firmware asked for
-the shortest form and refuses the longer payload, so a unit still running it
-loses basketball when this backend is deployed (KNOB.md section 7). And
-firmware that requires the blocks cannot read a backend from before the
-change.
+One reader is not served by this: firmware that requires the blocks cannot
+read a backend from before the change. (The MicroPython firmware asked for the
+shortest form and would refuse the longer payload. No unit runs it.)
 
 **What it replaced.** Until 2026-12-22 the blocks were extension levels (D9;
 the second since 2026-11-08): a request without a parameter got the v2 section alone, `ext=1`
@@ -943,8 +940,8 @@ finding. ARCHITECTURE.md is gitignored and updated outside the repo.
   for the same game; it is right for the one-poll glitch and shows minutes-
   old timeouts during a longer backend failure. Acceptable against a
   ledger that blinks out.
-- **Both fleets' flash changes** (§3.7) without a firmware change: the
-  gift fleet flashes less. Say so in the release note.
+- **The flash changes** (§3.7) without a firmware change, on units already
+  in the field: they flash less. Say so in the release note.
 
 ## 9. Ops
 

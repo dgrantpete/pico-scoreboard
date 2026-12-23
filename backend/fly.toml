@@ -17,8 +17,8 @@ LOG_FORMAT = "json"
 internal_port = 3000
 # Plain HTTP is intentionally served (no 80 -> 443 redirect): the scoreboard
 # polls game data over http:// to avoid ~21 KB of standing mbedTLS buffers on
-# the Pico. The /app/* OTA endpoints remain API-key'd and are only ever
-# fetched over https by the device (ota.py).
+# the Pico. The /app/* OTA endpoints remain API-key'd; they served the
+# MicroPython firmware, which no unit runs.
 force_https = false
 auto_stop_machines = "stop"
 auto_start_machines = true

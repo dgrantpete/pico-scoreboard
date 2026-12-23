@@ -1127,27 +1127,33 @@ impl TurnSettle {
 // What a tick does before it polls
 // ---------------------------------------------------------------------------
 
-/// How often a pinned board refreshes its games lists.
-///
-/// An unpinned board refreshes them every time it rotates, because the fresh
-/// lists decide where it rotates to. A pinned board is not going anywhere, so
-/// it needs them for less: to learn that its own game has left them, which is
-/// what starts its pin counting ([`PIN_ABSENCE_MS`]), and to keep the order a
-/// knob walks from going stale. Neither is worth a request per league every
-/// rotation, and the first has a faster road as well ([`Pacer::game_gone`]).
-///
-/// The scores a person reads in the list are not left to this: opening the
-/// list by hand brings them up to date ([`Course::begin_refresh`]).
-pub const PINNED_LIST_REFRESH_MS: Millis = 5 * 60 * 1_000;
-
-/// How often a rotating board asks for the list of a league in which nothing
-/// can change yet ([`Slate::quiet`]). The others are asked for at every
-/// rotation.
-pub const QUIET_LIST_REFRESH_MS: Millis = 5 * 60 * 1_000;
-
-/// How often the card on the panel is fetched while its game is settled
-/// ([`Slate::settled`]). Any other is fetched at every poll.
-pub const SETTLED_POLL_MS: Millis = 5 * 60 * 1_000;
+/// The two periods a tick is planned with. Both are the owner's settings, so
+/// they come in with every tick ([`Course::begin`]) and a change of either
+/// counts from the next one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pace {
+    /// How long an unpinned board stays on a game: `game_rotation_seconds`.
+    pub rotation_ms: Millis,
+    /// How often to look at something that is not expected to change:
+    /// `quiet_refresh_seconds`. Three things are:
+    ///
+    /// * **A pinned board's games lists.** An unpinned board refreshes them
+    ///   every time it rotates, because the fresh lists decide where it
+    ///   rotates to. A pinned board is not going anywhere, so it needs them
+    ///   for less: to learn that its own game has left them, which is what
+    ///   starts its pin counting ([`PIN_ABSENCE_MS`]), and to keep the order a
+    ///   knob walks from going stale. Neither is worth a request per league
+    ///   every rotation, and the first has a faster road as well
+    ///   ([`Pacer::game_gone`]). The scores a person reads in the list are not
+    ///   left to this: opening the list by hand brings them up to date
+    ///   ([`Course::begin_refresh`]).
+    /// * **On a rotating board, the list of a league in which nothing can
+    ///   change yet** ([`Slate::quiet`]). The others are asked for at every
+    ///   rotation.
+    /// * **The card on the panel while its game is settled**
+    ///   ([`Slate::settled`]). Any other is fetched at every poll.
+    pub quiet_ms: Millis,
+}
 
 /// How long a league is not quiet after a game in play has gone missing from
 /// its list. The backend leaves a game out while rain has stopped it, and an
@@ -1225,21 +1231,27 @@ enum Absence {
     Checked,
 }
 
-/// What is known of one league's list, in seconds of uptime. Both are times
-/// already past for a league nothing is known of.
+/// What is known of one league's list, in seconds of uptime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LeagueClock {
-    /// Until when the list last had is new enough, if the league is quiet:
-    /// [`QUIET_LIST_REFRESH_MS`] after it was asked for.
-    fresh_until_s: u32,
+    /// When the list last had was asked for. [`LeagueClock::NEVER`] if there
+    /// is none, or if the last request for it failed.
+    ///
+    /// The time it was asked and not the time it is good until, so that a
+    /// shorter [`Pace::quiet_ms`] shortens the wait already begun.
+    asked_s: u32,
     /// Until when the league is not quiet, whatever its list says
-    /// ([`VANISHED_WATCH_MS`]).
+    /// ([`VANISHED_WATCH_MS`]). Already past for a league nothing is known of.
     watched_until_s: u32,
 }
 
 impl LeagueClock {
+    /// Not an `Option`, which would be 40 bytes more over ten leagues. The
+    /// uptime takes 136 years to come to it.
+    const NEVER: u32 = u32::MAX;
+
     const NEW: LeagueClock = LeagueClock {
-        fresh_until_s: 0,
+        asked_s: Self::NEVER,
         watched_until_s: 0,
     };
 }
@@ -1293,7 +1305,7 @@ impl Pacer {
     pub fn plan(
         &self,
         now_ms: Millis,
-        rotation_ms: Millis,
+        pace: Pace,
         skip: Option<SkipKind>,
         jump: bool,
         pinned: bool,
@@ -1308,14 +1320,14 @@ impl Pacer {
             return Plan::Jump;
         }
         if !pinned {
-            return if now_ms.saturating_sub(moved_ms) >= rotation_ms {
+            return if now_ms.saturating_sub(moved_ms) >= pace.rotation_ms {
                 Plan::Rotate
             } else {
                 Plan::Poll
             };
         }
         if self.absence == Absence::Unchecked
-            || now_ms.saturating_sub(self.listed_ms) >= PINNED_LIST_REFRESH_MS
+            || now_ms.saturating_sub(self.listed_ms) >= pace.quiet_ms
         {
             Plan::Refresh
         } else {
@@ -1339,21 +1351,23 @@ impl Pacer {
 
     /// Whether a rotating board's pass leaves this league out. `quiet` is
     /// what its list says ([`Slate::quiet`]).
-    fn can_wait(&self, source: u8, quiet: bool, now_ms: Millis) -> bool {
+    fn can_wait(&self, source: u8, quiet: bool, now_ms: Millis, quiet_ms: Millis) -> bool {
         let league = &self.leagues[usize::from(source)];
         let now_s = seconds(now_ms);
-        quiet && now_s >= league.watched_until_s && now_s < league.fresh_until_s
+        let fresh = league.asked_s != LeagueClock::NEVER
+            && now_s.saturating_sub(league.asked_s) < seconds(quiet_ms);
+        quiet && now_s >= league.watched_until_s && fresh
     }
 
     /// The backend answered for this league's list, in a pass that began at
     /// `asked_ms`.
     fn list_answered(&mut self, source: u8, asked_ms: Millis) {
-        self.leagues[usize::from(source)].fresh_until_s = seconds(asked_ms + QUIET_LIST_REFRESH_MS);
+        self.leagues[usize::from(source)].asked_s = seconds(asked_ms);
     }
 
     /// It did not, so the next pass asks again.
     fn list_failed(&mut self, source: u8) {
-        self.leagues[usize::from(source)].fresh_until_s = 0;
+        self.leagues[usize::from(source)].asked_s = LeagueClock::NEVER;
     }
 
     /// A game in play has gone missing from this league.
@@ -1383,7 +1397,7 @@ impl Pacer {
 
     /// The detail of the game on the board was not found, so the lists that
     /// still name it are behind. A pinned board's next tick refreshes them
-    /// without waiting out [`PINNED_LIST_REFRESH_MS`], and that refresh is
+    /// without waiting out [`Pace::quiet_ms`], and that refresh is
     /// what finds out whether the game has left them too, which is when its
     /// pin starts counting ([`PIN_ABSENCE_MS`]). An unpinned board is left to
     /// its next rotation, which refreshes them anyway.
@@ -1447,7 +1461,7 @@ pub enum Target<'a> {
     Turning,
     /// Nothing. The card on the panel is this game's, there is nothing new
     /// for it to say ([`Slate::settled`]), and it was fetched less than
-    /// [`SETTLED_POLL_MS`] ago. The tick was no poll ([`Tick::Idle`]).
+    /// [`Pace::quiet_ms`] ago. The tick was no poll ([`Tick::Idle`]).
     Settled,
     /// This game's detail.
     Game(Entry<'a>),
@@ -1565,10 +1579,10 @@ pub struct Finished {
 ///
 /// # What is not asked for
 ///
-/// Two things are asked for every five minutes and not at every turn of the
-/// loop: the list of a league in which nothing can change yet
-/// ([`QUIET_LIST_REFRESH_MS`]), and the card of a game that is over, called
-/// off or hours away ([`SETTLED_POLL_MS`]).
+/// Two things are asked for on the owner's quiet period
+/// ([`Pace::quiet_ms`], five minutes as shipped) and not at every turn of the
+/// loop: the list of a league in which nothing can change yet, and the card of
+/// a game that is over, called off or hours away.
 ///
 /// **Neither is saved while there is doubt that the backend can be reached.**
 /// The failures that put the error screen up are counted in polls, and polls
@@ -1656,8 +1670,9 @@ pub struct Course {
     /// The idle list gave up waiting for a card. The rotation goes by cuts
     /// until a card arrives, or the list would be back at once.
     idle_gave_up: bool,
-    /// The rotation period, as the last tick had it.
-    rotation_ms: Millis,
+    /// The owner's settings, as the last tick had them. Both 0 before the
+    /// first, when nothing is saved in any case.
+    pace: Pace,
 }
 
 impl Default for Course {
@@ -1689,7 +1704,10 @@ impl Course {
             card_up: false,
             idle_list: IDLE_LIST,
             idle_gave_up: false,
-            rotation_ms: 0,
+            pace: Pace {
+                rotation_ms: 0,
+                quiet_ms: 0,
+            },
         }
     }
 
@@ -1880,7 +1898,7 @@ impl Course {
             Due::Later => {
                 let opens_ms = self
                     .idle_step()
-                    .and_then(|_| self.pacer.rotates_ms(self.rotation_ms - IDLE_LIST_MS));
+                    .and_then(|_| self.pacer.rotates_ms(self.pace.rotation_ms - IDLE_LIST_MS));
                 Wake::At(opens_ms.map_or(poll_ms, |opens_ms| opens_ms.min(poll_ms)))
             }
             Due::At(rested_ms) => {
@@ -2100,7 +2118,7 @@ impl Course {
             && !self.list_open()
             && !self.slate.locked()
             && !self.slate.in_play()
-            && self.rotation_ms >= IDLE_MIN_ROTATION_MS;
+            && self.pace.rotation_ms >= IDLE_MIN_ROTATION_MS;
         if !still {
             return None;
         }
@@ -2232,7 +2250,9 @@ impl Course {
         (0..self.slate.sources().len() as u8)
             .filter(|&source| {
                 let quiet = self.slate.quiet(source, now_epoch_s);
-                !self.pacer.can_wait(source, quiet, now_ms)
+                !self
+                    .pacer
+                    .can_wait(source, quiet, now_ms, self.pace.quiet_ms)
             })
             .fold(0, |leagues, source| leagues | 1 << source)
     }
@@ -2253,7 +2273,7 @@ impl Course {
     fn card_keeps(&self) -> bool {
         let fresh = self
             .settled_card_ms
-            .is_some_and(|at| self.tick_ms.saturating_sub(at) < SETTLED_POLL_MS);
+            .is_some_and(|at| self.tick_ms.saturating_sub(at) < self.pace.quiet_ms);
         fresh
             && !self.in_doubt
             && !self.asked_for
@@ -2271,19 +2291,19 @@ impl Course {
 
     /// The top of a tick: take whatever a person has asked for, and say what
     /// this tick does about it.
-    pub fn begin(&mut self, now_ms: Millis, rotation_ms: Millis) -> Plan {
+    pub fn begin(&mut self, now_ms: Millis, pace: Pace) -> Plan {
         self.tick = Tick::Polled;
         self.tick_ms = now_ms;
-        self.rotation_ms = rotation_ms;
+        self.pace = pace;
         self.attend(now_ms);
         let skip = self.skips.consume();
         let jump = self.turns.begin(now_ms);
         self.asked_for = skip.is_some() || jump;
         let idle = self.idle_step();
-        let dwell_ms = match idle {
-            Some(_) => rotation_ms - IDLE_LIST_MS,
-            None => rotation_ms,
-        };
+        let mut dwell = pace;
+        if idle.is_some() {
+            dwell.rotation_ms -= IDLE_LIST_MS;
+        }
         // An open list waits: for the hand, or for the step the rotation has
         // made and not yet shown.
         let waits = match self.browse {
@@ -2291,7 +2311,7 @@ impl Course {
             _ => self.browse.in_use(),
         };
         let stays = self.slate.locked() || waits;
-        let plan = self.pacer.plan(now_ms, dwell_ms, skip, jump, stays);
+        let plan = self.pacer.plan(now_ms, dwell, skip, jump, stays);
         match (plan, idle) {
             (Plan::Jump, _) => self.pacer.moved(now_ms),
             (Plan::Rotate, Some((from, to))) => {

@@ -29,6 +29,7 @@ export interface DisplayConfig {
 	brightness: number; // 0-100
 	poll_interval_seconds: number; // min: 1
 	game_rotation_seconds: number; // min: 1, default: 60
+	quiet_refresh_seconds: number; // poll_interval_seconds to 1800, default: 300
 	data_frequency_khz: number; // min: 2, max: 50000, default: 20000
 	target_refresh_rate: number; // 30-240 Hz
 	gamma: GammaConfig;
@@ -90,8 +91,8 @@ export type OtaConfigUpdate = Partial<OtaConfig>;
 export interface SportsConfig {
 	mlb: { enabled: boolean };
 	basketball: { leagues: string[] };
-	// Present only on firmware that has hockey: the frozen MicroPython never
-	// sends the key, and its absence is what hides the toggle (NHL.md D7).
+	// Present only on firmware that has hockey, and its absence is what hides
+	// the toggle (NHL.md D7).
 	nhl?: { enabled: boolean };
 	football: { leagues: string[] };
 	soccer: { leagues: string[] };
@@ -144,7 +145,7 @@ export interface NetworkStatus {
 	// The running firmware's version: `<release>+<link profile>`, e.g.
 	// `2026.10.12-03942fd+BootIntegrated`, or `dev+Standalone` on a bench
 	// build. Changes across every install, which is how the update flow sees
-	// one land. (The frozen MicroPython firmware reported a ROMFS sha256, or
+	// one land. (The MicroPython firmware, which no unit runs, reported a ROMFS sha256, or
 	// null on a littlefs deploy.)
 	app_version?: string | null;
 	// True when the watchdog and its recovery path are on regardless of

@@ -79,9 +79,9 @@ pico-scoreboard/
 │           ├── inputs.rs         # PIO1 and the 50 ms button drain
 │           ├── brightness.rs     # the 5 Hz loop; veml7700.rs is its I2C half
 │           └── display_core1.rs  # core-1 executor: render loop @ 60 FPS
-└── firmware/                 # MicroPython tree. No longer the production
-                              # unit's firmware; still the gift fleet's, and
-                              # still the parity reference (INVENTORY.md)
+└── firmware/                 # MicroPython tree. No unit runs it; it is the
+                              # parity reference (INVENTORY.md) and holds the
+                              # font sources
 ```
 
 **Crate boundary rule:** `crates/*` never import embassy or touch hardware; they are pure `core` (+`heapless`) and fully host-testable. `firmware-rs/app` owns all peripherals and I/O and stays thin. This is the same discipline as the current `scoreboard/` package vs `main.py` split, made compile-enforced.
@@ -352,18 +352,33 @@ is always `poll_interval_seconds`, and the port keeps it that way.
 
 | | Asked for |
 |---|---|
-| The game on the panel | At every poll, 30 s by default. A settled one, over, called off or more than ten minutes from its start, when it opens and then every five minutes (`SETTLED_POLL_MS`). Not settled while its own detail, as last committed, shows it in play, whatever its list says |
-| Each league's list, rotating | At every step of the rotation, 60 s by default. A quiet league, with nothing in play, nothing starting within ten minutes and no game in play gone missing in the last three hours, every five minutes (`QUIET_LIST_REFRESH_MS`) |
-| Each league's list, pinned | Every five minutes (`PINNED_LIST_REFRESH_MS`), and once when its game's detail first answers 404 |
-| Lists, when a knob opens the list of games | Once, during the dwell; quiet leagues heard from within five minutes are left out, and the pass is dropped when the jump is due |
+| The game on the panel | At every poll, 30 s by default. A settled one, over, called off or more than ten minutes from its start, when it opens and then once in a quiet refresh. Not settled while its own detail, as last committed, shows it in play, whatever its list says |
+| Each league's list, rotating | At every step of the rotation, 60 s by default. A quiet league, with nothing in play, nothing starting within ten minutes and no game in play gone missing in the last three hours, once in a quiet refresh |
+| Each league's list, pinned | Once in a quiet refresh, and once when its game's detail first answers 404 |
+| Lists, when a knob opens the list of games | Once, during the dwell; quiet leagues heard from within one quiet refresh are left out, and the pass is dropped when the jump is due |
 | A person's skip or jump | Its game, at once, settled or not |
 | Crests | For free slots of the pool, in the idle part of a poll interval, from the teams the rows name |
 | `/time` | Hourly |
 
-The two five-minute savings are off from boot until a poll has worked and
+The three periods are settings, in the configuration's `display` section and on
+the settings page, read at every tick so that a change needs no restart
+(`poll::Pace`):
+
+| Key | Default | Valid |
+|---|---:|---|
+| `poll_interval_seconds` | 30 | under `game_rotation_seconds` |
+| `game_rotation_seconds` | 60 | over `poll_interval_seconds` |
+| `quiet_refresh_seconds` (2026-12-23) | 300 | from `poll_interval_seconds` to 1,800 |
+
+A `PUT /api/config` that breaks a rule is refused whole, `400
+invalid_cadence`. A stored document without a key takes its default, and one
+that breaks a rule loses only the periods at fault. The half-hour limit is
+argued on `QUIET_REFRESH_MAX_S` in `scoreboard-config`.
+
+The two savings are off from boot until a poll has worked and
 after any failure until one works again. Otherwise five failed polls, which
 put the error screen up and make the update check, would take most of half an
-hour to count; and a request left unanswered would have nothing after it to
+hour to count at the default; and a request left unanswered would have nothing after it to
 prove the link before the watchdog's three poll intervals ran out (§12). For
 the same reason a tick that has no game to poll and a request still
 unanswered asks for `/time`. An idle board with six leagues makes 2.2 requests
@@ -412,8 +427,8 @@ Four things this section did not anticipate:
 - **Transport & trust:** plain HTTP; authenticity moves from the transport to the artifact. Backend signs images (ed25519); the device verifies with the public key baked into the app. **Device-side TLS is thereby removed from the parity scope entirely.**
   **Correction from Phase 4: the verification is ours, not `embassy-boot`'s feature.** That feature's `verify_and_mark_updated` hashes the DFU partition through a hardcoded **two-byte** buffer, in one blocking call that cannot feed the watchdog — and under the bootloader an 8 s watchdog is already running and cannot be disarmed, so an overrun is a reboot loop on every update. `BlockingFirmwareUpdater::hash` is public and takes the *caller's* buffer, so the app hashes with 4 KB — at the 1,094,232 B drill day actually measured, 268 flash reads instead of 547,116 — and `scoreboard_ota::verify` does the ed25519 check.
   **Correction from drill day: 4 KB was necessary and not sufficient.** The estimate said a single blocking `hash` call "spans both sides" of the 8 s limit; on the seated unit it resolved on the wrong side, **10,635 ms for 1,094,232 B**, and the device reset at the end of every install — three times, until the attempt record refused the version. So the chunk loop lives in `ota/install.rs` rather than inside one `updater.hash` call: it reads a 4 KB chunk, updates the digest, **feeds the watchdog and yields**, and repeats. The executor — feeder task, HTTP server, the poller's liveness clock — keeps breathing for however long the DFU walk takes, and the walk's duration stops being correctness-relevant. For scale, embassy-boot's own two-byte path at ~30× would have been five-plus minutes. BACKLOG 87 carries the open question of *why* 103 KB/s. The feature's real prize — it deletes `mark_updated`, making an unverified swap impossible rather than merely wrong — is rebuilt as a type: `Verified` has a private field, `verify` is the only constructor, and `arm_swap` takes one by value. Two incidental gains: the check is `verify_strict` (the permissive one accepts an all-zero signature under an all-zero key), and the SHA-256 from the manifest is checked against the *download stream* while the ed25519 is checked against the *flash read-back*, which tells "the network gave us bad bytes" apart from "the flash did not store them".
-- **Backend work (small):** **not** `/app/*`. The MicroPython fleet's contract is frozen — `ota.py` calls it "spoken by every device FOREVER once flashed" and those units are USB-only — so the Rust firmware gets its own noun, `/fw/manifest` + `/fw/image`, carrying version/size/sha256/signature/channel. A version-prefixed path was rejected: it invites someone to eventually repoint `/app` at the newer thing and hand every gift unit a whole-flash binary. Two nouns means the day the last gift unit migrates is the day `/app/*` is deleted, with nothing to rename.
-  **They also do not share an API key.** `ota.py` fetches over TLS; the Rust firmware has no TLS, so its key is visible on every LAN it joins. `APP_FW_API_KEY` gates `/fw/*` alone, and its exposure buys a download that is worthless without the signing key. Signing key in `backend/.fw-signing-key` (gitignored); `tools/fwsign.py` signs and `tools/build.py publish-fw` runs the pipeline.
+- **Backend work (small):** **not** `/app/*`. While units still ran MicroPython its contract could not change — `ota.py` calls it "spoken by every device FOREVER once flashed" and those units were USB-only — so the Rust firmware got its own noun, `/fw/manifest` + `/fw/image`, carrying version/size/sha256/signature/channel. A version-prefixed path was rejected: it would have invited someone to repoint `/app` at the newer thing and hand every MicroPython unit a whole-flash binary. No unit asks for `/app/*` any more (2026-12-23), and because there are two nouns it can be deleted with nothing to rename.
+  **They also do not share an API key.** `ota.py` fetched over TLS; the Rust firmware has no TLS, so its key is visible on every LAN it joins. `APP_FW_API_KEY` gates `/fw/*` alone, and its exposure buys a download that is worthless without the signing key. Signing key in `backend/.fw-signing-key` (gitignored); `tools/fwsign.py` signs and `tools/build.py publish-fw` runs the pipeline.
 - **Boot-fail counter, reinstated.** A/B guarantees a broken image is *reverted*, not that it is not *re-downloaded* — without a memory of what was tried, the device loops download → swap → fail → revert → same manifest, every few minutes forever. A third storage key holds the attempt record (target version, count, reverted flag); it survives the swap because the storage region is outside both partitions. §12's "safe mode after repeated failures" intent lands here rather than in the bootloader.
 - **Flash layout (4 MB, RP2350):** CONFIRMED on hardware by the Phase 4 spike — see `firmware-rs/boot-spike/PARTITIONS.md`, which corrects this section's draft (embassy-boot requires DFU ≥ active + one 4 KB erase page): boot 32 KB · state 8 KB · active 1536 KB · DFU 1540 KB · storage 980 KB. Encoded in `memory.x`, generated by `build.rs` from one constants file so app, bootloader, and OTA client can't disagree.
 - **Dev-loop note (accepted cost):** no more "push one .py"; every change is a full image. Mitigation is the probe (`cargo run` ≈ seconds) and the host-test-first workflow.
@@ -432,7 +447,7 @@ Four things this section did not anticipate:
 - Writes are rare (config changes); reads happen once at boot into a `static` config struct — no steady-state flash traffic. **Every write stops the panel**: a flash program runs from RAM with XIP disabled, so embassy-rp parks core 1 for the duration. **And never from inside a critical section** (2026-11-07): the park is an interrupt core 1 can only take once it is out of its own critical sections, which it cannot leave while this core holds the spinlock — `config::persist` held the config lock across the write and deadlocked both cores whenever core 1 was entering one, every time under a `power` gamma (BACKLOG 113). Serialize under the lock, write outside it. Measured at one 942 B config save: the affected frame took 14.5 ms, which was 29 % of the 50 ms budget it was measured against and is 87 % of the 16.7 ms one the loop now paces at — still fitting, and an overrun there costs one counted late frame rather than a dropped one. That 14.5 ms was measured on top of a ~7 ms frame; task #20's repack has since taken the *base* frame down by about 3 ms, so the margin is wider than 87 % implies and narrower than nothing — the figure has not been re-taken, and BUDGET.md flags it.
 - **Logging changes shape:** `logger.py`'s file-flush model is replaced by defmt over RTT for development and a RAM ring buffer (fixed `heapless` deque) exposed via a `/api/logs` endpoint for deployed units — pull, not persist. Persistent crash breadcrumbs: a single small sequential-storage record carrying the panic message and a snapshot of both stacks' watermarks, read and reported at next boot through `/api/logs/previous`.
   **Correction from Phase 3: the panic handler does not write it.** It cannot. A flash write parks core 1 through the multicore FIFO and waits for an answer, so a write from core 1 is refused outright and a write from core 0 *while core 1 is the core that panicked* hangs forever — which is exactly the crash most worth recording. The handler instead writes the record to a `.uninit` RAM cell (240 B, survives both `SYSRESETREQ` and a watchdog reset) and resets; the next boot promotes it to flash **before core 1 starts**, where the write is free. Same guarantee, plus one the original shape did not have.
-- Migration: first Rust boot finds no storage region → runs the normal "unprovisioned" path. No attempt to read MicroPython's littlefs; gift units get reprovisioned once. (Documented, acceptable.)
+- Migration: first Rust boot finds no storage region → runs the normal "unprovisioned" path. No attempt to read MicroPython's littlefs; a unit that came from MicroPython was reprovisioned once. (Documented, acceptable; no unit is left to migrate.)
 
 ---
 
@@ -509,9 +524,9 @@ Parallel-track: the MicroPython firmware remains the shipping firmware until Pha
 parallel track ended: the seated production unit runs the Rust firmware behind
 embassy-boot, on published `2026.08.16-108bc85` off the `stable` channel, and
 the ≥ 2-week soak Phase 4's exit criterion asks for started that day. The
-MicroPython firmware is no longer *a* shipping firmware on that unit; it is
-still the gift fleet's, served by the backend's untouched `/app/*` surface,
-which §8 says is deleted the day the last gift unit migrates. Phase S was
+MicroPython firmware is no longer *a* shipping firmware on that unit, and as
+of 2026-12-23 it is on no unit at all: the backend's `/app/*` surface has no
+user left (§8). Phase S was
 started afterwards and then dropped (the bullet below).
 
 - **Phase 0 — Wire crate (pure win, do immediately).** Extract `scoreboard-wire`, backend consumes it, round-trip tests against `testdata/`, delete `wire_format_check.py`. *Exit: backend deployed on shared crate, zero wire diffs.*
@@ -619,7 +634,7 @@ crate's**
 | `const-sha1` | =0.3.0 | scoreboard-app (**build-dependency**) | yes | yes | caller | Hashes the embedded SPA into its ETag at build time (`main.py:319-336`, moved from boot to build). Zero dependencies. Host-side only — nothing of it ships — and it is already in the target graph via picoserve, so it adds no new audit surface. |
 | `cortex-m` | =0.7.8 | scoreboard-app | yes | yes | n/a | Promoted from transitive to direct: `msp`/`msplim` for the core-0 stack watermark and the static-RAM figure `/api/status` reports, and `SCB::sys_reset` for `/api/reboot`. |
 | `picoserve_derive` / `pin-project` / `ryu` / `thiserror` | 0.1.4 / 1.1.13 / 1.0.23 / 2.0 | via picoserve | yes | yes | n/a | Proc macros and support crates. `thiserror` with default features off is `no_std`; the macro halves allocate on the *host* and nothing of them ships. |
-| `scoreboard-config` | path | scoreboard-app | yes | yes | caller | First-party. The merged config shape, the deep-merge (which is serde's `default` attributes), the `poll_interval < game_rotation` invariant, and the partial-update semantics `PUT /api/config` applies. `#![forbid(unsafe_code)]`, host-tested. |
+| `scoreboard-config` | path | scoreboard-app | yes | yes | caller | First-party. The merged config shape, the deep-merge (which is serde's `default` attributes), the rules between `poll_interval_seconds`, `game_rotation_seconds` and `quiet_refresh_seconds` (§7.4), and the partial-update semantics `PUT /api/config` applies. `#![forbid(unsafe_code)]`, host-tested. |
 | `scoreboard-log` | path | scoreboard-config, scoreboard-app | yes | yes | caller | First-party. The RAM ring `/api/logs` serves and its NDJSON encoding, including the JSON string escaping that one unescaped quote in a play-by-play line would otherwise turn into a blank logs page. `#![forbid(unsafe_code)]`, host-tested. |
 
 **Backend client, pinned in Phase 3** (`firmware-rs/app`)

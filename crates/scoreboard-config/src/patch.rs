@@ -117,6 +117,7 @@ pub struct DisplayPatch {
     pub brightness: Option<u8>,
     pub poll_interval_seconds: Option<u32>,
     pub game_rotation_seconds: Option<u32>,
+    pub quiet_refresh_seconds: Option<u32>,
     pub data_frequency_khz: Option<u32>,
     pub target_refresh_rate: Option<f64>,
     pub gamma: Option<GammaConfig>,
@@ -204,7 +205,7 @@ pub struct ParseError;
 impl DeviceConfig {
     /// Merge `patch` in, or reject the whole thing.
     ///
-    /// **Nothing is written unless everything validates.** The cadence pair is
+    /// **Nothing is written unless everything validates.** The cadence is
     /// checked against the merged result *before* any field moves, so a request
     /// that would leave the device in a state where rotation outruns polling
     /// changes nothing at all — including the keys in it that were fine.
@@ -220,6 +221,9 @@ impl DeviceConfig {
                 display
                     .game_rotation_seconds
                     .unwrap_or(self.display.game_rotation_seconds),
+                display
+                    .quiet_refresh_seconds
+                    .unwrap_or(self.display.quiet_refresh_seconds),
             )?;
         }
 
@@ -249,6 +253,10 @@ impl DeviceConfig {
             set(
                 &mut self.display.game_rotation_seconds,
                 &display.game_rotation_seconds,
+            );
+            set(
+                &mut self.display.quiet_refresh_seconds,
+                &display.quiet_refresh_seconds,
             );
             if set(
                 &mut self.display.data_frequency_khz,

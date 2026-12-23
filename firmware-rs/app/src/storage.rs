@@ -319,7 +319,8 @@ pub fn load_config(keep_alive: &mut impl FnMut()) -> Stored {
         }
         // No document: a device on its first Rust boot, which SPEC §9 says
         // takes the unprovisioned path. MicroPython's littlefs is not read and
-        // never will be — a migrated unit is reprovisioned once, deliberately.
+        // never was — a unit that came from it was reprovisioned once,
+        // deliberately.
         Some(Ok(None)) => Stored {
             config: DeviceConfig::new(),
             complaint: None,
@@ -329,8 +330,8 @@ pub fn load_config(keep_alive: &mut impl FnMut()) -> Stored {
             defmt::error!("storage: config read failed: {}", error);
             // A region that does not read as a map at all is not a config
             // problem, it is a *region* problem, and it has one honest cause on
-            // this device: those 980 KB have held other things. SPEC §9 says a
-            // migrated unit finds MicroPython's littlefs there, and the Phase 4
+            // this device: those 980 KB have held other things. A unit
+            // that came from MicroPython had its littlefs there, and the Phase 4
             // boot spike used the region's first sector as a command mailbox.
             // Leaving it means a device that can never save its configuration
             // and never says why, so it is erased once and the boot continues

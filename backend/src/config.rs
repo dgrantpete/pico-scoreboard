@@ -64,8 +64,8 @@ fn default_fw_dev_dir() -> String {
 
 #[derive(Debug, Deserialize)]
 pub struct AppUpdateConfig {
-    /// Path to the current device app ROMFS image (produced by
-    /// `tools/build.py publish-app`, baked into the deploy)
+    /// Path to the last MicroPython app image, a ROMFS (produced by
+    /// `tools/build.py publish-app`, baked into the deploy). No unit runs it.
     #[serde(default = "default_app_image_path")]
     pub image_path: String,
 }

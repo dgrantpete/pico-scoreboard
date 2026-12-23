@@ -16,10 +16,10 @@ use crate::error::AppError;
 
 /// Log the device-identity headers the Rust firmware sends.
 ///
-/// Separate from `app_update`'s despite doing the same job: the two fleets send
-/// different header sets (`X-Fw-Version` here, `X-Mpy` and `X-Romfs-Bytes`
-/// there), and merging them would couple two contracts that must be free to
-/// diverge — one of them is frozen forever and the other is not.
+/// Separate from `app_update`'s despite doing the same job: the MicroPython
+/// firmware sent a different header set (`X-Mpy` and `X-Romfs-Bytes`, and no
+/// `X-Fw-Version`), and apart, that surface can be deleted without touching
+/// this one. No unit runs that firmware.
 fn log_device_meta(endpoint: &str, channel: Channel, headers: &HeaderMap) {
     let get = |name: &str| {
         headers

@@ -5,19 +5,13 @@
 > of leaving TODOs in code. Remove items as they land; delete the file when it's
 > empty.
 
-> Ops note: device logs live in a RAM ring (`#/logs` in the webapp,
-> `GET /api/logs`) and flush to flash on errors. When the network is dead,
-> read them over USB: `mpremote cat :/logs/previous.log` (or `current.log`).
+> Ops note: a unit's logs live in a RAM ring (`#/logs` in the webapp,
+> `GET /api/logs`), and what the last boot left behind is
+> `GET /api/logs/previous`. Flashing is `firmware-rs/TOOLCHAIN.md`.
 >
-> Flashing: `python tools/build.py flash --no-build` (the MicroPython app
-> can no longer be built from source since 2026-11-08, so it flashes an
-> existing build) reboots the device into safe mode first (no Core 1
-> thread — mpremote hangs otherwise, micropython#13476).
-> Deploys as ROMFS by default (build.config.json `flash_release`); pass
-> `--dev` for a littlefs deploy — costs ~100 KB of heap (GC thrash), only
-> for quick iteration.
-> Manual escape hatch when the device is wedged: hold Button A (GPIO 10)
-> while power-cycling — the app skips startup and the REPL is free.
+> **No unit runs the MicroPython firmware (the owner, 2026-12-23).** Items 2,
+> 12, 17–19, 21, 22, 25, 26, 35–39, 50 and 55 were written about it and are
+> work for no unit. They stay until the tree itself goes.
 
 ## Cross-sport consistency overhaul follow-ups (2026-07-15)
 
@@ -49,7 +43,7 @@ knockout wire change — see commits 53217ae..bc71e57). Remaining threads:
     LEAGUE"), and the settings page's labels and hints in
     `SportsCard.svelte` ("Premier League"). Two are frozen with the
     MicroPython tree, `football.py` and `soccer.py` `LEAGUE_NAMES`, and
-    leave with it. The case differs by surface because the panel draws upper
+    leave with it; no unit runs that tree. The case differs by surface because the panel draws upper
     case; that is presentation, not drift. A new league is a row in each
     maintained copy, as the NHL was. Single source or codegen for the three.
 53. **Soccer `attendance`** — 100%-present in the corpus for every state;
@@ -186,8 +180,7 @@ knockout wire change — see commits 53217ae..bc71e57). Remaining threads:
     fades. (The league filter that used to share this item stopped being
     hidden state on the Rust firmware 2026-11-08: the menu's checked set
     is the `sports` configuration, readable on the settings page, so it
-    needs no on-panel indicator. The frozen MicroPython's menu-applied
-    filter still has none.)
+    needs no on-panel indicator.)
 35. **Toast-dim golden** — the icon-toast frame dim + fade ladder
     (2026-07-11) has two implementations of `display._dim_frame` (viper on
     device, pure Python in the preview) that must stay mask-identical, and
@@ -324,10 +317,7 @@ the soccer live frame.
     unconditional list refresh), and the device's menu writes the same
     section, so there is no separate league filter left to prune or
     self-heal. The settings page no longer raises the reboot dialog for
-    the Sports card. What remains is the frozen MicroPython, which still
-    builds its `LeagueSource` list once at startup and keeps its session
-    filter; it is not getting this (CLAUDE.md), so the gift fleet's reboot
-    stays until the last unit migrates.
+    the Sports card. Nothing remains: every unit runs the Rust firmware.
 
 34. **Soccer + UX on-hardware shakedown** — first live match day with a
     real device: the extrapolated clock across 30 s polls (drift should
@@ -801,8 +791,7 @@ PNGs under `crates/scoreboard-render/art/` (2026-11-08).
 
 78. **`/fw/*` sends its API key in cleartext.** Unavoidable given SPEC §8's
     removal of device TLS, and mitigated by `APP_FW_API_KEY` being a *different*
-    key from the MicroPython fleet's — so the exposure cannot reach `/app/*`,
-    and what it buys is a download that is worthless without the signing key.
+    key from `/app/*`'s (which no unit uses any more), and what it buys is a download that is worthless without the signing key.
     Worth revisiting only if the artifacts ever stop being freely downloadable
     in principle, which they are today.
 
@@ -1085,7 +1074,7 @@ PNGs under `crates/scoreboard-render/art/` (2026-11-08).
     fresh summary). Measure the upstream bytes before and after. **Smaller
     since 2026-12-22, on `slate-release`, unreleased:** a unit asks for the
     card of a finished game when it opens and then every five minutes
-    (`poll::SETTLED_POLL_MS`), not at every poll, so a board left on a final
+    by default (`quiet_refresh_seconds`), not at every poll, so a board left on a final
     causes a tenth of these fetches. The backend's cache is as it was.
 
 Items 102–106 are the cross-sport cleanups `firmware-rs/NHL.md` §7 found
@@ -1674,7 +1663,7 @@ reviewed change.
     `Cancelled`; no corpus has such a game in any sport, so the spellings and
     the state ESPN files one under are assumptions. If a spelling is wrong
     the game reads as a pregame or as a 0-0 final. Capture one of each and
-    compare. The two words also wait for the owner (KNOB.md section 7).
+    compare. The owner confirmed the two words on 2026-12-23.
 154. **Suspended, abandoned and forfeited games have no word (2026-12-22).**
     They show whatever their state gives: an abandoned soccer match that ESPN
     files as finished reads `FT`. Choose the words, or decide that they are
@@ -1708,10 +1697,11 @@ reviewed change.
     may have been duplicated that need not be. The published build's 1,808
     bytes over the bench build are not explained either. BUDGET.md has the
     table; 228 KB of the partition are free, so nothing is blocked on it.
-159. **A settled card whose crest failed waits up to five minutes for it
+159. **A settled card whose crest failed waits up to a quiet refresh for it
     (2026-12-22).** A crest whose request got an HTTP error used to be tried
     again at the next poll, 30 s later, as part of the card's fetch. The card
-    of a finished game or one hours away is now fetched every five minutes.
+    of a finished game or one hours away is now fetched every five minutes
+    by default, and at most every half hour (`quiet_refresh_seconds`).
     The idle warmer may fetch the crest into the pool sooner, but the card
     shows it only at its next commit. Mark a card committed without both
     crests as not settled.
@@ -1751,8 +1741,8 @@ reviewed change.
     games. What it means is that the cap which prefers games in play
     (`encode_game_list`) never gets to choose for a hockey list that is too
     long: the extractor's limit goes by feed order.
-165. **Static RAM was not measured after the list cutover (2026-12-22).** The
-    figures in BUDGET.md and KNOB.md, 314,736 bytes published, are the
-    wiring step's (`5c4c5d6`). The commit after it (`50e84b6`) removes the
-    version-2 reader and should cost nothing. Measure the image that is to be
-    released, with the publish environment, before it is.
+165. **Measure the image that is to be released, with the publish
+    environment, before it is (2026-12-22).** Built from clean copies on
+    2026-12-23 with the published debug buffer: `53b30bf`, after the list
+    cutover, 314,736 bytes of static RAM as before it; with the quiet refresh
+    as a setting, 314,744.

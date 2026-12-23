@@ -28,7 +28,7 @@ impl EspnLeague for Mlb {
 /// slug "basketball", one `basketball/` backend module and one wire format.
 /// Like every league here it also backs the generic logo route (logo
 /// resolution is payload-driven off the scoreboard). The `/basketball/nba/…`
-/// paths are frozen: the gift fleet polls them.
+/// paths are frozen: released firmware polls them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BasketballLeague {
     Nba,
@@ -285,7 +285,7 @@ mod tests {
         assert!(!FootballLeague::Nfl.is_college());
     }
 
-    /// The NBA keeps its frozen path segment (the gift fleet polls
+    /// The NBA keeps its frozen path segment (released firmware polls
     /// `/basketball/nba/…`), college takes ESPN's slug, and each league
     /// brings its own extraction rules.
     #[test]

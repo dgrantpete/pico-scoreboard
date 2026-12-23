@@ -6,7 +6,7 @@ board. The list of games, the
 wire changes behind it and the request savings (sections 3 to 6) are built on
 the branch `slate-release`. **They are host-tested and compiled, no board has
 run any of it, and nothing of it is released**; section 7 has what comes
-first, and the questions that wait for the owner. The hardware description
+first, and the question that waits for the owner. The hardware description
 (section 8) is released, and section 10 says what of it has run on hardware.
 This file is the record of what was decided and why, what was built, and the
 order of what is left. The proposal page the owner approved, with its figures,
@@ -153,11 +153,12 @@ for both kinds of unit is in `scoreboard_input::menu`'s module docs.
 3. **Turns add up.** The driver sends the knob's position, and a newer
    position replaces an unread one without losing a click (`menu::Position`).
 4. **A pinned board keeps its lists fresh** on a clock of their own
-   (`poll::Pacer`): every five minutes, and once more on the tick after its
+   (`poll::Pacer`): every five minutes by default (the quiet refresh, section
+   6), and once more on the tick after its
    game's detail first answers 404 (once for each absence, not at every
    poll that answers 404). If every league's list fails on such a pass the
-   pinned game is polled all the same, and the lists wait out their five
-   minutes again. A pin holds its game when another game starts. **It holds
+   pinned game is polled all the same, and the lists wait out their
+   period again. A pin holds its game when another game starts. **It holds
    it through an absence too** (owner, 2026-12-21): the backend leaves a
    baseball game out of its list, and answers 404 for it, for as long as
    rain has stopped it, and a list that will not decode names no game. The
@@ -208,7 +209,7 @@ are about the board and the menu. The list's own are in section 5.
   turned back to while no list has it.
 - The three hours run from the first look at the lists that does not find
   the game, and are checked at each look after, so the release can come up
-  to five minutes past them. A list that names the game again, or a detail
+  to one quiet refresh past them, five minutes by default. A list that names the game again, or a detail
   that is found, starts the count over; so a game whose league's list will
   not decode while its detail still answers is never released, and is live
   on the panel throughout. A look that fetched no list at all releases
@@ -302,7 +303,8 @@ The proposal called it the slate screen, and the code still does:
   | MLB | the inning, with an arrow for its top or bottom | never | `FINAL`, `F/10` and up |
   | Soccer | `1ST`, `2ND`, `ET`, `PENS`, never the minute | `HT`; other breaks keep the phase | `FT`, `AET`, `PENS` |
 
-  Postponed is `PPD` and cancelled `CANC` in every sport. Glyphs may touch
+  Postponed is `PPD` and cancelled `CANC` in every sport (confirmed by the
+  owner, 2026-12-23; `called_off_word` in `row.rs`). Glyphs may touch
   the cursor frame: the owner relaxed his dark-gap rule for this screen on
   purpose.
 - **Cursor.** A one-pixel frame in the accent colour, yellow by default, and
@@ -330,7 +332,9 @@ The proposal called it the slate screen, and the code still does:
   on. If the refresh finds a game in play the list closes and the board goes
   to that game. With games in play the cards cut directly and the list is one
   click away. The pregame and final cards stay: they are what a chosen game
-  looks like.
+  looks like. **Every unit shows the idle list, with a knob or without**
+  (confirmed by the owner, 2026-12-23): one constant, `IDLE_LIST` in
+  `poll.rs`.
 
 **Choices made while building it; each is the owner's to overrule.**
 
@@ -378,7 +382,8 @@ The proposal called it the slate screen, and the code still does:
 - *Choice:* the frame-time probe reports the list as a screen of its own.
 
 **Cost, measured in the build.** The published image has 314,736 B of static
-RAM, 4,752 B under the 40 % ceiling, as of `5c4c5d6`; before this work a bench build had
+RAM, 4,752 B under the 40 % ceiling, as of `5c4c5d6`, and 8 B more
+since the quiet refresh became a setting; before this work a bench build had
 315,508 B, and 3,072 B of what the published image saves is its smaller debug
 buffer. The image is 1,339,452 B, 85.2 % of its partition. The screen's
 22,752 B of flash have not been explained (BACKLOG 158). BUDGET.md has the
@@ -413,30 +418,51 @@ steps. Frame time with the list up has not been measured.
   level 2 was, every block required. Released Rust firmware asks for level 2,
   the backend ignores the parameter, and those units go on reading
   basketball. New firmware against a rolled-back backend fails, for
-  basketball and for every list (section 7). **The frozen MicroPython firmware reads
-  neither the longer basketball payload nor list version 3**: a unit still
-  running it loses basketball, and with the list every score, for good.
+  basketball and for every list (section 7). The MicroPython firmware could
+  read neither the longer basketball payload nor list version 3, and it does
+  not matter: **no unit runs it** (the owner, 2026-12-23).
 - **The crest warmer reads the rows.** It no longer fetches a game's detail
   to learn who is playing (BACKLOG 86).
 - **Two request savings.** Both are the device's alone (`Slate::quiet`,
   `Slate::settled`, `Course` in `poll.rs`):
-  - *Quiet leagues.* A rotating board asks for a league's list every five
-    minutes, and not at every rotation, while nothing in it can change: no
+  - *Quiet leagues.* A rotating board asks for a league's list once in a
+    quiet refresh, and not at every rotation, while nothing in it can change: no
     game in play, none due to start within ten minutes or at an unknown time,
     and no game in play that has gone missing in the last three hours, which
     is what a rain delay looks like from here.
   - *Settled cards.* The card of a game that is over, called off or more than
-    ten minutes from its start is fetched when it opens and then every five
-    minutes, on a pinned board too. The list's word is not enough: while the
+    ten minutes from its start is fetched when it opens and then once in a
+    quiet refresh, on a pinned board too. The list's word is not enough: while the
     card's own detail, as last committed, still shows the game in play, it
     keeps its normal poll. Two backend machines can disagree for a while, and
-    otherwise the last in-play screen could stay up for five minutes.
+    otherwise the last in-play screen could stay up for a whole quiet refresh.
   - Both are off from boot until a poll has worked, and again after any
     failed poll, any list request that failed, any request still unanswered
     at a tick, and a change of UTC offset. So five failed polls still take
     two minutes, and the error screen and its update check come no later. The
     quiet rule and a pregame's settled card also need the clock to have
     synced.
+
+- **The quiet refresh is a setting** (owner, 2026-12-23: five minutes is right
+  "as long as it's configurable somewhere"). `display.quiet_refresh_seconds`,
+  300 by default, on the settings page beside the poll interval and the
+  rotation. It is one period for everything that is not expected to change: a
+  quiet league's list, a settled card, and every list on a pinned board. The
+  loop reads it at every tick, as it does the other two, so a change needs no
+  restart, and a shorter one shortens the wait already begun
+  (`poll::Pace`). A unit whose stored settings are older takes the default.
+  - *Not shorter than the poll interval.* The board looks at nothing more
+    often than it polls. It may be shorter than the rotation, and then quiet
+    leagues are asked for at every step.
+  - *Not longer than half an hour* (`QUIET_REFRESH_MAX_S`). It is added to how
+    late an unannounced start is noticed and to how long a pin can hold past
+    its three hours, which are checked only at a pass over the lists. And a
+    quiet board may ask for nothing in between, so a backend that has gone is
+    found out only at the next request. The five failures after that still
+    take two minutes. The watchdog does not depend on it: a request without
+    an answer ends the savings whatever the period is.
+  - Anything else is refused as the other two are, with `400
+    invalid_cadence`, and nothing in the request is applied.
 
   Requests a minute, six leagues, default cadence, counted over a simulated
   hour (`the_requests_of_an_hour`, `tests/savings.rs`). Crests, the clock and
@@ -468,10 +494,12 @@ steps. Frame time with the list up has not been measured.
 
 **Choices made while building it; each is the owner's to overrule.**
 
-- *Choice:* a pinned board refreshes every league's list every five minutes,
-  quiet or not. The proposal had 60 seconds (see the questions below).
-- *Choice:* opening the list skips quiet leagues heard from within five
-  minutes, and makes no second pass if one is already out.
+- **Decided (owner, 2026-12-23):** a pinned board refreshes every league's
+  list on the quiet refresh, quiet or not: every five minutes by default, and
+  a setting. The proposal had 60 seconds, which is 6.4 requests a minute in
+  place of 3.2 with four leagues in play.
+- *Choice:* opening the list skips quiet leagues heard from within one quiet
+  refresh, and makes no second pass if one is already out.
 - *Choice:* a press, a skip or a jump always fetches, even a settled game.
 - *Choice:* a league that lost a game in play is asked at the full pace for
   the whole three hours, even if the game returns and finishes. A list that
@@ -532,12 +560,12 @@ unit goes through the same sequence in the other direction: failed polls, the
 update check, the old image installed from the rolled-back backend. Read in
 the code and not run. It can start later than at the cutover: a pass that
 asked only some of the leagues and got none is not a failed poll, so a
-rotating board goes on with the games of its quiet leagues until their five
-minutes are up.
+rotating board goes on with the games of its quiet leagues until their quiet
+refresh is up.
 
 **Before it is made:**
 
-- [ ] The questions below answered, the MicroPython one above all.
+- [ ] The question below answered.
 - [ ] Every fielded unit seen on `2026.12.23-c9a227f` in the backend's
       `fw device request` lines.
 - [ ] The hop rehearsed on staging with the bare Pico: today's released pair
@@ -584,23 +612,15 @@ short`, `knob long` (SPEC section 12).
 Only the panel can say how the dwell feels, whether the pulse and the idle
 timings are right, and how the rows read across a room.
 
-### Questions for the owner (open)
+### Question for the owner (open)
 
-1. **Does any unit still run the frozen MicroPython firmware?** This release
-   ends its scores for good: basketball because the payload grew, every
-   league because the list changed. It cannot be rebuilt to follow.
-2. **Should a unit without a knob show the idle list?** Built as yes, on
-   every unit: one constant, `IDLE_LIST` in `poll.rs`, and
-   `Course::set_idle_list` to tie it to having a knob.
-3. **How fresh should the lists be on a pinned board?** Built as every five
-   minutes, plus one refresh when the list is opened by hand. The approved
-   proposal said 60 seconds, which is 6.4 requests a minute in place of 3.2
-   with four leagues in play.
-4. **`PPD` and `CANC` for called-off games?** Built, not confirmed, and not
-   in the proposal's table of words. They are written in one place,
-   `called_off_word` in `row.rs`.
-5. **An evening on the father's board before the release?** Nobody has turned
-   a real knob through the list.
+**An evening on the father's board before the release?** Nobody has turned a
+real knob through the list.
+
+The other four were answered on 2026-12-23 and are in the text above: no unit
+runs the MicroPython firmware (section 6), every unit shows the idle list and
+the words are `PPD` and `CANC` (section 5), and the lists' five minutes on a
+pinned board are a setting (section 6).
 
 ## 8. The hardware description (built 2026-12-21, never run on a board)
 

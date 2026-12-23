@@ -22,12 +22,12 @@ Add the NHL (`hockey/nhl` on ESPN) as the fifth sport, end to end:
 collector → corpus → `scoreboard-espn` extractor → `scoreboard-wire` →
 backend routes → `scoreboard-model` → `scoreboard-render` → config / input /
 app poller → frontend → mock/staging → docs. The Rust firmware is the only
-firmware that gets hockey (the MicroPython tree is frozen), and the backend is
+firmware that gets hockey (no unit runs the MicroPython tree), and the backend is
 the only data path (the Phase S direct mode was legacy then, and was deleted
 on 2026-11-08).
 
 Out of scope: college hockey, AHL/PWHL (the league registry shape in §6.4
-leaves room), and the MicroPython gift fleet (§1 D7).
+leaves room), and the MicroPython firmware (§1 D7).
 
 ## 1. Decisions
 
@@ -42,7 +42,7 @@ from the goal-mark study. The last column keeps what was turned down.
 | D4 | Goal lamp (scoring side's number pulses red) | **Yes, 20 s** | No |
 | D5 | Sport identity | **`Sport::Hockey`, league slug `nhl`, endpoint `hockey/nhl`, config `sports.nhl: {enabled}`** (single-league toggle, like NBA), **on by default** (owner, 2026-10-15: friends' units should start rotating hockey without anyone opening the settings page) | Multi-league `sports.hockey.leagues[]` — only if a second hockey league is wanted soon |
 | D6 | Rotation / menu order | **MLB, NBA, NHL, football…, soccer…** | Append after soccer |
-| D7 | MicroPython | **No hockey.** The SPA hides the NHL toggle unless `GET /api/config` returns a `sports.nhl` key (MicroPython's defaults never will) — capability by presence, zero legacy change | Ship hockey parsers to the fleet (not worth it) |
+| D7 | MicroPython | **No hockey.** The SPA hides the NHL toggle unless `GET /api/config` returns a `sports.nhl` key (MicroPython's defaults never will) — capability by presence, zero legacy change | Add hockey parsers to the MicroPython tree (not worth it) |
 | D8 | Cross-sport fixes found here (§7 C1, C2) | **Separate reviewed changes**, not in the NHL diff (both shipped 2026-10-02) | Fold in |
 | D9 | Rink goal marks | **Translucent**: each 2×2 mark composited at 141/256 over what is lit, so stacked goals climb 55% → 80% → 91% toward the team color — a heat map (§6.5) | Solid (stacks fuse into blobs); separated (each goal nudged to the nearest free spot: countable, but reads homogeneous); recency fade (neighbors in time get indistinguishable shades) |
 | D10 | Rink faceoff dots | **None** — single red pixels read as a red team's goals | Drawn |

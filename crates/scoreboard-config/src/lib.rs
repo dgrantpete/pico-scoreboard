@@ -28,13 +28,15 @@
 //! config written by an older firmware that lacked a key reads correctly, which
 //! is the property the dict walk existed for.
 //!
-//! # Where the invariant lives
+//! # Where the invariants live
 //!
 //! `poll_interval_seconds < game_rotation_seconds`, strictly, so the inner poll
 //! for the current game fires at least once before rotation advances the index.
+//! And `quiet_refresh_seconds` from `poll_interval_seconds` up to
+//! [`QUIET_REFRESH_MAX_S`]: see [`DisplayConfig::quiet_refresh_seconds`].
 //! `config.py` checked it in two places with subtly different rules;
 //! [`DeviceConfig::apply`] checks it once, against the *merged* result, so a
-//! jointly-valid pair cannot be rejected for arriving in the wrong key order.
+//! jointly-valid set cannot be rejected for arriving in the wrong key order.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -78,14 +80,37 @@ pub const MAX_CHANNEL: usize = 8;
 pub const WATCHDOG_TIMEOUT_MIN_MS: u32 = 2_000;
 pub const WATCHDOG_TIMEOUT_MAX_MS: u32 = 8_300;
 
-/// `poll_interval_seconds >= game_rotation_seconds`.
+/// The longest `quiet_refresh_seconds`: half an hour.
 ///
-/// `config.py`'s `CadenceError`. The only way a `PUT /api/config` is rejected,
-/// and the reason `/api/config` can answer `400 {"error": "invalid_cadence"}`.
+/// The setting is how late the board can be to notice a change nobody
+/// announced, and everything that waits on a look at the lists waits up to this
+/// much longer. A league thought quiet can have a game in play that long before
+/// the board goes to it. A pin is let go at the first pass over the lists after
+/// its three hours (`scoreboard_model::poll::PIN_ABSENCE_MS`), so it can hold
+/// that much past them. And a quiet board may ask for nothing at all in
+/// between, so a backend that goes away is found out only at the next request.
+/// Half an hour keeps each of those a matter of minutes, and inside the hour
+/// between a unit's update checks.
+pub const QUIET_REFRESH_MAX_S: u32 = 1_800;
+
+/// The display section's three periods do not fit together.
+///
+/// The first is `config.py`'s `CadenceError`. The only way a `PUT /api/config`
+/// is rejected, and the reason `/api/config` can answer
+/// `400 {"error": "invalid_cadence"}`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CadenceError {
-    pub poll_interval_seconds: u32,
-    pub game_rotation_seconds: u32,
+pub enum CadenceError {
+    /// `poll_interval_seconds >= game_rotation_seconds`.
+    PollNotUnderRotation {
+        poll_interval_seconds: u32,
+        game_rotation_seconds: u32,
+    },
+    /// `quiet_refresh_seconds` is under `poll_interval_seconds` or over
+    /// [`QUIET_REFRESH_MAX_S`].
+    QuietRefreshOutOfRange {
+        quiet_refresh_seconds: u32,
+        poll_interval_seconds: u32,
+    },
 }
 
 /// The whole merged configuration — `config.raw`, which is what `GET
@@ -140,6 +165,16 @@ pub struct DisplayConfig {
     pub poll_interval_seconds: u32,
     #[serde(default = "defaults::game_rotation_seconds")]
     pub game_rotation_seconds: u32,
+    /// How often to look at something that is not expected to change: every
+    /// list on a pinned board, the list of a league with nothing in play or
+    /// about to start, and the card of a game that is over or hours away
+    /// (`scoreboard_model::poll::Pace::quiet_ms`).
+    ///
+    /// Never under `poll_interval_seconds`, because the board looks at nothing
+    /// more often than it polls, and never over [`QUIET_REFRESH_MAX_S`]. A
+    /// document stored before 2026-12-23 has no such key and takes the default.
+    #[serde(default = "defaults::quiet_refresh_seconds")]
+    pub quiet_refresh_seconds: u32,
     #[serde(default = "defaults::data_frequency_khz")]
     pub data_frequency_khz: u32,
     #[serde(default = "defaults::target_refresh_rate")]
@@ -254,8 +289,7 @@ pub struct SportsConfig {
     #[serde(default = "defaults::basketball")]
     pub basketball: SportLeagues,
     /// The key's presence in `GET /api/config` is how the settings page knows
-    /// this firmware has hockey (NHL.md D7); the frozen MicroPython never
-    /// sends it.
+    /// this firmware has hockey (NHL.md D7).
     #[serde(default = "defaults::nhl")]
     pub nhl: SportToggle,
     #[serde(default = "defaults::football")]
@@ -393,17 +427,32 @@ impl DeviceConfig {
     /// Two recoveries, both `config.py`'s:
     ///
     /// - **Unparseable** → the whole document is discarded for defaults.
-    /// - **Parseable but with an invalid cadence** → *only* the two cadence
-    ///   keys reset to their defaults, so one bad edit does not throw away a
-    ///   working SSID.
+    /// - **Parseable but with an invalid cadence** → *only* the cadence keys
+    ///   reset, so one bad edit does not throw away a working SSID. The poll
+    ///   interval and the rotation go back to their defaults if they are the
+    ///   ones at fault. The quiet refresh goes back to its default, or to the
+    ///   poll interval where that is longer: a unit set to poll every ten
+    ///   minutes before the quiet refresh was a setting keeps its ten minutes.
     pub fn from_json(document: &[u8]) -> (DeviceConfig, Option<LoadComplaint>) {
         let Ok((mut config, _)) = serde_json_core::from_slice::<DeviceConfig>(document) else {
             return (DeviceConfig::new(), Some(LoadComplaint::Unparseable));
         };
         if let Err(error) = config.check_cadence() {
             let defaults = DisplayConfig::default();
-            config.display.poll_interval_seconds = defaults.poll_interval_seconds;
-            config.display.game_rotation_seconds = defaults.game_rotation_seconds;
+            let display = &mut config.display;
+            // No quiet refresh is long enough for a poll interval over its
+            // limit, so then it is the poll interval that has to give.
+            if display.poll_interval_seconds >= display.game_rotation_seconds
+                || display.poll_interval_seconds > QUIET_REFRESH_MAX_S
+            {
+                display.poll_interval_seconds = defaults.poll_interval_seconds;
+                display.game_rotation_seconds = defaults.game_rotation_seconds;
+            }
+            if !quiet_refresh_fits(display.quiet_refresh_seconds, display.poll_interval_seconds) {
+                display.quiet_refresh_seconds = defaults
+                    .quiet_refresh_seconds
+                    .max(display.poll_interval_seconds);
+            }
             return (config, Some(LoadComplaint::InvalidCadence(error)));
         }
         (config, None)
@@ -421,6 +470,7 @@ impl DeviceConfig {
         check_cadence(
             self.display.poll_interval_seconds,
             self.display.game_rotation_seconds,
+            self.display.quiet_refresh_seconds,
         )
     }
 
@@ -565,7 +615,8 @@ pub enum LoadComplaint {
     /// Not valid JSON, or not shaped like a configuration at all. Everything
     /// fell back to defaults.
     Unparseable,
-    /// Parsed, but `poll_interval >= game_rotation`. Only those two keys reset.
+    /// Parsed, but the display section's periods do not fit together. Only the
+    /// ones at fault reset.
     InvalidCadence(CadenceError),
 }
 
@@ -596,18 +647,29 @@ impl LeagueSources {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SerializeError;
 
-/// The invariant, in one place.
+/// The invariants, in one place.
 pub fn check_cadence(
     poll_interval_seconds: u32,
     game_rotation_seconds: u32,
+    quiet_refresh_seconds: u32,
 ) -> Result<(), CadenceError> {
     if poll_interval_seconds >= game_rotation_seconds {
-        return Err(CadenceError {
+        return Err(CadenceError::PollNotUnderRotation {
             poll_interval_seconds,
             game_rotation_seconds,
         });
     }
+    if !quiet_refresh_fits(quiet_refresh_seconds, poll_interval_seconds) {
+        return Err(CadenceError::QuietRefreshOutOfRange {
+            quiet_refresh_seconds,
+            poll_interval_seconds,
+        });
+    }
     Ok(())
+}
+
+fn quiet_refresh_fits(quiet_refresh_seconds: u32, poll_interval_seconds: u32) -> bool {
+    (poll_interval_seconds..=QUIET_REFRESH_MAX_S).contains(&quiet_refresh_seconds)
 }
 
 #[cfg(test)]

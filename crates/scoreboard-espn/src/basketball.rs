@@ -57,7 +57,7 @@
 //!   validates every event until the target is found and skips only after
 //!   (ruling 14), so a missing target always comes with exact counts.
 //!
-//! # The flash (§3.7) and the gift fleet
+//! # The flash (§3.7)
 //!
 //! The v2 `last_play` field carries §3.7's filtered play: the scoreboard's
 //! `lastPlay` when its type is eligible (it is the newest play there is),
@@ -70,9 +70,7 @@
 //! period boundaries never flash, nor do the transient first postings of a
 //! challenge (213, 277) and the placeholder types (91 "No Shot", 61 "No
 //! Turnover"), which ESPN re-types in place under the same id — the re-typed
-//! play flashes then, once, if it is eligible. The gift fleet decodes the
-//! same field, so its NBA flash follows this filter too — fewer flashes on
-//! frozen firmware, not a break. [`Live::last_play`] is already the filtered
+//! play flashes then, once, if it is eligible. [`Live::last_play`] is already the filtered
 //! play, so the backend's JSON DTO cannot disagree with the wire.
 //!
 //! # The summary tables

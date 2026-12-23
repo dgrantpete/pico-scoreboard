@@ -1,13 +1,13 @@
 # Custom MicroPython firmware
 
-The gift-fleet units run a custom-compiled MicroPython (pinned as the
-`firmware/micropython` submodule) with an out-of-tree board definition in
+**No unit runs this any more (2026-12-23).** Units used to run a
+custom-compiled MicroPython (pinned as the `firmware/micropython` submodule)
+with an out-of-tree board definition in
 `PICO2W_SCOREBOARD/`. No fork: the board dir is passed to the stock build
 via `BOARD_DIR`, and upstream version bumps are a submodule pin change.
 
-The production scoreboard has since moved to the Rust/Embassy firmware in
-`firmware-rs/`, which is its own image and needs none of this. This tree is
-legacy but still deployed, and the backend still serves it at `/app/*`.
+Every unit has since moved to the Rust/Embassy firmware in `firmware-rs/`,
+which is its own image and needs none of this.
 
 ## What differs from stock RPI_PICO2_W, and why
 

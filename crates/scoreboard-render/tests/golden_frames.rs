@@ -13,7 +13,7 @@
 //! the original goldens were MicroPython's own output, and the Rust stack
 //! matched all 180 byte for byte (`firmware-rs/PARITY.md` keeps that verdict).
 //! The port proven, the baseline moved: since 2026-10-01 the goldens are the
-//! Rust renderer's own, the MicroPython firmware is frozen on the gift fleet,
+//! Rust renderer's own, no unit runs the MicroPython firmware,
 //! and a deliberate visual change is made in Rust alone and re-blessed here.
 //!
 //! Since 2026-11-08 the frames are RGB888, three bytes a pixel, as the drawing

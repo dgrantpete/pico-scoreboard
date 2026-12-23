@@ -40,19 +40,20 @@ where
 ///
 /// # Why this is not [`ApiKey`]
 ///
-/// The two fleets fetch their images over different transports, and only one of
-/// them can keep a secret.
+/// The two firmwares fetched their images over different transports, and only
+/// one of them could keep a secret. (No unit runs the MicroPython one any more,
+/// so `/app/*` has no caller.)
 ///
-/// `firmware/src/ota.py` wraps its socket in TLS, so the key a MicroPython gift
-/// unit sends to `/app/*` is confidential in transit. The Rust firmware has no
+/// `firmware/src/ota.py` wraps its socket in TLS, so the key it sent to
+/// `/app/*` was confidential in transit. The Rust firmware has no
 /// TLS at all — SPEC §8 removed it deliberately, because authenticity comes
 /// from the ed25519 signature on the artifact rather than from the transport,
 /// and the alternative was ~21 KB of standing mbedTLS record buffers on a
 /// device that does not have them spare. Whatever key that firmware sends is
 /// therefore **visible to anything on the local network**.
 ///
-/// Sharing one key between them would mean the Rust fleet leaking the gift
-/// units' credential onto every LAN it joins. Two keys keeps that exposure
+/// Sharing one key between them would have meant the Rust units leaking the
+/// other's credential onto every LAN they join. Two keys keeps that exposure
 /// where it belongs: `/fw/*` gates a download that is worthless without the
 /// signing key, and `/app/*` is untouched.
 ///

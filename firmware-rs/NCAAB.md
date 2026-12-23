@@ -279,7 +279,8 @@ regulation), the ledger group is absent for leagues without one, `y` is feet
 from the backboard plane after the extractor's frame shift. The college
 endpoint serves the same layout as the NBA's: one format since 2026-12-22,
 with every block required (NBA.md §4). Until then a request chose how much of
-it to get, and the NBA's shortest form was kept for the gift fleet.
+it to get, and the NBA's shortest form was kept for the MicroPython firmware, which no unit
+runs.
 
 ## 5. Budgets
 

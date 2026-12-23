@@ -4,7 +4,8 @@
 Reads fonts from `firmware/assets/fonts/` and writes:
 
   * generated `.py` modules to `firmware/src/scoreboard/fonts/` — the
-    MicroPython firmware, whose output directory is partly generated
+    MicroPython firmware (retired: no unit runs it), whose output directory
+    is partly generated
     (individual font modules) and partly hand-written (`__init__.py` has the
     FontWriter class and helpers). Only the individual font modules are
     gitignored.

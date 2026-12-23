@@ -2,15 +2,16 @@
 """
 Build script for pico-scoreboard.
 
-Deploys the backend, publishes the Rust firmware for OTA, and flashes or
-publishes an already-built MicroPython app.
+Deploys the backend and publishes the Rust firmware for OTA. It can also flash
+or publish an already-built app for the retired MicroPython firmware, which no
+unit runs.
 
 Usage:
     python tools/build.py deploy       # Deploy backend to Fly.io
     python tools/build.py publish-fw   # Build+sign the Rust firmware for OTA
     python tools/build.py usb-image    # One UF2 for a board's first, wired flash
-    python tools/build.py flash --no-build   # Flash an existing app build
-    python tools/build.py publish-app --no-build   # Publish an existing app build
+    python tools/build.py flash --no-build   # MicroPython (retired): flash an existing app build
+    python tools/build.py publish-app --no-build   # MicroPython (retired): publish one
 
 The MicroPython app itself can no longer be built from source: its sprite
 sources were retired on 2026-11-08 (BACKLOG 116). Building it (the default
@@ -369,9 +370,8 @@ APP_BUILD_RETIRED = (
     "The MicroPython app can no longer be built from source: its sprite sources "
     "(firmware/assets/layout/ and tools/compile_layout.py, which generated the "
     "app's scoreboard/layout/ modules) were retired on 2026-11-08 (BACKLOG 116).\n"
-    "The last published app image is backend/app_dist/pico.romfs; "
-    "'python tools/build.py deploy' still serves it, and flash/publish-app "
-    "--no-build still take an existing build directory."
+    "No unit runs the MicroPython firmware: to publish firmware, use "
+    "'python tools/build.py publish-fw'."
 )
 
 
@@ -897,13 +897,13 @@ def main():
     # publish-app subcommand (OTA)
     publish_parser = subparsers.add_parser(
         'publish-app',
-        help='Package an existing app build (--no-build) as the ROMFS image in '
-             'backend/app_dist for OTA'
+        help='Retired MicroPython firmware, on no unit: package an existing app '
+             'build (--no-build) as the ROMFS image in backend/app_dist'
     )
     publish_parser.add_argument(
         '--deploy',
         action='store_true',
-        help='Also deploy the backend (ships the update to the fleet)'
+        help='Also deploy the backend'
     )
     publish_parser.add_argument(
         '--no-build',
@@ -980,7 +980,8 @@ def main():
 
     # flash subcommand
     flash_parser = subparsers.add_parser(
-        'flash', help='Flash an existing app build (--no-build) to the device'
+        'flash', help='Retired MicroPython firmware, on no unit: flash an existing '
+                      'app build (--no-build)'
     )
     flash_parser.add_argument(
         '--no-build',
@@ -996,7 +997,8 @@ def main():
 
     # run subcommand
     run_parser = subparsers.add_parser(
-        'run', help='Flash an existing app build (--no-build) and open the REPL'
+        'run', help='Retired MicroPython firmware, on no unit: flash an existing '
+                    'app build (--no-build) and open the REPL'
     )
     run_parser.add_argument(
         '--no-build',

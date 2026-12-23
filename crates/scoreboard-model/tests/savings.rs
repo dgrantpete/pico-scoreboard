@@ -11,9 +11,9 @@ use std::collections::VecDeque;
 
 use common::{game, rowless};
 use scoreboard_model::poll::{
-    Answer, Course, LinkClock, MAX_FAILURES, PIN_ABSENCE_MS, PINNED_LIST_REFRESH_MS, Plan,
-    PollError, QUIET_LIST_REFRESH_MS, SETTLED_POLL_MS, SILENCE_INTERVALS, SkipKind, TURN_HOLD_MS,
-    TURN_SETTLE_MS, Target, Tick, VANISHED_WATCH_MS, Verdict, Wake,
+    Answer, Course, LinkClock, MAX_FAILURES, PIN_ABSENCE_MS, Pace, Plan, PollError,
+    SILENCE_INTERVALS, SkipKind, TURN_HOLD_MS, TURN_SETTLE_MS, Target, Tick, VANISHED_WATCH_MS,
+    Verdict, Wake,
 };
 use scoreboard_model::slate::{START_WATCH_S, Settled};
 use scoreboard_model::{
@@ -25,6 +25,12 @@ use scoreboard_wire::games::Game;
 
 const POLL_MS: u64 = 30_000;
 const ROTATION_MS: u64 = 60_000;
+/// The quiet period a unit ships with (`quiet_refresh_seconds`).
+const QUIET_MS: u64 = 5 * 60 * 1_000;
+const PACE: Pace = Pace {
+    rotation_ms: ROTATION_MS,
+    quiet_ms: QUIET_MS,
+};
 const MINUTE: u64 = 60_000;
 const HOUR: u64 = 60 * MINUTE;
 /// The wall clock at uptime 0.
@@ -111,7 +117,7 @@ struct Board {
     link: LinkClock,
     now: u64,
     poll_ms: u64,
-    rotation_ms: u64,
+    pace: Pace,
     latency: u64,
     clock_set: bool,
     /// The loop says when a poll worked. Without that nothing is ever saved,
@@ -147,7 +153,7 @@ impl Board {
             link: LinkClock::new(),
             now: 0,
             poll_ms: 0,
-            rotation_ms: ROTATION_MS,
+            pace: PACE,
             latency: 0,
             clock_set: true,
             saving: true,
@@ -348,7 +354,7 @@ impl Board {
     /// `None` when it failed.
     fn tick_inner(&mut self) -> Option<()> {
         let began = self.now;
-        let plan = self.course.begin(began, self.rotation_ms);
+        let plan = self.course.begin(began, self.pace);
         self.show();
         if plan.lists().is_some() {
             let fetched = self.lists();
@@ -557,8 +563,8 @@ fn a_quiet_league_is_asked_every_five_minutes_and_the_others_at_every_rotation()
     board.run(HOUR + 1);
     let every = |period: u64| (0..=HOUR / period).map(|n| n * period).collect::<Vec<_>>();
     assert_eq!(board.list_times(0), every(ROTATION_MS));
-    assert_eq!(board.list_times(1), every(QUIET_LIST_REFRESH_MS));
-    assert_eq!(board.list_times(2), every(QUIET_LIST_REFRESH_MS));
+    assert_eq!(board.list_times(1), every(QUIET_MS));
+    assert_eq!(board.list_times(2), every(QUIET_MS));
 }
 
 #[test]
@@ -617,7 +623,7 @@ fn a_league_that_lost_a_game_in_play_is_watched_for_three_hours() {
     assert!(watched.iter().all(|gap| *gap <= ROTATION_MS));
     let after = gaps(ends, NEVER);
     assert!(after.len() > 5);
-    assert!(after.iter().all(|gap| *gap == QUIET_LIST_REFRESH_MS));
+    assert!(after.iter().all(|gap| *gap == QUIET_MS));
 
     // Play that resumes inside them is on the board within a rotation.
     let back = 2 * HOUR + 17_000;
@@ -646,6 +652,75 @@ fn a_game_that_finished_is_not_one_that_vanished() {
     assert!(since <= 24, "{since} in two hours");
 }
 
+// -- The period is a setting -------------------------------------------------
+
+#[test]
+fn every_saving_follows_the_period_it_is_given() {
+    let period = 2 * MINUTE;
+    let every = |period: u64| (0..=HOUR / period).map(|n| n * period).collect::<Vec<_>>();
+
+    // Rotating: the quiet league's list, and not the other's.
+    let mut board = Board::new(vec![vec![playing("a"), playing("b")], vec![over("x")]]);
+    board.pace.quiet_ms = period;
+    board.run(HOUR + 1);
+    assert_eq!(board.list_times(0), every(ROTATION_MS));
+    assert_eq!(board.list_times(1), every(period));
+
+    // Pinned on a final: its card, and every league's list.
+    let mut board = Board::new(vec![vec![over("a"), over("b")], vec![playing("x")]]);
+    board.pin_at(1_000);
+    board.pace.quiet_ms = period;
+    board.run(HOUR + 1);
+    assert_eq!(board.list_times(0), every(period));
+    assert_eq!(board.list_times(1), every(period));
+}
+
+#[test]
+fn a_settled_card_follows_the_period_it_is_given() {
+    let mut board = Board::new(vec![vec![over("a"), over("b")]]);
+    board.pin_at(1_000);
+    board.pace.quiet_ms = 2 * MINUTE;
+    board.run(21 * MINUTE);
+    assert_eq!(
+        board.detail_times(0),
+        (0..=10).map(|n| n * 2 * MINUTE).collect::<Vec<_>>()
+    );
+}
+
+/// The setting is read at every tick, so a change of it needs no restart, and
+/// a shorter one does not wait out the longer one it replaced.
+#[test]
+fn a_shorter_period_counts_from_the_next_tick() {
+    let changed = 11 * MINUTE;
+    let mut rotating = Board::new(vec![vec![playing("a"), playing("b")], vec![over("x")]]);
+    let mut pinned = Board::new(vec![vec![over("a"), over("b")], vec![over("x")]]);
+    pinned.pin_at(1_000);
+    for board in [&mut rotating, &mut pinned] {
+        board.run(changed);
+        assert_eq!(board.list_times(1), [0, 5 * MINUTE, 10 * MINUTE]);
+        board.pace.quiet_ms = 2 * MINUTE;
+        board.run(changed + 4 * MINUTE);
+        assert_eq!(
+            board.list_times(1)[3..],
+            [12 * MINUTE, 14 * MINUTE],
+            "the wait that had begun at ten minutes is two minutes long now"
+        );
+    }
+    assert_eq!(pinned.detail_times(changed), [12 * MINUTE, 14 * MINUTE]);
+}
+
+/// As short as the settings allow: one poll interval. Nothing is saved, and
+/// nothing is asked for more often than it was before there were savings.
+#[test]
+fn a_period_of_one_poll_interval_saves_nothing() {
+    let mut board = Board::new(vec![vec![over("a"), over("b")]]);
+    board.pin_at(1_000);
+    board.pace.quiet_ms = POLL_MS;
+    board.run(10 * MINUTE + 1);
+    assert_eq!(board.detail_times(0).len(), board.ticks.len());
+    assert_eq!(board.list_times(0).len(), board.ticks.len());
+}
+
 // -- How late a start can be noticed -----------------------------------------
 
 /// The longest it takes for the board to know that a game is being played,
@@ -657,7 +732,7 @@ fn latest(rotation_ms: u64, scheduled: impl Fn(u64) -> u32) -> u64 {
             let mut surprise = fixture("a", starts, NEVER);
             surprise.scheduled_s = scheduled(starts);
             let mut board = Board::new(vec![vec![surprise, over("b"), over("c")], vec![over("x")]]);
-            board.rotation_ms = rotation_ms;
+            board.pace.rotation_ms = rotation_ms;
             board.run(starts + 10 * MINUTE);
             assert_eq!(board.course.slate().current().unwrap().id, "a");
             board.in_play.expect("noticed") - starts
@@ -686,7 +761,7 @@ fn a_game_that_starts_unannounced_is_noticed_within_six_minutes_and_five_seconds
     assert_eq!(latest(ROTATION_MS, not_for_hours), 304_000);
     let measured = latest(59_000, not_for_hours);
     assert_eq!(measured, 358_000);
-    assert!(measured <= QUIET_LIST_REFRESH_MS + ROTATION_MS + BACKEND_CACHE_MS);
+    assert!(measured <= QUIET_MS + ROTATION_MS + BACKEND_CACHE_MS);
 }
 
 #[test]
@@ -718,7 +793,7 @@ fn a_settled_card_is_fetched_when_it_opens_and_then_every_five_minutes() {
     board.run(21 * MINUTE);
     assert_eq!(
         board.detail_times(0),
-        (0..5).map(|n| n * SETTLED_POLL_MS).collect::<Vec<_>>()
+        (0..5).map(|n| n * QUIET_MS).collect::<Vec<_>>()
     );
     let idle = board
         .ticks
@@ -745,7 +820,7 @@ fn a_game_that_ends_on_the_panel_is_fetched_once_more_after_its_list_says_so() {
             .unwrap();
         assert!(shown - ends <= POLL_MS + BACKEND_CACHE_MS, "{second}");
         // And it settles once the list has said so.
-        let settled = ends + BACKEND_CACHE_MS + PINNED_LIST_REFRESH_MS + POLL_MS;
+        let settled = ends + BACKEND_CACHE_MS + QUIET_MS + POLL_MS;
         assert!(board.detail_times(settled).len() <= 6);
     }
 }
@@ -754,7 +829,7 @@ fn a_game_that_ends_on_the_panel_is_fetched_once_more_after_its_list_says_so() {
 fn a_card_still_in_play_after_its_list_says_final_is_polled_until_it_is_over() {
     // The end at every second of the lists' five minutes, so that some pass
     // falls between the list's word and the detail's.
-    for second in 0..PINNED_LIST_REFRESH_MS / 1_000 {
+    for second in 0..QUIET_MS / 1_000 {
         let ends = 20 * MINUTE + second * 1_000;
         let mut board = Board::new(vec![vec![fixture("a", 0, ends), over("b")]]);
         board.details_behind = 5_000;
@@ -768,7 +843,7 @@ fn a_card_still_in_play_after_its_list_says_final_is_polled_until_it_is_over() {
         let turned_final = ends + BACKEND_CACHE_MS + board.details_behind;
         assert!(*shown <= turned_final + POLL_MS, "{second}: {shown}");
         // And then it settles.
-        let settled = turned_final + PINNED_LIST_REFRESH_MS + POLL_MS;
+        let settled = turned_final + QUIET_MS + POLL_MS;
         assert!(board.detail_times(settled).len() <= 6, "{second}");
     }
 }
@@ -781,7 +856,7 @@ fn a_card_fetched_before_the_list_said_final_does_not_stay_up_for_five_minutes()
     let mut store = Store::new();
     store.set_mode(Mode::Pregame);
     let mut tick = |now: u64, state| {
-        let plan = course.begin(now, ROTATION_MS);
+        let plan = course.begin(now, PACE);
         if plan.lists().is_some() {
             course
                 .update_source(0)
@@ -849,7 +924,7 @@ fn a_held_game_is_asked_for_at_every_poll() {
     board.pin_at(1_000);
     board.run(gone + 20 * MINUTE);
     assert!(board.course.slate().held());
-    let held = gone + PINNED_LIST_REFRESH_MS + 2 * POLL_MS;
+    let held = gone + QUIET_MS + 2 * POLL_MS;
     let polls = board.detail_times(held).len() as u64;
     assert_eq!(polls, (gone + 20 * MINUTE - held) / POLL_MS);
 }
@@ -882,7 +957,7 @@ fn five_failures_take_two_minutes_however_little_was_being_asked() {
                 "{pinned} {offset}: {failed:?}"
             );
             // How long until the first one is what is saved.
-            let first = if pinned { SETTLED_POLL_MS } else { ROTATION_MS };
+            let first = if pinned { QUIET_MS } else { ROTATION_MS };
             assert!(failed[0] - down <= first + POLL_MS, "{pinned} {offset}");
             assert_eq!(board.error_up, Some(board.checks_owed[0]));
             assert_eq!(board.checks_owed.len(), 1, "one update check an outage");
@@ -934,7 +1009,7 @@ fn a_board_with_no_game_does_not_leave_a_request_waiting_either() {
     for leagues in [vec![vec![], vec![]], vec![]] {
         for pinned in [false, true] {
             let mut board = Board::new(leagues.clone());
-            board.rotation_ms = 10 * MINUTE;
+            board.pace.rotation_ms = 10 * MINUTE;
             if pinned {
                 board.pin_at(1_000);
             }
@@ -967,7 +1042,7 @@ fn a_pinned_boards_failed_pass_is_followed_by_its_games_poll_settled_or_not() {
     board.dead = vec![0, 1];
     board.run(6 * MINUTE);
     let pass = *board.list_times(0).last().unwrap();
-    assert!(pass - refetched < SETTLED_POLL_MS);
+    assert!(pass - refetched < QUIET_MS);
     assert!(board.detail_times(1).contains(&pass));
     assert_eq!(board.failures.streak(), 0);
 }
@@ -981,7 +1056,7 @@ fn one_league_that_fails_has_the_settled_card_polled() {
     board.dead = vec![1];
     board.run(6 * MINUTE);
     let pass = *board.list_times(0).last().unwrap();
-    assert_eq!(pass, PINNED_LIST_REFRESH_MS);
+    assert_eq!(pass, QUIET_MS);
     assert!(board.detail_times(1).contains(&pass));
 }
 
@@ -1030,7 +1105,7 @@ fn a_pass_with_no_league_due_does_not_release_a_pin() {
             utc_offset_s: None,
         };
         course.show_list(&mut store, clock, now);
-        let plan = course.begin(now, ROTATION_MS);
+        let plan = course.begin(now, PACE);
         let mut asked = 0;
         let mut settled = None;
         if plan.lists().is_some() {
@@ -1053,7 +1128,7 @@ fn a_pass_with_no_league_due_does_not_release_a_pin() {
     tick(&mut course, true, 0);
     course.committed(0, "a", Final);
     assert!(course.toggle_pin());
-    let gone = PINNED_LIST_REFRESH_MS;
+    let gone = QUIET_MS;
     assert_eq!(
         tick(&mut course, false, gone),
         (Plan::Refresh, 2, Some(Settled::Absent))
@@ -1077,7 +1152,7 @@ fn a_pass_with_no_league_due_does_not_release_a_pin() {
 
     // The next pass that asks does release it.
     assert_eq!(
-        tick(&mut course, false, last + PINNED_LIST_REFRESH_MS),
+        tick(&mut course, false, last + QUIET_MS),
         (Plan::Refresh, 2, Some(Settled::Released))
     );
 }
@@ -1089,7 +1164,7 @@ fn a_pinned_board_asks_for_every_list_every_five_minutes_quiet_or_not() {
     let mut board = Board::new(vec![vec![playing("a"), playing("b")], vec![over("x")]]);
     board.pin_at(1_000);
     board.run(HOUR + 1);
-    let expected: Vec<u64> = (0..=12).map(|n| n * PINNED_LIST_REFRESH_MS).collect();
+    let expected: Vec<u64> = (0..=12).map(|n| n * QUIET_MS).collect();
     assert_eq!(board.list_times(0), expected);
     assert_eq!(board.list_times(1), expected);
     assert_eq!(
@@ -1223,10 +1298,10 @@ fn a_list_opened_while_a_pass_is_out_is_not_owed_another() {
 #[test]
 fn a_list_opened_just_before_a_tick_that_makes_a_pass_is_not_owed_another() {
     // The tick was on its clock sync when the knob was turned.
-    for (now, owed) in [(PINNED_LIST_REFRESH_MS, false), (4 * MINUTE, true)] {
+    for (now, owed) in [(QUIET_MS, false), (4 * MINUTE, true)] {
         let (mut board, _) = busy_evening(0);
         board.course.turn(1, now);
-        let plan = board.course.begin(now, ROTATION_MS);
+        let plan = board.course.begin(now, PACE);
         assert_eq!(plan == Plan::Refresh, !owed);
         if plan.lists().is_some() {
             board.course.listed(plan, true, now);

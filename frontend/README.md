@@ -26,4 +26,4 @@ bun run build          # writes build/index.html.gz
 single file. The Rust firmware embeds its own committed copy at
 `firmware-rs/app/assets/index.html.gz` (see that directory's README); the
 MicroPython firmware's copy came from `tools/build.py`, whose app build was
-retired with the sprite sources (BACKLOG 116).
+retired with the sprite sources (BACKLOG 116). No unit runs that firmware.

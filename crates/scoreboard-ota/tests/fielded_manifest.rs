@@ -16,7 +16,8 @@
 //!   to the digest of that commit's file. Every earlier release of the Rust
 //!   firmware read the manifest through the same `Wire` struct: the file has
 //!   one other commit behind it (`f10cd05`), which changed how hex digits are
-//!   walked and nothing else.
+//!   walked and nothing else. Its docs speak of gift units on MicroPython;
+//!   that was out of date by 2026-12-23, when no unit ran it.
 //! * `fielded/served_manifest.json` is one manifest exactly as the backend
 //!   writes it. The backend's own tests hold its serializer to that file
 //!   (`backend/src/fw_update/handler.rs`), so the shape tested here is the

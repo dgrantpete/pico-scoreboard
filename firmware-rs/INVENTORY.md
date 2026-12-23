@@ -7,8 +7,7 @@ File:line references are to the MicroPython tree at that commit.
 > **This is a frozen snapshot, and its present tense is 2026-08-07's.** Read it
 > that way. Since 2026-08-16 the MicroPython firmware described here is no
 > longer the seated production unit's — that unit runs the Rust firmware behind
-> embassy-boot — and it remains only the gift fleet's, served by the backend's
-> untouched `/app/*` surface. Nothing below has been rewritten to say so,
+> embassy-boot — and as of 2026-12-23 no unit runs it at all. Nothing below has been rewritten to say so,
 > because the document's job is to record what the reference implementation did
 > at the moment the port was measured against it. Where a behaviour was
 > deliberately *not* carried over, PARITY.md is where that decision lives.

@@ -453,6 +453,13 @@ remain**, down from 363 KB. The `diag` build is 1,329,400 B, 84.5 %.
 | 277554e: rows, the screen, what the list does, the savings (bench) | 1,321,788 | +27,236 |
 | Wired into the loop (bench) | 1,337,644 | +15,856 |
 | The same, published | 1,339,452 | +1,808 |
+| 53b30bf, after the cutover to list version 3 (published settings) | 1,338,656 | -796 |
+| `quiet_refresh_seconds` a setting, 2026-12-23 (published settings) | 1,341,984 | +3,328 |
+
+The last two were built from clean copies of the tree with the published debug
+buffer, not by `publish-fw`. The setting costs 8 B of static RAM, 314,744 B in
+all, and what its 3.3 KB of flash are was not looked into: 314 B is the
+settings page.
 
 The wiring's 15.9 KB is mostly code that was there to be linked and that
 nothing had called: until the loop showed the list, the linker dropped it. By
@@ -461,7 +468,7 @@ symbol, `Board::publish` with `Course::show_list` in it is 2,284 B, and
 22,752 B measured when it landed, **has not been taken apart by symbol**.
 The published build's 1,808 B over the bench one were not looked into either.
 
-The published image is **85.2 % of the 1.5 MiB active partition; 228 KB of
+The image is **85.3 % of the 1.5 MiB active partition; 225 KB of
 headroom remain**, down from 272 KB. The `diag` build is 1,380,092 B, 87.7 %.
 
 ### Correction to SPEC §4 — the handoff needs three buffers, not two

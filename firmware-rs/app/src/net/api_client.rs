@@ -9,8 +9,8 @@
 //! # Plain HTTP, and no API key
 //!
 //! `api_client.py:94` rewrites the configured `https://` URL to `http://` for
-//! score polling and this keeps the rewrite, so a config written by the
-//! MicroPython firmware migrates unchanged. The reasoning has changed shape but
+//! score polling and this keeps the rewrite, so a configuration that names
+//! `https://` works as it stands. The reasoning has changed shape but
 //! not direction: MicroPython's was that a persistent TLS session costs ~21 KB
 //! of mbedTLS record buffers, and here it is SPEC §8 — the device's integrity
 //! root is the signed OTA image, not the transport. Either way **no API key is
@@ -319,18 +319,17 @@ impl ApiClient {
     ///
     /// # The API key travels in cleartext, and that is the deal SPEC §8 made
     ///
-    /// `ota.py` fetches `/app/*` over TLS. This firmware has no TLS at all —
+    /// `ota.py` fetched `/app/*` over TLS. This firmware has no TLS at all —
     /// SPEC §8 removed it, because authenticity comes from the ed25519
     /// signature on the artifact rather than from the transport, and the
     /// alternative was ~21 KB of standing mbedTLS record buffers on a device
     /// that does not have them to spare. So whatever key goes out here is
     /// visible to anything on the path.
     ///
-    /// That is why `/fw/*` has a key of its **own**, separate from the one the
-    /// MicroPython fleet uses (`backend/src/auth.rs`). The exposure is real and
-    /// it is bounded: it cannot reach the endpoint the gift units depend on,
-    /// and it cannot install anything, because installing needs the signing
-    /// key.
+    /// That is why `/fw/*` has a key of its **own**, separate from the one
+    /// `/app/*` has (`backend/src/auth.rs`). The exposure is real and it is
+    /// bounded: it opens nothing but this download, and it cannot install
+    /// anything, because installing needs the signing key.
     ///
     /// The device headers are the Rust fleet's equivalent of `ota.py`'s
     /// `X-Ota-Proto` block, and they are what makes `fly logs` a fleet

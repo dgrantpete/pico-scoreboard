@@ -15,8 +15,8 @@
 //!    ignore a malformed one, and the point of the header is to be obeyed. See
 //!    [`quoted`].
 //! 2. **An unquoted tag is still accepted on the way in.** A browser echoes
-//!    back whatever it was given, so a client holding a tag from the
-//!    MicroPython firmware sends it bare. Accepting both costs one branch.
+//!    back whatever it was given, so a client that got its tag from the
+//!    MicroPython firmware sent it bare. Accepting both costs one branch.
 //! 3. **Lists and `*` are handled.** `If-None-Match` is a comma-separated list
 //!    and may be `*`; `==` matched neither. A client that had cached two
 //!    versions sent two tags and got a 200 it did not need.

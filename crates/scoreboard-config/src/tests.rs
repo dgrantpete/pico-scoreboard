@@ -23,6 +23,7 @@ fn defaults_match_the_micropython_defaults_dict() {
     assert_eq!(config.display.brightness, 100);
     assert_eq!(config.display.poll_interval_seconds, 30);
     assert_eq!(config.display.game_rotation_seconds, 60);
+    assert_eq!(config.display.quiet_refresh_seconds, 300);
     assert_eq!(config.display.data_frequency_khz, 20_000);
     assert_eq!(config.display.target_refresh_rate, 120.0);
     assert_eq!(config.display.gamma.kind, GammaKind::Srgb);
@@ -63,6 +64,7 @@ fn the_serialized_shape_carries_every_key_the_spa_reads() {
         "\"brightness\"",
         "\"poll_interval_seconds\"",
         "\"game_rotation_seconds\"",
+        "\"quiet_refresh_seconds\"",
         "\"data_frequency_khz\"",
         "\"target_refresh_rate\"",
         "\"gamma\"",
@@ -566,16 +568,18 @@ fn a_corrupt_document_falls_back_to_defaults_rather_than_failing() {
 }
 
 #[test]
-fn an_invalid_stored_cadence_resets_only_the_two_cadence_keys() {
+fn an_invalid_stored_cadence_resets_only_the_cadence_keys() {
     let (config, complaint) = DeviceConfig::from_json(
         br#"{"network":{"ssid":"KEEPME"},"display":{"poll_interval_seconds":90,"game_rotation_seconds":60,"brightness":42}}"#,
     );
     assert_eq!(
         complaint,
-        Some(LoadComplaint::InvalidCadence(CadenceError {
-            poll_interval_seconds: 90,
-            game_rotation_seconds: 60,
-        }))
+        Some(LoadComplaint::InvalidCadence(
+            CadenceError::PollNotUnderRotation {
+                poll_interval_seconds: 90,
+                game_rotation_seconds: 60,
+            }
+        ))
     );
     assert_eq!(config.display.poll_interval_seconds, 30);
     assert_eq!(config.display.game_rotation_seconds, 60);
@@ -630,7 +634,7 @@ fn the_cadence_is_validated_against_the_merged_pair_not_the_patch_alone() {
         .unwrap_err();
     assert_eq!(
         error,
-        CadenceError {
+        CadenceError::PollNotUnderRotation {
             poll_interval_seconds: 45,
             game_rotation_seconds: 30,
         }
@@ -658,6 +662,120 @@ fn equal_poll_and_rotation_is_rejected_because_the_bound_is_strict() {
                 r#"{"display":{"poll_interval_seconds":60,"game_rotation_seconds":60}}"#
             ))
             .is_err()
+    );
+}
+
+#[test]
+fn the_quiet_refresh_ships_at_five_minutes_and_a_document_without_it_takes_that() {
+    assert_eq!(DeviceConfig::new().display.quiet_refresh_seconds, 300);
+    // What the units in the field have in flash.
+    let (config, complaint) = DeviceConfig::from_json(STORED_BEFORE_HOCKEY.as_bytes());
+    assert_eq!(complaint, None);
+    assert_eq!(config.display.quiet_refresh_seconds, 300);
+
+    let (config, complaint) =
+        DeviceConfig::from_json(br#"{"display":{"quiet_refresh_seconds":120}}"#);
+    assert_eq!(complaint, None);
+    assert_eq!(config.display.quiet_refresh_seconds, 120);
+}
+
+#[test]
+fn the_quiet_refresh_goes_from_the_poll_interval_to_half_an_hour() {
+    for (seconds, taken) in [
+        (0, false),
+        (29, false),
+        (30, true),
+        (45, true),
+        (1_800, true),
+        (1_801, false),
+    ] {
+        let mut config = DeviceConfig::new();
+        let before = config.clone();
+        let text =
+            std::format!(r#"{{"display":{{"brightness":5,"quiet_refresh_seconds":{seconds}}}}}"#);
+        let result = config.apply(&patch(&text));
+        if taken {
+            assert!(result.is_ok(), "{seconds}");
+            assert_eq!(config.display.quiet_refresh_seconds, seconds);
+        } else {
+            assert_eq!(
+                result.unwrap_err(),
+                CadenceError::QuietRefreshOutOfRange {
+                    quiet_refresh_seconds: seconds,
+                    poll_interval_seconds: 30,
+                }
+            );
+            assert_eq!(config, before, "a rejected PUT must be a no-op");
+        }
+    }
+}
+
+#[test]
+fn the_quiet_refresh_is_held_against_the_merged_poll_interval() {
+    let mut config = DeviceConfig::new();
+    let slower = r#"{"display":{"poll_interval_seconds":400,"game_rotation_seconds":900}}"#;
+    assert_eq!(
+        config.apply(&patch(slower)).unwrap_err(),
+        CadenceError::QuietRefreshOutOfRange {
+            quiet_refresh_seconds: 300,
+            poll_interval_seconds: 400,
+        }
+    );
+    let together = r#"{"display":{"quiet_refresh_seconds":400,"poll_interval_seconds":400,"game_rotation_seconds":900}}"#;
+    assert!(config.apply(&patch(together)).is_ok());
+}
+
+#[test]
+fn a_stored_quiet_refresh_that_does_not_fit_is_the_only_key_to_reset() {
+    let periods = |document: &str| {
+        let (config, complaint) = DeviceConfig::from_json(document.as_bytes());
+        assert!(matches!(complaint, Some(LoadComplaint::InvalidCadence(_))));
+        assert_eq!(config.network.ssid.as_str(), "KEEPME");
+        let display = config.display;
+        assert_eq!(
+            crate::check_cadence(
+                display.poll_interval_seconds,
+                display.game_rotation_seconds,
+                display.quiet_refresh_seconds,
+            ),
+            Ok(())
+        );
+        (
+            display.poll_interval_seconds,
+            display.game_rotation_seconds,
+            display.quiet_refresh_seconds,
+        )
+    };
+    let stored = |display: &str| {
+        std::format!(r#"{{"network":{{"ssid":"KEEPME"}},"display":{{{display}}}}}"#)
+    };
+    assert_eq!(
+        periods(&stored(
+            r#""poll_interval_seconds":20,"quiet_refresh_seconds":9000"#
+        )),
+        (20, 60, 300)
+    );
+    // Stored before the setting existed, by a unit that polls more slowly than
+    // its default: it goes on polling as it did.
+    assert_eq!(
+        periods(&stored(
+            r#""poll_interval_seconds":600,"game_rotation_seconds":1200"#
+        )),
+        (600, 1_200, 600)
+    );
+    // No quiet refresh fits this poll interval.
+    assert_eq!(
+        periods(&stored(
+            r#""poll_interval_seconds":2000,"game_rotation_seconds":4000"#
+        )),
+        (30, 60, 300)
+    );
+    // A bad pair does not cost a quiet refresh that is fine.
+    assert_eq!(
+        periods(&stored(
+            r#""poll_interval_seconds":90,"game_rotation_seconds":60,"quiet_refresh_seconds":120"#
+        )),
+        (30, 60, 120)
     );
 }
 

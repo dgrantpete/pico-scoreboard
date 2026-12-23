@@ -12,7 +12,7 @@
 use axum::body::to_bytes;
 use axum::http::{HeaderMap, StatusCode, header};
 use chrono::{DateTime, NaiveDateTime, Utc};
-use scoreboard_model::poll::{MAX_HEADER_BLOCK, Plan, RESPONSE_BYTES};
+use scoreboard_model::poll::{MAX_HEADER_BLOCK, Pace, Plan, RESPONSE_BYTES};
 use scoreboard_model::slate::{MAX_ROWS, MAX_SLATE};
 use scoreboard_model::snapshot::{InningArrow, SlateState, SlateViewRow};
 use scoreboard_model::{Course, LeagueId, LocalClock, Sport, Store, WireFeed};
@@ -311,7 +311,13 @@ fn on_the_panel(league: &League, body: &[u8], clock: LocalClock) -> (usize, Vec<
     let mut course = Course::new();
     let mut store = Store::new();
     course.set_sources(&[LeagueId::from_slug(league.sport, league.slug)]);
-    let plan = course.begin(0, 60_000);
+    let plan = course.begin(
+        0,
+        Pace {
+            rotation_ms: 60_000,
+            quiet_ms: 300_000,
+        },
+    );
     assert_eq!(plan, Plan::Start);
     WireFeed
         .list(body, &mut course.update_source(0))

@@ -3,8 +3,8 @@
 //! wire encoding. Responses content-negotiate JSON (debugging) vs the packed
 //! binary wire format (firmware) — the layout contract is
 //! `crates/scoreboard-wire/src/hockey.rs`, and its semantics
-//! `firmware-rs/NHL.md` §3. Only the Rust firmware decodes it: the MicroPython
-//! tree is frozen and never gets hockey (NHL.md D7).
+//! `firmware-rs/NHL.md` §3. The MicroPython tree, which no unit runs, never
+//! got hockey (NHL.md D7).
 
 pub(crate) mod adapter;
 pub mod handler;

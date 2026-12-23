@@ -42,6 +42,10 @@ pub(crate) fn game_rotation_seconds() -> u32 {
     60
 }
 
+pub(crate) fn quiet_refresh_seconds() -> u32 {
+    300
+}
+
 pub(crate) fn data_frequency_khz() -> u32 {
     20_000
 }
@@ -160,6 +164,7 @@ impl Default for DisplayConfig {
             brightness: brightness(),
             poll_interval_seconds: poll_interval_seconds(),
             game_rotation_seconds: game_rotation_seconds(),
+            quiet_refresh_seconds: quiet_refresh_seconds(),
             data_frequency_khz: data_frequency_khz(),
             target_refresh_rate: target_refresh_rate(),
             gamma: GammaConfig::default(),

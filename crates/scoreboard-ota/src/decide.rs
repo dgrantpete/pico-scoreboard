@@ -17,7 +17,7 @@
 //!
 //! The consequence worth stating plainly: **the API key the device sends to
 //! `/fw/*` travels in cleartext.** That is why `/fw/*` has a key of its own and
-//! does not share the MicroPython fleet's — see `backend/src/auth.rs`.
+//! does not share the one the MicroPython firmware used for `/app/*` — see `backend/src/auth.rs`.
 
 use crate::attempt::Attempt;
 use crate::is_dev_build;

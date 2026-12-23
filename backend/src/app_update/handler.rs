@@ -13,10 +13,8 @@ use crate::auth::ApiKey;
 use crate::error::AppError;
 
 /// Log the device-identity headers every ota.py request carries (see the
-/// `X-Ota-Proto` contract in firmware/src/ota.py). Nothing routes on these
-/// yet — they make `fly logs` a fleet dashboard today and give a future
-/// backend the keys it needs (mpy ABI, firmware build, partition size) to
-/// serve a mixed fleet without devices updating first.
+/// `X-Ota-Proto` contract in firmware/src/ota.py). Nothing routes on these,
+/// and no unit sends them any more: a line from here is not a scoreboard.
 fn log_device_meta(endpoint: &str, headers: &HeaderMap) {
     let get = |name: &str| {
         headers
