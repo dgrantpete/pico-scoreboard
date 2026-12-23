@@ -266,6 +266,11 @@ impl<State> picoserve::routing::PathRouterService<State> for Dispatch {
                     .call_method_handler(state, (), request, response_writer)
                     .await;
             }
+            if path == "/api/diag/knob" {
+                return post(diag::post_knob)
+                    .call_method_handler(state, (), request, response_writer)
+                    .await;
+            }
             if path == "/api/diag/forget-hardware" {
                 return post(diag::post_forget_hardware)
                     .call_method_handler(state, (), request, response_writer)
@@ -1206,6 +1211,8 @@ mod diag {
     //! literal with a status code, through one function, so a handler's arms
     //! share a type.
 
+    use scoreboard_input::menu::{Knob, Press};
+
     use super::*;
     use crate::diag as harness;
 
@@ -1399,6 +1406,54 @@ mod diag {
                 reply(StatusCode::OK, r#"{"status":"queued"}"#)
             }
         }
+    }
+
+    /// `POST /api/diag/knob`'s body: a turn or a press, and not both, since a
+    /// body says nothing about which came first.
+    #[derive(serde::Deserialize)]
+    struct KnobBody<'a> {
+        clicks: Option<i16>,
+        #[serde(borrow)]
+        press: Option<&'a str>,
+    }
+
+    pub(super) struct KnobInput(Option<Knob>);
+
+    impl<'r, State> picoserve::extract::FromRequest<'r, State> for KnobInput {
+        type Rejection = core::convert::Infallible;
+
+        async fn from_request<R: io::Read>(
+            _state: &'r State,
+            _parts: picoserve::request::RequestParts<'r>,
+            body: picoserve::request::RequestBody<'r, R>,
+        ) -> Result<KnobInput, Self::Rejection> {
+            let input = body.read_all().await.ok().and_then(|bytes| {
+                let (parsed, _) = serde_json_core::from_slice::<KnobBody>(bytes).ok()?;
+                match (parsed.clicks, parsed.press) {
+                    (Some(clicks), None) if clicks != 0 => Some(Knob::Turn(clicks.into())),
+                    (None, Some("short")) => Some(Knob::Press(Press::Short)),
+                    (None, Some("long")) => Some(Knob::Press(Press::Long)),
+                    _ => None,
+                }
+            });
+            Ok(KnobInput(input))
+        }
+    }
+
+    /// `POST /api/diag/knob`: what a knob would have done, by the functions
+    /// its driver calls, on a board that may have none.
+    pub(super) async fn post_knob(body: KnobInput) -> impl IntoResponse {
+        match body.0 {
+            None => {
+                return reply(
+                    StatusCode::BAD_REQUEST,
+                    r#"{"error":"expected_clicks_or_press"}"#,
+                );
+            }
+            Some(Knob::Turn(clicks)) => crate::inputs::knob_turned(clicks),
+            Some(Knob::Press(press)) => crate::inputs::knob_pressed(press),
+        }
+        reply(StatusCode::OK, r#"{"status":"sent"}"#)
     }
 
     /// `POST /api/diag/forget-hardware`: both of the unit's hardware records,

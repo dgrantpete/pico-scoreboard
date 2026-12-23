@@ -458,6 +458,23 @@ def _fw_version() -> str:
     return f'{stamp}-{sha}' + ('-dirty' if dirty else '')
 
 
+# The debug (RTT) buffer in an image that is published. A fielded unit has no
+# probe to read it and keeps its log in RAM of its own (`ringlog.rs`), so it
+# carries defmt-rtt's own default. Bench builds take the larger one from
+# firmware-rs/app/.cargo/config.toml, which this overrides: cargo's [env] table
+# gives way to a variable that is already set.
+PUBLISHED_RTT_BUFFER_BYTES = 1024
+
+
+def published_build_env(version: str) -> dict[str, str]:
+    """What the firmware's build reads from the environment when it is built to
+    be published, and only then."""
+    return {
+        'SCOREBOARD_FW_VERSION': version,
+        'DEFMT_RTT_BUFFER_SIZE': str(PUBLISHED_RTT_BUFFER_BYTES),
+    }
+
+
 def build_firmware_image(version: str) -> tuple[Path, int]:
     """Build the boot-integrated app and extract its raw image.
 
@@ -467,7 +484,7 @@ def build_firmware_image(version: str) -> tuple[Path, int]:
     import os
 
     app_directory = firmware_rs_directory / 'app'
-    env = dict(os.environ, SCOREBOARD_FW_VERSION=version)
+    env = {**os.environ, **published_build_env(version)}
     print(f'Building the boot-integrated firmware as {version}...')
     result = subprocess.run(
         ['cargo', 'build', '--release', '--locked',

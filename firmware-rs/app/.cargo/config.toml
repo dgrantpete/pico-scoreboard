@@ -27,5 +27,7 @@ rustflags = [
 DEFMT_LOG = "info"
 # The SWD capture driver (tools/rtt_capture.py) reads the defmt ring passively
 # and never advances RdOff, so everything logged between two polls has to fit.
-# 4 KB is dev-only RAM and leaves the deployed image (SPEC §9's RAM log).
+# 4 KB is bench-only: `tools/build.py publish-fw` sets 1,024 in the environment,
+# which wins over this table, because a deployed unit logs to RAM of its own
+# (SPEC §9).
 DEFMT_RTT_BUFFER_SIZE = "4096"

@@ -22,9 +22,9 @@ no heap to absorb a mistake.
 | HUB75 BCM framebuffers ×2 + driver statics | 65,609 | **MEASURED** | `crates/hub75`. 2 × 32,768 B bitplane buffers + 64 B timing stream + 8 B DMA pointer words + 1 B construction guard. See the breakdown below. |
 | `Hub75Display` RGB888 frame buffer | 24,576 | **MEASURED** | 128 × 64 × 3 B since BACKLOG 115 (2026-11-08); it was 16,384 B at RGB565. App-owned, not a driver static — the driver never allocates the drawing surface. Costs 24,577 B as linked (`ConstStaticCell` appends a 1 B taken flag). |
 | Fused pack table | — | **MEASURED, inside the core-1 line** | The RGB888 pack's 1 KiB `FusedTables` (BACKLOG 115: one 256-entry `u32` table, the RGB565 pack's three tables' size) lives **inside `Hub75Driver`**, not in a static of its own, so it lands in whichever arena owns the driver. That is the core-1 render-loop arena below, and this row is a pointer rather than a number so it is not counted twice. The 256 B gamma LUT the driver kept beside the RGB565 tables is gone: the table is all the pack reads. |
-| Snapshot handoff — `SnapshotChannel` | 11,336 | **MEASURED** | `crates/scoreboard-model`. Three `ScoreboardSnapshot` slots of 3,776 B + 2 B of index + padding. A menu row that shows a number (the knob's brightness row, KNOB.md section 4, 2026-12-21) added 8 B a slot: the number and whether a knob is adjusting it, one more byte in each of the five visible rows; 11,312 B with 3,768 B slots before that. The basketball rules (NCAAB.md B3, 2026-11-10) added 8 B a slot: the live view's court lines, three rule-book lengths in eighths of an inch; 11,288 B with 3,760 B slots before that. 11,552 B with 3,848 B slots until 2026-11-09, when five fields nothing drew went, 88 B a slot: hockey's goal label and scorer offset (read only by the period-ledger layout deleted with the variants), the shared team abbreviations, the setup view's station SSID, and football's down (it only fed the situation text). The NBA's court screens (NBA.md phases 6.4–6.5, 2026-11-08) added 640 B a slot against §5's 650 B estimate: `BasketballLiveView` 496 B — the 128-make ring is 385 B of it, the caption 42 — and `BasketballFinalView` 182 B; 9,632 B with 3,208 B slots before that. 9,680 B with 3,224 B slots until earlier the same day, when the soccer view's spelled-out period line (16 B, read only by the deleted soccer-B layout) went with the layout variants. Hockey (NHL.md phases 6.4–6.5, 2026-10-14) added 400 B a slot against §5's 350 B estimate: `HockeyLiveView` 208 B, `HockeyFinalView` 170 B, and 12 B of pregame — the W-L-OTL record's third column and an info line widened from 48 to 56 B for the playoffs' round-and-series line. 2,824 B before that, and 2,848 B until 2026-10-01 (the text toast was deleted, the soccer event label widened). Three, not two — see the correction below. |
-| `Store` (core-0 authoritative state) | 3,856 | **MEASURED** | `scoreboard-app`'s `STORE` (`arm-none-eabi-nm -S`, 2026-12-21, +8 B for the menu's number rows; 3,848 B on 2026-11-10, +8 B for the basketball court lines; 3,840 B on 2026-11-09; 3,928 B with the 2026-11-08 snapshot, 3,304 B before the NBA court screens). One more snapshot plus the startup flag, the soccer stale-clock guard and the goal lamp's 40 B of per-side high-water marks (NHL.md §3.7), plus `StaticCell`'s 1 B taken flag and padding. 2,864 B before hockey. A `static` rather than a task local because it is *lent* to `net::bringup` for the boot screen and then moves to the poller — see the state-sharing note below. |
-| Poller task arena | 17,504 | **MEASURED** | `scoreboard-app`, tasks #11 and #18 (`poller::run`'s pool, `arm-none-eabi-nm -S`). The hardware description (SPEC §4.1, 2026-12-21) cost 480 B: the loop owns `hardware::Sync` in station mode — what the unit is bound to and what was set aside, a description set through the unit's own API, the unit's unspent parts until its one start, and the clocks for asking and proving — and asking the backend is one more request future, with a fourth arm on the sleep's select; 17,024 B measured before it. The knob's behaviour (KNOB.md section 4, 2026-12-20 and 21) cost 128 B: the turn machine and when its turn began (so that a turn can hold a poll back for only so long), the lists' own clock, the game on the panel (so a turn counts from it), since when a pinned game has been absent and the slate's mark that it is holding one, the knob's last position, the menu session's brightness row and whether the knob is adjusting it, and a select around each request so that it listens while it waits; the requests themselves are borrowed pinned and stored once, as before. 16,872 B before that, and the measured total below predates it. A tenth source (NCAA men's basketball, NCAAB.md B8) cost 208 B, the ninth's amount; 16,664 B before it. It grew 432 B on 2026-11-10 when `LEAGUE_KEY` went from 32 to 40 bytes for "basketball/mens-college-basketball" (NCAAB.md B6): the crest directory's 32 keys, the slate's league descriptors and the source list, 8 B each; 16,232 B before that. The `Slate` (4,816 B with ten league descriptors and the mark of a held game, 4,814 B before that mark; 4,736 B with nine of the longer keys, 4,664 B — 160 entries × (source, state, 20-byte game id), the rotation order and 9 league descriptors, sized for a college-football Saturday alongside a full MLB slate; 4,668 B until the session league filter left it on 2026-11-08, when the menu started editing the configuration instead), the 4,096 B receive buffer, nine per-source ETags, the crest directory's 32 keys and LRU, the warm index's 16 game records, and the futures of a whole tick: a detail fetch with two crest fetches nested inside it, each carrying its own 256 B URL. It grew 208 B for a ninth source on 2026-10-15 — a league descriptor, an ETag slot, a wider filter mask and the start-up source list — so that with the NHL on, every registered league still fits at once (NHL.md D5–D6); 16,024 B before that. It gave 8 B back on 2026-11-08, when the session filter left the `Slate` and the menu controller stopped carrying a source count (its rows are the registry now); 16,232 B before that. It grew 2,184 B for the 32-slot pool — 1,536 B of it is the directory's key array, which is 32 × `Option<CrestKey>` at 41 bytes plus a `usize` length. |
+| Snapshot handoff — `SnapshotChannel` | 12,176 | **MEASURED** | `crates/scoreboard-model`. Three `ScoreboardSnapshot` slots of 4,056 B + 2 B of index + padding. The list of games (2026-12-22) added 280 B a slot, `SlateView`: six visible rows of 42 B with their text already written, the frame and the scrollbar; 11,336 B with 3,776 B slots before that. A menu row that shows a number (the knob's brightness row, KNOB.md section 4, 2026-12-21) added 8 B a slot: the number and whether a knob is adjusting it, one more byte in each of the five visible rows; 11,312 B with 3,768 B slots before that. The basketball rules (NCAAB.md B3, 2026-11-10) added 8 B a slot: the live view's court lines, three rule-book lengths in eighths of an inch; 11,288 B with 3,760 B slots before that. 11,552 B with 3,848 B slots until 2026-11-09, when five fields nothing drew went, 88 B a slot: hockey's goal label and scorer offset (read only by the period-ledger layout deleted with the variants), the shared team abbreviations, the setup view's station SSID, and football's down (it only fed the situation text). The NBA's court screens (NBA.md phases 6.4–6.5, 2026-11-08) added 640 B a slot against §5's 650 B estimate: `BasketballLiveView` 496 B — the 128-make ring is 385 B of it, the caption 42 — and `BasketballFinalView` 182 B; 9,632 B with 3,208 B slots before that. 9,680 B with 3,224 B slots until earlier the same day, when the soccer view's spelled-out period line (16 B, read only by the deleted soccer-B layout) went with the layout variants. Hockey (NHL.md phases 6.4–6.5, 2026-10-14) added 400 B a slot against §5's 350 B estimate: `HockeyLiveView` 208 B, `HockeyFinalView` 170 B, and 12 B of pregame — the W-L-OTL record's third column and an info line widened from 48 to 56 B for the playoffs' round-and-series line. 2,824 B before that, and 2,848 B until 2026-10-01 (the text toast was deleted, the soccer event label widened). Three, not two — see the correction below. |
+| `Store` (core-0 authoritative state) | 4,136 | **MEASURED** | `scoreboard-app`'s `STORE` (`arm-none-eabi-nm -S`, 2026-12-22, +280 B for the list of games; 3,856 B on 2026-12-21, +8 B for the menu's number rows; 3,848 B on 2026-11-10, +8 B for the basketball court lines; 3,840 B on 2026-11-09; 3,928 B with the 2026-11-08 snapshot, 3,304 B before the NBA court screens). One more snapshot plus the startup flag, the soccer stale-clock guard and the goal lamp's 40 B of per-side high-water marks (NHL.md §3.7), plus `StaticCell`'s 1 B taken flag and padding. 2,864 B before hockey. A `static` rather than a task local because it is *lent* to `net::bringup` for the boot screen and then moves to the poller — see the state-sharing note below. |
+| Poller task arena | 18,688 | **MEASURED** | `scoreboard-app`, tasks #11 and #18 (`poller::run`'s pool, `arm-none-eabi-nm -S`). The list of games (2026-12-22) cost 1,184 B in four steps: the `Slate` went from 4,816 to 6,348 B, 864 B net of the warm index that went (64 rows of 44 B; ids of 10 bytes and not 20 pay for almost half); what the list is doing, 32 B; when each league and the card were last asked for, 128 B; and the loop that shows it, 160 B, which is a timer beside every request and one more kind of wait. 17,504 B before it, and the sizes below are of that time. The hardware description (SPEC §4.1, 2026-12-21) cost 480 B: the loop owns `hardware::Sync` in station mode — what the unit is bound to and what was set aside, a description set through the unit's own API, the unit's unspent parts until its one start, and the clocks for asking and proving — and asking the backend is one more request future, with a fourth arm on the sleep's select; 17,024 B measured before it. The knob's behaviour (KNOB.md section 4, 2026-12-20 and 21) cost 128 B: the turn machine and when its turn began (so that a turn can hold a poll back for only so long), the lists' own clock, the game on the panel (so a turn counts from it), since when a pinned game has been absent and the slate's mark that it is holding one, the knob's last position, the menu session's brightness row and whether the knob is adjusting it, and a select around each request so that it listens while it waits; the requests themselves are borrowed pinned and stored once, as before. 16,872 B before that, and the measured total below predates it. A tenth source (NCAA men's basketball, NCAAB.md B8) cost 208 B, the ninth's amount; 16,664 B before it. It grew 432 B on 2026-11-10 when `LEAGUE_KEY` went from 32 to 40 bytes for "basketball/mens-college-basketball" (NCAAB.md B6): the crest directory's 32 keys, the slate's league descriptors and the source list, 8 B each; 16,232 B before that. The `Slate` (4,816 B with ten league descriptors and the mark of a held game, 4,814 B before that mark; 4,736 B with nine of the longer keys, 4,664 B — 160 entries × (source, state, 20-byte game id), the rotation order and 9 league descriptors, sized for a college-football Saturday alongside a full MLB slate; 4,668 B until the session league filter left it on 2026-11-08, when the menu started editing the configuration instead), the 4,096 B receive buffer, nine per-source ETags, the crest directory's 32 keys and LRU, the warm index's 16 game records, and the futures of a whole tick: a detail fetch with two crest fetches nested inside it, each carrying its own 256 B URL. It grew 208 B for a ninth source on 2026-10-15 — a league descriptor, an ETag slot, a wider filter mask and the start-up source list — so that with the NHL on, every registered league still fits at once (NHL.md D5–D6); 16,024 B before that. It gave 8 B back on 2026-11-08, when the session filter left the `Slate` and the menu controller stopped carrying a source count (its rows are the registry now); 16,232 B before that. It grew 2,184 B for the 32-slot pool — 1,536 B of it is the directory's key array, which is 32 × `Option<CrestKey>` at 41 bytes plus a `usize` length. |
 | Crest pool (core 1) + its channel | 39,201 | **MEASURED** | `CRESTS` 36,865 B — thirty-two 24×24 RGB565 slots, owned by core 1 — plus `logos::UPDATES` 2,336 B, the two-deep channel core 0 ships new crest pixels over. The channel does not scale with the pool: it carries one slot's pixels at a time and two of them is still enough. See the two notes below — one on why the pool is split across the cores (the alternative costs more *and* tears), one on why thirty-two is the number. |
 | Poller TCP socket | 2,050 | **MEASURED** | `api_client::TCP_STATE`: one connection, 1,536 B receive + 512 B send. One, because a request is never concurrent with another — the client takes `&mut self`. |
 | cyw43 driver state | 17,928 | **MEASURED** | `CYW43_STATE` 12,696 B (the driver's ioctl state and its 4 + 4 packet channel) plus the runner task's 5,232 B arena. Came in 9 % over SPEC §11's 16 KB guess. |
@@ -40,13 +40,32 @@ no heap to absorb a mistake.
 | Crash breadcrumb — served copy | 228 | **MEASURED** | `supervise::PREVIOUS`, the decoded copy `/api/logs/previous` serves so that opening the logs page does not park core 1 to read flash. **The 240 B RAM cell is no longer in this budget**: since drill day it lives at `scoreboard_layout::BREADCRUMB_BASE`, in the top 256 B that no profile's linker map contains — reserved, not allocated. See the caveat at the end of this file. |
 | Storage map | ~32 | **MEASURED** | `sequential-storage`'s `MapStorage` over an `Uncached` cache: a flash range, a `PhantomData`, and embassy-rp's `Flash` (which is itself a `PhantomData` plus an optional DMA channel). Under the 512 B reporting floor. The 3 KB scratch every operation needs is a stack local. |
 | Core-0 task arenas (remaining) | 1,264 | **MEASURED** | 560 B of it is `hardware::offline`, new 2026-12-21: the task that owns the unit's `hardware::Sync` in setup mode, where there is no poller to. It holds the same state the poller's arena holds in station mode, and only one of the two tasks ever runs. The rest, as before: The last estimate in this table is gone, and it was never spent: there is no OTA *task*. An update is a phase of the poll loop and lives in the poller's arena. What remains is `supervise::liveness` 104 B, `net::watch_link` 72 B, `supervise::reboot_on_request` 64 B and, since 2026-11-06, `led::run` 464 B — the onboard LED's whole RAM cost: the cyw43 `Control` handle it owns for life (which `net::bringup` used to drop) and the `gpio_set` future's IOCTL buffers. It was 240 B before the LED. |
-| Core-0 stack | — | **MEASURED (not a fixed line)** | With flip-link the stack is the whole remainder below the statics: **186,304 B** today (`_stack_start = 0x2002_d7c0`), growing *down*, guarded by MSPLIM at the bottom of RAM. It is not a number to budget; it is what the rest of the table does not spend, which is why it shrinks every time a static grows — it read 266,536 B before drill day added 50 KB of HTTP connections. The last published high-water is **25,816 B**, taken against the 266,536 B stack (9.7 % then, 13.9 % of what is left now) over a run that included a config save, whose 3 KB buffer is a stack local. **Not re-taken since drill day**; the depth should not have moved, but the denominator did. |
+| Core-0 stack | — | **MEASURED (not a fixed line)** | With flip-link the stack is the whole remainder below the statics: **209,248 B** in the published image of 2026-12-22 (`_stack_start = 0x2003_3160`), growing *down*, guarded by MSPLIM at the bottom of RAM. It is not a number to budget; it is what the rest of the table does not spend, which is why it shrinks every time a static grows — it read 266,536 B before drill day added 50 KB of HTTP connections. The last published high-water is **25,816 B**, taken against the 266,536 B stack (9.7 % then, 13.9 % of what is left now) over a run that included a config save, whose 3 KB buffer is a stack local. **Not re-taken since drill day**; the depth should not have moved, but the denominator did. |
 | Core-1 stack | 8,192 | **MEASURED** | Sized 8 KB by `scoreboard-app`; **high-water 3,348 B (41 %)** over a run of real backend data — up from 2,480 B under the demo, because the demo never drove the pregame screen. The setup screen, which is the only QR encoder caller and therefore the deepest frame, is still not among them. Guarded by MSPLIM at its bottom. See the core-1 notes below. |
 | Ring log | 28,812 | **MEASURED** | `crates/scoreboard-log`, task #10. 200 slots × 144 B — a `u32` sequence, a `u32` timestamp, a level byte and a 128-byte bounded message, padded. SPEC §11's ~8 KB guess assumed a shorter message; 128 B was chosen against the measured distribution of the 87 log call sites in `firmware/src` (median 43 B, max 116 B), where 64 B would have truncated real lines. It is `.bss`, not `.data` — see the note below. |
 | Misc statics | ~2,900 | **MEASURED** | embassy-rp's GPIO/DMA/PIO wakers, the time driver, the critical-section lock, the clock cache, the PAC singleton flags, task #10's small publishers (`net::hosts`, `net::status`, the config cell, the stack-watermark atomics), the live display settings, and `hub75::packing::pack_rgb888`'s 438 B, which is code that lives in `.data` because the pack loop runs from RAM rather than XIP (task #20's RGB565 loop was 562 B until BACKLOG 115 replaced it). |
-| **Measured total** | **315,508** | | **308.1 KiB** — read out of a real ELF, not summed from this table; see the breakdown below |
+| **Measured total** | **314,736** | | **307.4 KiB** — a published image; a bench build is 3,072 B more, all of it the debug buffer. Read out of a real ELF, not summed from this table; see the breakdown below |
 
-**Headroom: 40.7 %** (216,972 B free of 532,480 B), measured 2026-12-21 from a
+**Headroom: 40.9 %** (217,744 B free of 532,480 B) in a published image,
+measured 2026-12-22 on the `slate-release` branch with the list of games and
+the request savings wired in, `--locked` and boot-integrated. Against the
+524,032 B the linker declares it is 39.9 %.
+
+| | `.data` | `.bss` | `.uninit` | Total | Under the ceiling |
+|---|---:|---:|---:|---:|---:|
+| Before the list (c9a227f, bench) | 14,256 | 297,156 | 4,096 | 315,508 | 3,980 |
+| The list, nothing calling it (277554e, bench) | 15,076 | 298,468 | 4,096 | 317,640 | 1,848 |
+| Wired into the loop, bench | 15,076 | 298,636 | 4,096 | 317,808 | 1,680 |
+| **Wired into the loop, published** | 15,076 | 298,636 | 1,024 | **314,736** | **4,752** |
+
+"Bench" is a plain `cargo build` of the boot-integrated profile. "Published"
+is the same build with what `tools/build.py publish-fw` sets: a version, and
+`DEFMT_RTT_BUFFER_SIZE=1024`. Until this branch every published image carried
+the bench's 4,096 B buffer, though this file said it did not. The `diag` build
+is 49,232 B over the bench one, its two staged frames, and is past the ceiling
+as it always has been.
+
+Before the list, it was 40.7 % (216,972 B free), measured 2026-12-21 from a
 fresh `--locked` boot-integrated build with the hardware description in:
 `.data` 14,256 + `.bss` 297,156 + `.uninit` 4,096. Against the 524,032 B the
 linker actually declares — see the caveat below — it is 39.8 %. Statics are
@@ -424,6 +443,25 @@ as first measured on 2026-12-21 at 1,291,288 B:
 image is **82.1 % of the 1.5 MiB active partition; 274 KB of headroom
 remain**, down from 363 KB. The `diag` build is 1,329,400 B, 84.5 %.
 
+### What the list of games cost in flash (2026-12-22)
+
+| Raw image, boot-integrated | Bytes | Δ |
+|---|---:|---:|
+| c9a227f, before it (bench) | 1,294,552 | |
+| 277554e: rows, the screen, what the list does, the savings (bench) | 1,321,788 | +27,236 |
+| Wired into the loop (bench) | 1,337,644 | +15,856 |
+| The same, published | 1,339,452 | +1,808 |
+
+The wiring's 15.9 KB is mostly code that was there to be linked and that
+nothing had called: until the loop showed the list, the linker dropped it. By
+symbol, `Board::publish` with `Course::show_list` in it is 2,284 B, and
+`browse::publish`, which writes the six rows, 1,856 B. The screen's own share,
+22,752 B measured when it landed, **has not been taken apart by symbol**.
+The published build's 1,808 B over the bench one were not looked into either.
+
+The published image is **85.2 % of the 1.5 MiB active partition; 228 KB of
+headroom remain**, down from 272 KB. The `diag` build is 1,380,092 B, 87.7 %.
+
 ### Correction to SPEC §4 — the handoff needs three buffers, not two
 
 SPEC §4 specifies `static SNAPSHOTS: [ScoreboardSnapshot; 2]`: core 0 fills the
@@ -477,35 +515,31 @@ The idle warmer (`poller::warm_crests`) is what reaches the property without
 waiting for the rotation to walk the whole slate, and it is deliberately unable
 to make this worse: it fills **free slots only** and never evicts, so on the
 college-football row above it fills the pool once and then goes silent instead
-of two fetchers taking turns evicting each other's work. Its own memory — 16
-game records, sized to the most games a 32-slot pool can hold — is inside the
-poller arena line.
+of two fetchers taking turns evicting each other's work. Its own memory is a
+record of eight crests that keep failing, inside the poller arena line.
 
-**The steady state is zero traffic, not just zero logo traffic**, and that took
-a second thing to remember. A crest is keyed by `{league key}/{abbreviation}`,
-and the games list carries a state and an id only, so the warmer cannot know
-which crest a game needs without fetching that game's detail. Left there it
-would pay for one such probe per idle window forever. So the abbreviations are
-remembered per game (`scoreboard_model::prefetch::WarmIndex`), and the poll
-loop's own commits fill that index for free — a game the rotation has shown is
-never probed at all. The convergence cost is therefore **one extra detail fetch
-per game that the board has not yet displayed, once**, and after convergence an
-idle scoreboard makes no crest requests and no probe requests:
+**The steady state is zero traffic, not just zero logo traffic.** A crest is
+keyed by `{league key}/{abbreviation}`, and a version-3 games list names both
+teams of every game in its row, so the warmer knows what a game needs from a
+list the board has already fetched. Against a version-2 list, which carries a
+state and an id only, it has nothing to go by and warms nothing: each crest is
+fetched when the board first reaches its game. (Until 2026-12-22 it fetched a
+game's whole detail to learn its two teams, once per game, and kept an index of
+sixteen of them.)
 
 | | Requests per idle window |
 |---|---|
-| Cold slate, games the board has not shown | ≤ 6 (a probe, then crests, per game) |
-| Converged | 0 |
+| Cold slate, rows in the list | ≤ 6, all of them crests |
+| Converged, or no rows in the list | 0 |
 | Pool full (slate larger than 32 crests) | 0 |
 
-Six is a *convergence* number, not a latency one — the warmer checks the command
-channel between every fetch, so a press waits for one 1.1 KB logo whatever the
-budget is. At six a 15-game MLB slate (15 probes, 30 crests) is warm four to six
-minutes from boot, inside the first sitting; at two it was slower than the
-rotation warms the pool by simply visiting games, which made the warmer nearly
-pointless on a board being watched. The warmer also stops at the window's
-deadline, so it cannot push the next poll late however short
-`poll_interval_seconds` is set.
+Six is a *convergence* number, not a latency one — the warmer asks the board
+between every fetch, so a press waits for one 1.1 KB logo whatever the budget
+is. At six a 15-game MLB slate (30 crests) is warm in two to three minutes
+from boot, inside the first sitting. The warmer also stops when the next tick
+is due, so it cannot push the next poll late however short
+`poll_interval_seconds` is set, nor the idle list by more than the crest that
+is out.
 
 The 40 % floor is what bounds this. When the pool grew, thirty-two slots left
 44.8 % headroom and sixty-four would have cost another 36,864 B and landed at
@@ -869,7 +903,7 @@ what follows replaces it.
 | `scoreboard_app::CRESTS` | 36,865 | the 32-slot crest pool, owned outright by core 1 |
 | `ringlog::RING` | 28,812 | the deployed log: 200 × 144 B slots. `.bss`, deliberately — see below |
 | `scoreboard_app::FRAME` | 24,577 | app — RGB888 drawing surface (24,576 + 1 B `ConstStaticCell` flag); 16,385 B at RGB565, before BACKLOG 115 |
-| `poller::run::POOL` | 16,096 | the poll loop's arena: `Slate`, the 4,096 B receive buffer, the crest directory, the warm index, and a whole tick's futures |
+| `poller::run::POOL` | 16,096 | the poll loop's arena: `Slate`, the 4,096 B receive buffer, the crest directory, the warm index (since gone), and a whole tick's futures. 18,688 B on 2026-12-22 |
 | `net::CYW43_STATE` | 12,696 | cyw43's ioctl state and its 4-deep packet channel in each direction |
 | `http::scratch::SLOTS` | 12,292 | four 3,072 B response buffers and their claim flags, pooled rather than held in handler futures |
 | `scoreboard_app::CHANNEL` | 8,552 | the three-slot snapshot handoff. **In `.data`, not `.bss`** — see below |
@@ -1310,14 +1344,15 @@ commentary. `JSON_CACHE_CAPACITY` is 64.
   non-striped 4 KiB banks) is likewise not in the linker's map, so neither
   can be spent without a deliberate placement. The headroom target is stated
   against 520 KiB per the spec; the linked figure is what is actually
-  reachable today, and **neither clears 40 % any more** — 36.6 % and 35.6 %
-  respectively. That sentence used to end "and both clear 40 %".
-- **defmt/RTT is dev-only.** 4,150 B in the app (a 4 KB ring, raised from the
-  default because two cores log into it, plus the control block) and 1,078 B in
-  `hub75-diag`. Both leave the release image; the deployed build spends its
-  logging RAM on the ring buffer in the "Ring log + misc statics" line instead.
-  Worth restating now that headroom is tight: the deployed figure is ~4 KB below
-  the measured one, and that is the whole of the slack this caveat buys.
+  reachable today: 40.9 % and 39.9 % for a published image, so the first
+  clears 40 % and the second just does not.
+- **defmt/RTT is in every image, at two sizes.** The app links it
+  unconditionally, so a published image carries it too, with nobody to read
+  it: 1,078 B there (a 1 KB ring plus the control block), set by
+  `tools/build.py`, and 4,150 B in a bench build, whose ring is 4 KB because
+  two cores log into it and a capture tool polls it. This paragraph said until
+  2026-12-22 that it left the release image. It did not, and the 4 KB went
+  out in every one. `hub75-diag` has 1,078 B.
 - **The measurements above come from the artifact in the tree, not from CI.**
   Both ELFs were built by hand on the days they are dated. The symbol tables
   reconcile to their section totals, which is the check that they are not stray

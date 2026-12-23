@@ -19,8 +19,8 @@
 //!
 //! | `"encoder"` | description | state machine | program | what it sends |
 //! |---|---|---|---|---|
-//! | knob, the two channels | `a`, `b` | PIO1 SM0 | encoder | its position, in clicks: a turn walks the day's games and pins the board |
-//! | knob, push switch | `push` | PIO1 SM1 | button | `KnobPress(_)`: short pins or releases, long the menu |
+//! | knob, the two channels | `a`, `b` | PIO1 SM0 | encoder | its position, in clicks: a turn opens the list of games and moves its frame |
+//! | knob, push switch | `push` | PIO1 SM1 | button | `KnobPress(_)`: short pins or releases, or goes to the framed game; long the menu |
 //!
 //! What each gesture does, with the menu closed and with it open, is
 //! `scoreboard_input::menu`'s table.
@@ -104,6 +104,8 @@
 //! has no controls at all is a different case, and this task is never started
 //! on one.
 
+use core::cell::Cell;
+
 use embassy_rp::gpio::Pull;
 use embassy_rp::peripherals::PIO1;
 use embassy_rp::pio::{
@@ -111,6 +113,8 @@ use embassy_rp::pio::{
     ShiftDirection, StateMachine,
 };
 use embassy_rp::{Peri, bind_interrupts};
+use embassy_sync::blocking_mutex::Mutex;
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_time::{Duration, Instant, Ticker};
 use fixed::traits::ToFixed;
 use scoreboard_hardware::Controls;
@@ -332,7 +336,6 @@ async fn knob(
         system_clock_hz,
     );
     let mut clicks = Clicks::new(KNOB_REVERSE);
-    let mut position = Position::new();
 
     crate::debug!(
         "input: knob up on PIO1 — A=GPIO{} B=GPIO{} switch=GPIO{}, {} ms debounce",
@@ -350,23 +353,16 @@ async fn knob(
         let count = encoder::count(sm0.get_rxf_entry(encoder::STATUS_REGISTER));
         let turned = clicks.turn(count);
         if turned != 0 {
-            // An event on screen takes the turn as it takes a press: the
-            // clicks that dismissed the clip are spent, and are not also a
-            // walk through the games behind it.
-            if crate::event::capture_press() {
-                crate::debug!("input: the knob dismissed the event");
-            } else {
-                crate::debug!(
-                    "input: knob {}{} clicks, count {}",
-                    if turned > 0 { "+" } else { "" },
-                    turned,
-                    count
-                );
-                poller::knob_at(position.turn(turned));
-            }
+            crate::debug!(
+                "input: knob {}{} clicks, count {}",
+                if turned > 0 { "+" } else { "" },
+                turned,
+                count
+            );
+            knob_turned(turned);
         }
 
-        switch.drain(&mut sm1, now, send_knob_press);
+        switch.drain(&mut sm1, now, knob_pressed);
     }
 }
 
@@ -457,8 +453,32 @@ impl ButtonState {
     }
 }
 
+/// Where the knob is, for [`poller::knob_at`]. One for the unit and not the
+/// driver's own, because the bench route turns the same knob
+/// (`POST /api/diag/knob`), and two counts of one position would each undo the
+/// other's.
+static KNOB: Mutex<CriticalSectionRawMutex, Cell<Position>> =
+    Mutex::new(Cell::new(Position::new()));
+
+/// Forward a turn of the knob, positive clockwise.
+pub fn knob_turned(clicks: i32) {
+    // An event on screen takes the turn as it takes a press: the clicks that
+    // dismissed the clip are spent, and are not also a walk through the games
+    // behind it.
+    if crate::event::capture_press() {
+        crate::debug!("input: the knob dismissed the event");
+        return;
+    }
+    poller::knob_at(KNOB.lock(|knob| {
+        let mut position = knob.get();
+        let reported = position.turn(clicks);
+        knob.set(position);
+        reported
+    }));
+}
+
 /// Forward the knob's push switch.
-fn send_knob_press(press: Press) {
+pub fn knob_pressed(press: Press) {
     // The same rule as a button's press, below.
     if crate::event::capture_press() {
         crate::debug!("input: the knob dismissed the event");

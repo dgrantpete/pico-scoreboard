@@ -46,12 +46,14 @@
 use embassy_time::Instant;
 use scoreboard_model::{Mode, ScoreboardSnapshot};
 
-/// What a frame drew, for attribution. [`Mode`], plus the one thing that is not
-/// a mode: the league menu preempts the mode dispatch entirely, so a menu frame
-/// is nothing like the frame the mode underneath would have produced.
+/// What a frame drew, for attribution. [`Mode`], plus the two things that are
+/// not modes: the league menu and the list of games preempt the mode dispatch
+/// entirely, so a frame of either is nothing like the frame the mode underneath
+/// would have produced.
 #[derive(Clone, Copy, PartialEq, Eq, defmt::Format)]
 pub enum Screen {
     Menu,
+    List,
     Mode(ModeName),
 }
 
@@ -59,6 +61,9 @@ impl Screen {
     pub fn of(snapshot: &ScoreboardSnapshot) -> Screen {
         if snapshot.menu.active {
             return Screen::Menu;
+        }
+        if snapshot.slate.active {
+            return Screen::List;
         }
         Screen::Mode(ModeName(snapshot.mode))
     }

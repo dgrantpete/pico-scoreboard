@@ -24,6 +24,7 @@
 //! | `GET /api/diag/frame` | — | The last drawn frame, 24,576 B |
 //! | `GET /api/diag/lanes` | — | `{"r1":n,…,"b2":n,"bytes":N}` |
 //! | `POST /api/diag/led` | `{"toggles":N,"interval_ms":M}` | The LED task fires N on/off IOCTL pairs at that spacing |
+//! | `POST /api/diag/knob` | `{"clicks":N}`, clockwise positive, or `{"press":"short"}` or `"long"` | What a knob's driver does with that, so that the list of games and the menu can be driven on a board without one ([`crate::inputs::knob_turned`], [`crate::inputs::knob_pressed`]) |
 //! | `POST /api/diag/forget-hardware` | — | The unit's stored hardware description is removed from flash. It goes on running as it is, and its next boot is the first boot of a unit nobody has described ([`crate::hardware::forget`]) |
 //!
 //! The frame is staged in chunks because the HTTP request buffer is 4 KB;

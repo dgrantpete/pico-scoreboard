@@ -58,11 +58,27 @@
 //! is still one owner and still no lock; the split is the borrow checker's
 //! proof that the two halves do not overlap.
 //!
-//! **Nothing is cancelled.** A request whose answer stopped mattering — the
-//! knob moved the board off the game being fetched — is let finish and its
-//! answer dropped ([`Course::answered`]). That costs at most the one request,
-//! and in exchange no response is ever abandoned half read and no list
-//! refresh half applied.
+//! **Almost nothing is cancelled.** A request whose answer stopped mattering —
+//! a turn took back the choice of the game being fetched — is let finish and
+//! its answer dropped ([`Course::answered`]). That costs at most the one
+//! request, and in exchange no response is abandoned half read. The one
+//! exception is the next section's.
+//!
+//! # The list of games
+//!
+//! What the on-screen list does is the course's, and this loop's part is five
+//! calls, named in [`Course`]'s docs. Two of them shape the code here. The
+//! list changes by itself, with nobody touching anything, so a wait of either
+//! kind, for the next tick or for an answer, also ends at the list's own
+//! deadline ([`Board::list_timeout`]). And [`Board::publish`] puts the list in
+//! the store before every publish, so that no path to the panel can leave it
+//! behind.
+//!
+//! Opening the list by hand asks for its scores ([`Poller::refresh_open_list`]).
+//! That pass is made between two ticks, in the second or so the knob is left
+//! at rest, and the game chosen at the end of it must not wait for it: so a
+//! list request that is still out then **is** dropped, connection and all, as
+//! one that times out is ([`Board::hear_in_pass`]).
 //!
 //! Two things a command can ask for cannot be done under a request, so they
 //! wait for the tick in flight to end. Installing a changed league list is
@@ -144,7 +160,7 @@
 use core::future::Future;
 use core::pin::{Pin, pin};
 
-use embassy_futures::select::{Either3, Either4, select3, select4};
+use embassy_futures::select::{Either4, select4};
 use embassy_net::Stack;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
@@ -156,8 +172,8 @@ use scoreboard_input::menu::{
     Action, Button as MenuButton, Changes, Knob, MenuController, Position, Settings,
 };
 use scoreboard_model::poll::{
-    self, Answer, Course, Due, FailureTracker, Health, Lists, PollError, SkipKind, SkipVerdict,
-    Target, Tick, Turned, Verdict, Wake,
+    self, Answer, Course, Due, FailureTracker, Health, Lists, Plan, PollError, SkipKind,
+    SkipVerdict, Target, Tick, Verdict, Wake,
 };
 use scoreboard_model::prefetch::Warmer;
 use scoreboard_model::slate::{LISTED_ID, MAX_SOURCES, Settled};
@@ -365,6 +381,9 @@ struct Poller {
     /// tick syncs before it commits anything — `main.py` ran the sync in the
     /// boot sequence, ahead of the poller, for the same reason.
     next_time_sync: Instant,
+    /// The UTC offset the last tick had. A card that says when its game
+    /// starts was written with it.
+    utc_offset_s: Option<i32>,
     /// When the next update check is due. A local for the same reason
     /// everything else here is one: the check borrows this task's client,
     /// buffer, store and publisher, so its schedule belongs to the task that
@@ -430,6 +449,7 @@ pub async fn run(
         failures: FailureTracker::new(),
         etags: [const { None }; MAX_SOURCES],
         next_time_sync: Instant::now(),
+        utc_offset_s: None,
         ota: crate::ota::Schedule::new(),
         hardware,
         buffer: [0; poll::RESPONSE_BYTES],
@@ -470,6 +490,7 @@ pub async fn run(
             // is waiting, and the window is as idle as after a poll.
             Ok(Tick::Idle) => poller.warm_crests(&cadence, deadline).await,
             Ok(Tick::Polled) => {
+                poller.board.course.poll_worked();
                 if let Some(streak) = poller.failures.record_success() {
                     // ERROR level, as `poller.py:362-365` had it: a recovery is
                     // the line you go looking for after the fact, so it has to
@@ -484,6 +505,7 @@ pub async fn run(
                 poller.warm_crests(&cadence, deadline).await;
             }
             Err(error) => {
+                poller.board.course.doubt();
                 let failure = poller.failures.record_failure(now, &error);
                 crate::error!(
                     "poll: poll failed ({}/{}): {}",
@@ -510,17 +532,19 @@ pub async fn run(
             }
         }
 
-        // The sleep, broken off for the hardware description whenever it
-        // wants looking at and taken up again where it was: asking about the
-        // unit's wiring is not a tick, and does not bring the next one
-        // forward.
-        while poller
-            .board
-            .sleep_until(deadline, &mut poller.hardware)
-            .await
-            == Slept::Hardware
-        {
-            poller.attend_hardware(&cadence).await;
+        // The sleep, broken off for the hardware description or for the
+        // scores of a list just opened, and taken up again where it was:
+        // neither is a tick, and neither brings the next one forward.
+        loop {
+            match poller
+                .board
+                .sleep_until(deadline, &mut poller.hardware)
+                .await
+            {
+                Slept::Tick => break,
+                Slept::Hardware => poller.attend_hardware(&cadence).await,
+                Slept::Lists { began_ms } => poller.refresh_open_list(&cadence, began_ms).await,
+            }
         }
     }
 }
@@ -534,6 +558,9 @@ enum Slept {
     /// The hardware description wants looking at
     /// ([`Poller::attend_hardware`]), and the sleep is not over.
     Hardware,
+    /// The list was opened by hand and the course has begun a pass over the
+    /// lists for it ([`Poller::refresh_open_list`]). The sleep is not over.
+    Lists { began_ms: Millis },
 }
 
 /// Say what is being polled — at start, and again whenever the configuration
@@ -647,6 +674,10 @@ impl Poller {
             ota,
         )
         .await;
+        // The check publishes past the board, so this is where the course
+        // learns what became of the panel: a list that was up has been taken
+        // down by a progress bar, or has outlived its time unattended.
+        self.board.publish();
     }
 
     /// Install the configured leagues if a command said they changed, and
@@ -683,33 +714,65 @@ impl Poller {
         // shows no start time, and the first tick is the one most likely to
         // build one.
         if Instant::now() >= self.next_time_sync {
-            let delay = self
-                .board
-                .hear(pin!(timesync::sync(
-                    &mut self.client,
-                    &mut self.buffer,
-                    &cadence.base_url
-                )))
-                .await;
-            self.next_time_sync = Instant::now() + delay;
+            self.sync_clock(cadence).await;
         }
         // After the sync, so the first tick after boot already knows the date.
-        crate::event::refresh(timesync::local_clock());
+        let clock = timesync::local_clock();
+        crate::event::refresh(clock);
+
+        // After the last request that is not the tick's own, and before the
+        // course decides what this tick can leave out. A request nothing has
+        // answered since, whichever it was, has to be followed by one that
+        // can be: the watchdog resets a unit left waiting for three poll
+        // intervals, and a board with a settled card and quiet leagues asks
+        // nothing for longer than that. And a card fetched under another UTC
+        // offset, set by hand or looked up, shows a start time that is wrong
+        // now.
+        let offset_moved = clock.utc_offset_s != self.utc_offset_s;
+        self.utc_offset_s = clock.utc_offset_s;
+        if link_is_waiting() || offset_moved {
+            self.board.course.doubt();
+        }
 
         let result = self.tick_inner(cadence).await;
         // Every exit path — success, empty slate, 404, or a failed request —
-        // releases the spinner the skip or the rested turn this tick took was
-        // holding, so the toast's lifetime is exactly the work it announced.
+        // releases the spinner the skip this tick took was holding, so the
+        // toast's lifetime is exactly the work it announced.
         let finished = self.board.course.finish();
         if finished.spinner_down {
             self.board
                 .store
                 .clear_toast_if_sticky(Instant::now().as_millis());
-            self.board.publish();
+        }
+        // Whether or not there was a spinner: a game chosen from the list
+        // that could not be had gives the list back here.
+        self.board.publish();
+
+        // Doubt makes a tick ask for its game and its lists, but with no game
+        // there may be neither: for five minutes on a pinned board, for good
+        // with no sport enabled. The clock is the one question every unit
+        // has, so it is asked instead, and a healthy link gets to answer for
+        // the request that is still waiting.
+        if result.is_ok() && self.board.course.slate().current().is_none() && link_is_waiting() {
+            self.sync_clock(cadence).await;
         }
         // Whether a tick that did not fail was a poll at all is the course's
         // to say: it knows if the fetch was held back for a knob.
         result.map(|()| finished.tick)
+    }
+
+    /// Ask the backend for the time and this unit's offset, and set when to
+    /// ask again.
+    async fn sync_clock(&mut self, cadence: &Cadence) {
+        let delay = self
+            .board
+            .hear(pin!(timesync::sync(
+                &mut self.client,
+                &mut self.buffer,
+                &cadence.base_url
+            )))
+            .await;
+        self.next_time_sync = Instant::now() + delay;
     }
 
     /// The tick proper: ask the course what this tick is for, make the
@@ -726,6 +789,9 @@ impl Poller {
         // been asked for by now is this tick's.
         let now = Instant::now().as_millis();
         let plan = self.board.course.begin(now, cadence.rotation_ms);
+        // What the tick is about to fetch is on the panel while it does: the
+        // chosen game loading, or the list an idle rotation passes through.
+        self.board.publish();
 
         // Animation restamps are the store's, under the view-identity rule, so
         // moving the board needs no flag here.
@@ -735,6 +801,9 @@ impl Poller {
                 // The plan needed the lists and every one of them failed.
                 return passed;
             };
+            // The rows the pass brought, or no list any more if it found a
+            // game in play or a day with none.
+            self.board.publish();
             match settled {
                 Settled::Absent => {
                     crate::debug!("poll: the pinned game is in no list; its pin holds it");
@@ -779,8 +848,9 @@ impl Poller {
                 Ok(())
             }
             // Nothing is fetched under a knob that began to turn while this
-            // tick was in flight; its own tick is moments away. The course
-            // reports this one as no poll at all (`Tick::HeldBack`).
+            // tick was in flight; the tick its rest brings is moments away.
+            // The course reports this one as no poll at all
+            // (`Tick::HeldBack`).
             Target::Turning => Ok(()),
             // The card on the panel is new enough for a game with nothing new
             // to say, so nothing is asked for (`Tick::Idle`).
@@ -789,13 +859,28 @@ impl Poller {
         }
     }
 
-    /// Fetch every source's list into the slate, as the plan asked for them.
-    /// What the board does about the result is the course's
-    /// ([`Course::listed`]).
+    /// Bring the scores in a list that was just opened by hand up to date.
+    ///
+    /// The course has begun the pass ([`Course::begin_refresh`]), and it is a
+    /// tick's in every way but one: it is not a tick. So it is no poll,
+    /// whatever comes of it, and the sleep it broke off goes on to the same
+    /// deadline.
+    async fn refresh_open_list(&mut self, cadence: &Cadence, began_ms: Millis) {
+        // A league that failed has been logged, and is the course's reason to
+        // leave nothing out of the next tick.
+        let fetched = self.refresh_lists(cadence, Lists::Changed).await.is_ok();
+        self.board.course.listed(Plan::Refresh, fetched, began_ms);
+        self.board.publish();
+    }
+
+    /// Fetch the lists the pass that is out asks for
+    /// ([`Course::wants_list`]) into the slate. What the board does about the
+    /// result is the course's ([`Course::listed`]).
     ///
     /// **A single source failing keeps its cached slate** — a dead league feed
-    /// must not blank the others — and the pass only counts as failed when
-    /// every source failed (`poller.py:439-475`).
+    /// must not blank the others — and the pass only counts as failed when it
+    /// asked for something and got nothing. One with no league to ask, or cut
+    /// short before the first answer, has not failed.
     async fn refresh_lists(&mut self, cadence: &Cadence, lists: Lists) -> Result<(), PollError> {
         let Poller {
             board,
@@ -805,15 +890,22 @@ impl Poller {
             ..
         } = self;
 
-        let mut failures = 0usize;
+        let mut had_any = false;
         let mut last_error = None;
         let sources = board.course.slate().sources().len();
         for (index, etag_slot) in etags.iter_mut().enumerate().take(sources) {
+            let source = index as u8;
+            if !board.course.wants_list(source, Instant::now().as_millis()) {
+                continue;
+            }
             let key = board.course.slate().sources()[index].key.clone();
             // A row this league sent and the slate had no room for has a place
             // now, and a 304 would never bring it.
-            if board.course.slate().short_of_rows(index as u8) {
-                crate::debug!("poll: {} is short of rows, asking for all of it", key.as_str());
+            if board.course.slate().short_of_rows(source) {
+                crate::debug!(
+                    "poll: {} is short of rows, asking for all of it",
+                    key.as_str()
+                );
                 *etag_slot = None;
             }
             let request = url(&cadence.base_url, format_args!("/{}/games", key.as_str()));
@@ -827,13 +919,22 @@ impl Poller {
                         Lists::Changed => etag_slot.as_deref(),
                     };
                     board
-                        .hear(pin!(client.game_list(&url, conditional, &mut buffer[..])))
+                        .hear_in_pass(pin!(client.game_list(&url, conditional, &mut buffer[..])))
                         .await
                 }
-                Err(error) => Err(error),
+                Err(error) => Some(Err(error)),
+            };
+            let Some(outcome) = outcome else {
+                // Not reported to the course: it says nothing about the
+                // league. The rest of the pass has no time left either.
+                crate::debug!(
+                    "poll: the pass for the list ended with {} out",
+                    key.as_str()
+                );
+                break;
             };
 
-            match outcome {
+            let had = match outcome {
                 Ok(fetched) if fetched.status == 304 => {
                     // The cached slate stands. Worth a ring line of its own on
                     // top of the request log: a 304 is the ETag *working*, and
@@ -841,10 +942,11 @@ impl Poller {
                     // that never changes because the backend is stuck — looks
                     // identical from the panel.
                     crate::debug!("poll: {} list unchanged (304)", key.as_str());
+                    true
                 }
                 Ok(fetched) => {
                     let etag = fetched.etag;
-                    let mut update = board.course.update_source(index as u8);
+                    let mut update = board.course.update_source(source);
                     let decoded = WireFeed.list(fetched.body, &mut update);
                     let refused = update.refused();
                     drop(update);
@@ -857,12 +959,14 @@ impl Poller {
                         );
                     }
                     match decoded {
-                        Ok(()) => *etag_slot = etag,
+                        Ok(()) => {
+                            *etag_slot = etag;
+                            true
+                        }
                         Err(error) => {
                             // The source's entries are whatever decoded before
                             // the error; not storing the ETag is what makes the
                             // next refresh unconditional and self-healing.
-                            failures += 1;
                             *etag_slot = None;
                             let error = PollError::Decode(error);
                             crate::error!(
@@ -871,25 +975,28 @@ impl Poller {
                                 describe(&error)
                             );
                             last_error = Some(error);
+                            false
                         }
                     }
                 }
                 Err(error) => {
-                    failures += 1;
                     crate::error!(
                         "poll: {} list refresh failed, keeping cached slate: {}",
                         key.as_str(),
                         describe(&error)
                     );
                     last_error = Some(error);
+                    false
                 }
-            }
+            };
+            board.course.list_answered(source, had);
+            had_any |= had;
         }
 
-        if sources > 0 && failures == sources {
-            return Err(last_error.expect("a failure recorded an error"));
+        match last_error {
+            Some(error) if !had_any => Err(error),
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     /// Re-fetch the game on screen and commit it.
@@ -900,8 +1007,8 @@ impl Poller {
     /// flicker, because the store restamps the animation clock only when the
     /// displayed `(mode, game id)` changes.
     ///
-    /// The board listens through all three of its requests, so a knob can move
-    /// it off this game while they are out. Each answer is therefore put to
+    /// The board listens through all three of its requests, so a person can
+    /// move it off this game while they are out. Each answer is therefore put to
     /// the course before anything is done with it, and one that arrives for a
     /// game the board has left is dropped: committing it would paint the game
     /// the person just turned away from.
@@ -935,8 +1042,7 @@ impl Poller {
         let (detail_buffer, logo_buffer) = buffer.split_at_mut(poll::DETAIL_BYTES);
 
         // A request that fails leaves here by the `?`, and what that means for
-        // a game a knob chose is `Course::answered`'s to say: the choice
-        // stands and the next poll asks again.
+        // a game chosen from the list is `Course::finish`'s to say.
         let fetched = board
             .hear(pin!(client.game_detail(&detail_url, detail_buffer)))
             .await?;
@@ -1005,8 +1111,10 @@ impl Poller {
             Instant::now().as_millis(),
             timesync::local_clock(),
         );
-        board.publish();
+        // Before the publish, which takes down the list this game was chosen
+        // from: the one frame shows the game in its place.
         board.course.committed(source, game_id.as_str());
+        board.publish();
         // After the publish: these two slots are now the ones core 1 draws
         // from, and must not be evicted until a later commit replaces them.
         crests.hold(logos);
@@ -1046,11 +1154,17 @@ impl Poller {
             // Both checks between fetches, not only before the first. The
             // board's is the latency bound — a press or a turn that wants the
             // tick loop gets it when the logo in flight lands, not when the
-            // batch ends — and the deadline is what makes "the warmer spends
-            // the front of the window" true rather than approximately true.
-            // Nothing stops `poll_interval_seconds` being configured at 1 s,
-            // and six fetches would not fit in that.
-            if self.board.wants_tick() || Instant::now() >= deadline {
+            // batch ends — and the next tick's time is what makes "the warmer
+            // spends the front of the window" true rather than approximately
+            // true. Nothing stops `poll_interval_seconds` being configured at
+            // 1 s, and six fetches would not fit in that. That time is the
+            // course's to say, because the idle list opens on a tick of its
+            // own, ahead of the poll.
+            let due = match self.board.course.wake(deadline.as_millis()) {
+                Wake::Now => true,
+                Wake::At(due_ms) => Instant::now().as_millis() >= due_ms,
+            };
+            if due || self.board.wants_tick() {
                 return;
             }
             let Poller {
@@ -1088,35 +1202,92 @@ impl Poller {
     }
 }
 
+/// Whether a request has gone out that nothing has answered, that one or any
+/// since: what the watchdog's gate counts from ([`poll::gate`]).
+fn link_is_waiting() -> bool {
+    let now_s = Instant::now().as_secs() as u32;
+    crate::net::api_client::link().unanswered_s(now_s).is_some()
+}
+
+/// A timer for a time there may not be.
+async fn alarm(at_ms: Option<Millis>) {
+    match at_ms {
+        Some(at_ms) => Timer::at(Instant::from_millis(at_ms)).await,
+        None => core::future::pending().await,
+    }
+}
+
 impl Board {
     /// Wait for a request, applying every command and every turn of the knob
-    /// that arrives while it is out.
+    /// that arrives while it is out, and keeping the list's time.
     ///
     /// The request is borrowed pinned, not taken by value: a future passed
     /// into an `async fn` by value is stored in that function's state as well
     /// as its caller's, and the requests are the largest things in this task's
     /// arena (BUDGET.md, the 2026-08-17 addendum, measured the same shape in
     /// the HTTP server).
+    async fn hear<T>(&mut self, mut request: Pin<&mut impl Future<Output = T>>) -> T {
+        loop {
+            if let Some(answer) = self.listen(request.as_mut(), None).await {
+                return answer;
+            }
+        }
+    }
+
+    /// The same for a request in a pass over the lists, which gives up on it,
+    /// with `None`, when the pass has to be over ([`Course::pass_ends`]).
+    ///
+    /// The course is asked again after everything that happens: a click puts
+    /// the end off and a press brings it to now. The caller drops the
+    /// request. The link clock keeps waiting on it, as on one that timed out,
+    /// until something else is answered.
+    async fn hear_in_pass<T>(
+        &mut self,
+        mut request: Pin<&mut impl Future<Output = T>>,
+    ) -> Option<T> {
+        loop {
+            let ends_ms = self.course.pass_ends();
+            if ends_ms.is_some_and(|ends_ms| Instant::now().as_millis() >= ends_ms) {
+                return None;
+            }
+            if let Some(answer) = self.listen(request.as_mut(), ends_ms).await {
+                return Some(answer);
+            }
+        }
+    }
+
+    /// Wait for the first thing to happen while a request is out, and deal
+    /// with it unless it is the answer. `until_ms` is a time to look up at
+    /// whatever else happens.
     ///
     /// Polled in this order on purpose. The request first, so an answer that
     /// is ready is taken before more input is applied to a board it may be
     /// about to repaint. Then the knob before the queue, because the driver
     /// reads the encoder before the switch: a turn and a press from the same
-    /// 50 ms read reach the menu in the order the driver saw them.
-    async fn hear<T>(&mut self, mut request: Pin<&mut impl Future<Output = T>>) -> T {
-        loop {
-            match select3(request.as_mut(), KNOB.wait(), COMMANDS.receive()).await {
-                Either3::First(answer) => return answer,
-                Either3::Second(position) => self.turned(position),
-                Either3::Third(command) => self.apply(command),
-            }
+    /// 50 ms read reach the menu in the order the driver saw them. The clock
+    /// last, so that a click that beat the end of the dwell counts.
+    async fn listen<T>(
+        &mut self,
+        request: Pin<&mut impl Future<Output = T>>,
+        until_ms: Option<Millis>,
+    ) -> Option<T> {
+        let wake_ms = [self.course.list_deadline(), until_ms]
+            .into_iter()
+            .flatten()
+            .min();
+        match select4(request, KNOB.wait(), COMMANDS.receive(), alarm(wake_ms)).await {
+            Either4::First(answer) => return Some(answer),
+            Either4::Second(position) => self.turned(position),
+            Either4::Third(command) => self.apply(command),
+            Either4::Fourth(()) => self.list_timeout(Instant::now().as_millis()),
         }
+        None
     }
 
     /// The interruptible sleep between ticks.
     ///
     /// `asyncio.wait_for(self._wake.wait(), poll_interval_seconds)`, plus two
-    /// things MicroPython did not need. Three rules:
+    /// things MicroPython did not need. Four rules:
     ///
     /// * **Only some commands wake the loop.** `skip()` and `skip_league()` set
     ///   `self._wake` because the whole point is to advance *now*;
@@ -1138,15 +1309,19 @@ impl Board {
     ///   round on its poll interval regardless, which is the update check at
     ///   its top as well as the poll. When to wake is the course's whole
     ///   decision ([`Course::wake`]), so that it is tested.
+    /// * **An open list caps the sleep as an open menu does**, at its own
+    ///   deadline, and one just opened by hand has its scores asked for.
     ///
     /// The deadline is passed in rather than derived here because the warmer
     /// runs between the tick and this, and spends part of the same window.
     ///
-    /// One more thing ends the wait without ending the sleep: the unit's
-    /// hardware description wanting attention, by its own clock or because it
-    /// was nudged. That returns [`Slept::Hardware`], and the caller comes
-    /// back here with the same deadline when it has seen to it. A tick that
-    /// is due is reported first, so a description cannot hold one back.
+    /// Two things end the wait without ending the sleep: that pass for the
+    /// list ([`Slept::Lists`]), and the unit's hardware description wanting
+    /// attention, by its own clock or because it was nudged
+    /// ([`Slept::Hardware`]). The caller comes back here with the same
+    /// deadline when it has seen to either. A tick that is due is reported
+    /// first, so neither can hold one back, and the list before the
+    /// description, because somebody is reading it.
     async fn sleep_until(
         &mut self,
         deadline: Instant,
@@ -1158,6 +1333,7 @@ impl Board {
             // outlasted the menu's patience.
             let now = Instant::now();
             self.menu_timeout(now.as_millis());
+            self.list_timeout(now.as_millis());
             if self.sources_changed {
                 return Slept::Tick;
             }
@@ -1168,17 +1344,25 @@ impl Board {
             if now >= due {
                 return Slept::Tick;
             }
+            let began_ms = now.as_millis();
+            if self.course.begin_refresh(began_ms) {
+                return Slept::Lists { began_ms };
+            }
             let attend = hardware.wake_at();
             if attend.is_some_and(|attend| now >= attend) {
                 return Slept::Hardware;
             }
-            let until = [self.menu.deadline_ms().map(Instant::from_millis), attend]
-                .into_iter()
-                .flatten()
-                .fold(due, Instant::min);
+            let until = [
+                self.menu.deadline_ms().map(Instant::from_millis),
+                self.course.list_deadline().map(Instant::from_millis),
+                attend,
+            ]
+            .into_iter()
+            .flatten()
+            .fold(due, Instant::min);
             // One input at most, then round again: what it changed — a skip
-            // armed, the knob's rest, the menu's deadline — is what the top of
-            // this loop reads.
+            // armed, the knob's rest, the menu's deadline or the list's — is
+            // what the top of this loop reads.
             match select4(
                 Timer::at(until),
                 KNOB.wait(),
@@ -1203,6 +1387,20 @@ impl Board {
     /// leagues changed and are waiting to be installed.
     fn wants_tick(&self) -> bool {
         self.sources_changed || self.course.due() != Due::Later
+    }
+
+    /// Let the list make the change its deadline is for, if that has come: the
+    /// dwell is over, the idle list's page turns, or the list goes away.
+    /// Publishing is what makes it ([`Course::show_list`]), and moves the
+    /// deadline.
+    fn list_timeout(&mut self, now_ms: Millis) {
+        if self
+            .course
+            .list_deadline()
+            .is_some_and(|deadline_ms| now_ms >= deadline_ms)
+        {
+            self.publish();
+        }
     }
 
     /// Apply the menu's inactivity timeout.
@@ -1360,9 +1558,15 @@ impl Board {
         }
     }
 
-    /// Pin the board to its game, or release it.
+    /// Pin the board to its game, or release it. With the list up the press
+    /// means the framed game instead, and the game is the answer to it: no
+    /// toast.
     fn toggle_lock(&mut self) {
         let now = Instant::now().as_millis();
+        if self.course.list_pressed(true, now) {
+            self.publish();
+            return;
+        }
         let locked = self.course.toggle_pin();
         // Non-sticky, deliberately: a lock toast fired mid-skip has to
         // survive the skip tick's `clear_toast_if_sticky` teardown.
@@ -1381,26 +1585,15 @@ impl Board {
         // polling either way and there is nothing for a tick to do.
     }
 
-    /// A knob turned with the menu closed: walk the day and pin the board
-    /// where the walk stops.
+    /// A knob turned with the menu closed: open the list of games, or move the
+    /// frame of the one that is open ([`Course::turn`]).
     ///
-    /// The board's place moves now, click by click, and nothing is fetched.
-    /// The fetch belongs to the tick that follows the knob's rest
-    /// ([`Course::turn`]), so a turn of eight clicks is one request and not
-    /// eight; what the hand gets at once is the spinner, the same answer a
-    /// skip gives. It stays up from the first click until the tick that
-    /// fetched the game the knob stopped on is over.
+    /// The list is the hand's answer, so there is no spinner. Nothing is
+    /// fetched for the games it passes over: the game it rests on is fetched
+    /// by the tick that follows the rest.
     fn walk(&mut self, clicks: i32) {
-        let now = Instant::now().as_millis();
-        match self.course.turn(clicks, now) {
-            Turned::Began => {
-                self.store
-                    .set_toast(scoreboard_model::ToastKind::Spinner, true, now);
-                self.publish();
-            }
-            // The spinner is already up, or there are no games to turn to.
-            Turned::Continued | Turned::Nowhere => {}
-        }
+        self.course.turn(clicks, Instant::now().as_millis());
+        self.publish();
     }
 
     /// A press that asks the rotation to advance.
@@ -1411,8 +1604,15 @@ impl Board {
     /// `scoreboard-model`. An armed skip is what wakes the loop
     /// ([`Course::due`]); a rejected press does not — there is no work to do,
     /// and waking would turn a burst of presses into a burst of polls.
+    ///
+    /// With the list up, asking for the next game means the framed one, and
+    /// is no skip.
     fn skip(&mut self, kind: SkipKind) {
         let now = Instant::now().as_millis();
+        if kind == SkipKind::Game && self.course.list_pressed(false, now) {
+            self.publish();
+            return;
+        }
         match self.course.skip(kind) {
             // The sticky spinner is owned by the tick that consumes this, and
             // torn down on every path out of it.
@@ -1443,7 +1643,18 @@ impl Board {
         }
     }
 
+    /// Put the store on the panel, with the list as it stands now.
+    ///
+    /// Everything this loop publishes goes through here, because the list has
+    /// to be brought up to date before each one, and because this is also how
+    /// the course finds out that another screen has taken the panel, and what
+    /// time it is.
     fn publish(&mut self) {
+        self.course.show_list(
+            self.store,
+            timesync::local_clock(),
+            Instant::now().as_millis(),
+        );
         self.publisher.publish(self.store.snapshot());
     }
 }

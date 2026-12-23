@@ -15,6 +15,8 @@ controlled frame at a time. See firmware-rs/app/src/diag.rs for the contract.
     lanes [EXPECT]          set-bit counts per data lane over the live planes;
                             EXPECT is a pattern name to compare against
     led TOGGLES [MS]        an IOCTL storm on the LED task
+    knob CLICKS|short|long  turn the knob (positive clockwise) or press it, on
+                            a board that need not have one
     exit                    hand the panel back to the scoreboard
     status                  /api/status, pretty-printed
     pins                    /api/hardware/pins as a table: what the chip says
@@ -156,6 +158,16 @@ def cmd_led(args: argparse.Namespace) -> None:
     say(*request(args.host, "POST", "/api/diag/led", json.dumps(body).encode(), "application/json"))
 
 
+def knob_input(text: str) -> dict[str, int | str]:
+    if text in ("short", "long"):
+        return {"press": text}
+    return {"clicks": int(text)}
+
+
+def cmd_knob(args: argparse.Namespace) -> None:
+    say(*request(args.host, "POST", "/api/diag/knob", json.dumps(args.input).encode(), "application/json"))
+
+
 def cmd_exit(args: argparse.Namespace) -> None:
     say(*request(args.host, "POST", "/api/diag/exit", b"", "application/json"))
 
@@ -216,6 +228,10 @@ def main() -> None:
     p.add_argument("toggles", type=int)
     p.add_argument("ms", type=int, nargs="?", default=50)
     p.set_defaults(run=cmd_led)
+
+    p = sub.add_parser("knob")
+    p.add_argument("input", type=knob_input, metavar="CLICKS|short|long")
+    p.set_defaults(run=cmd_knob)
 
     sub.add_parser("exit").set_defaults(run=cmd_exit)
     sub.add_parser("status").set_defaults(run=cmd_status)

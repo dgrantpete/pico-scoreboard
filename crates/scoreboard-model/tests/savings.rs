@@ -98,6 +98,8 @@ fn far_off(id: &str) -> Fixture {
 enum Asked {
     List(u8),
     Detail(String),
+    /// The time, on a board with nothing else to ask about.
+    Clock,
 }
 
 type Input = Box<dyn FnOnce(&mut Board)>;
@@ -332,6 +334,10 @@ impl Board {
         }
         self.ticks.push((began, finished.tick, failed));
         self.show();
+        let waiting = self.link.unanswered_s((self.now / 1_000) as u32).is_some();
+        if !failed && self.course.slate().current().is_none() && waiting {
+            self.request(Asked::Clock);
+        }
         self.poll_ms = self.now + POLL_MS;
     }
 
@@ -890,6 +896,34 @@ fn a_request_that_got_no_answer_is_followed_by_a_poll_before_the_watchdog_minds(
         [0; 0],
         "one poll that worked settles it"
     );
+}
+
+/// Doubt cannot help a board with no game: a tick has no detail to ask for,
+/// and the lists wait for the rotation, or for five minutes if it is pinned.
+#[test]
+fn a_board_with_no_game_does_not_leave_a_request_waiting_either() {
+    for leagues in [vec![vec![], vec![]], vec![]] {
+        for pinned in [false, true] {
+            let mut board = Board::new(leagues.clone());
+            board.rotation_ms = 10 * MINUTE;
+            if pinned {
+                board.pin_at(1_000);
+            }
+            board.run(40_000);
+            board.at(61_000, |board| {
+                let _ = board.link.ask((board.now / 1_000) as u32);
+            });
+            board.run(61_000 + POLL_MS);
+            assert_eq!(board.link.unanswered_s((board.now / 1_000) as u32), None);
+            let clock = |board: &Board| {
+                let asked = board.asked.iter().filter(|(_, it)| *it == Asked::Clock);
+                asked.map(|(at, _)| *at).collect::<Vec<_>>()
+            };
+            assert_eq!(clock(&board), [90_000]);
+            board.run(9 * MINUTE);
+            assert_eq!(clock(&board), [90_000], "asked once, and answered");
+        }
+    }
 }
 
 #[test]

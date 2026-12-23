@@ -17,10 +17,13 @@ file's framing, and what lands where in flash.
 import json
 import re
 import struct
+import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).parent))
 
@@ -112,6 +115,30 @@ class Sidecar(unittest.TestCase):
             '  "hardware": 1\n'
             '}\n',
         )
+
+
+class PublishedBuildEnv(unittest.TestCase):
+    CARGO_CONFIG = build.firmware_rs_directory / 'app' / '.cargo' / 'config.toml'
+
+    def test_a_published_image_carries_its_version_and_the_small_debug_buffer(self):
+        self.assertEqual(build.published_build_env('2026.12.22-a1b2c3d'), {
+            'SCOREBOARD_FW_VERSION': '2026.12.22-a1b2c3d',
+            'DEFMT_RTT_BUFFER_SIZE': '1024',
+        })
+
+    def test_the_build_is_run_with_it(self):
+        failed = subprocess.CompletedProcess([], 1)
+        with mock.patch.object(build.subprocess, 'run', return_value=failed) as run:
+            with self.assertRaises(SystemExit):
+                build.build_firmware_image('v')
+        env = run.call_args.kwargs['env']
+        self.assertLessEqual(build.published_build_env('v').items(), env.items())
+
+    def test_a_bench_build_keeps_the_large_one_and_does_not_force_it(self):
+        # A plain string is what gives way to the environment. A table with
+        # `force = true` would win over it, and put 4 KB in every unit.
+        config = tomllib.loads(self.CARGO_CONFIG.read_text(encoding='utf-8'))
+        self.assertEqual(config['env']['DEFMT_RTT_BUFFER_SIZE'], '4096')
 
 
 def _vector_table(reset: int, length: int, fill: int) -> bytes:
