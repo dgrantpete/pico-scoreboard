@@ -272,14 +272,14 @@ marks, the caption floor and the prototype harness's whole frames.
 
 ## 4. Wire
 
-No layout change and no extension level. `crates/scoreboard-wire/src/nba.rs`
+No layout change. `crates/scoreboard-wire/src/nba.rs`
 becomes `basketball.rs` (B1) and its docs say what is per-league: `period`
 counts the league's periods (NBA quarters, college halves; overtime past
 regulation), the ledger group is absent for leagues without one, `y` is feet
 from the backboard plane after the extractor's frame shift. The college
-endpoint serves the same layout at the requested level (ext=2 on the Rust
-fleet; nothing frozen — no deployed decoder has ever polled it). The NBA's
-level-0 bytes and route stay frozen for the gift fleet.
+endpoint serves the same layout as the NBA's: one format since 2026-12-22,
+with every block required (NBA.md §4). Until then a request chose how much of
+it to get, and the NBA's shortest form was kept for the gift fleet.
 
 ## 5. Budgets
 

@@ -95,7 +95,9 @@ pico-scoreboard/
 - Two API surfaces: `encode` (used by backend; std-compatible because no_std code runs fine under std) and `decode` (used by firmware, and by backend tests for round-tripping).
 - Error type mirrors today's `DeserializeError` including byte-offset context (`@29`-style) — this diagnostic has already earned its keep.
 - Backend migrates to this crate immediately. **This step has standalone value even if the rewrite stalls**: wire drift becomes a compile error, and `wire_format_check.py` (≈1.4 k lines) is deleted.
-- `WIRE_VERSION` stays 2; the rewrite must not require a wire bump. Since 2026-10-14 it has carried five sports: MLB, NBA, NHL, football (NFL and college) and soccer. Hockey arrived as new payloads on new endpoints, and that needed no bump either, because the version byte gates a layout per endpoint (NHL.md §4). The NBA's court screens (2026-11-08) grew an existing endpoint's payloads instead, through an extension level the device asks for in its `Accept` (`ext=2`; NBA.md §4): the frozen v2 bytes and the `ext=1` block are unchanged, a decoder accepts a payload ending after any complete block, and so any backend answers any device.
+- `WIRE_VERSION`, the version of every game detail, stays 2; the rewrite must not require a wire bump. Since 2026-10-14 it has carried five sports: MLB, NBA, NHL, football (NFL and college) and soccer. Hockey arrived as new payloads on new endpoints, and that needed no bump either, because the version byte gates a layout per endpoint (NHL.md §4). The NBA's court screens (2026-11-08) grew an existing endpoint's payloads through an extension level the device asked for in its `Accept` (`ext=2`). **Since 2026-12-22 there is one layout per payload and state and nothing to negotiate:** basketball's is byte for byte what level 2 was, every block required, and the backend ignores the parameter released firmware still sends (NBA.md §4).
+- **The games list has a version of its own, 3** (`games::LIST_VERSION`, 2026-12-22, built and unreleased; the layout is `crates/scoreboard-wire/src/games.rs`'s). After the version byte and a `u8` count, each game is a state, a flags byte and its id, and, if the flags say so, one row of an on-screen list: scores, start time, both teams' primary and alternate colours, both abbreviations (at most 8 bytes) and a status word (at most 5) ready to draw. The flags are play stopped, row follows, inning arrow up or down, and called off; the other bits must be zero. A game is 12 bytes without a row and at most 60 with one, at nine-digit ids. Decoding is strict: an unknown version, a reserved flag, both arrows, a string over its bound, a truncated body and trailing bytes are each their own error. Version 2, ids and states only, is deleted at both ends, so **this change needs the backend and the firmware released together**; what released firmware does with a version-3 body is pinned by `tests/fielded_list.rs`.
+- **What the backend sends of a list** (`backend/src/shared/wire.rs`): rows for at most 48 games a league and a body of at most 3,584 bytes, which is the device's 4,096-byte receive buffer less the 512 it allows for headers. The least urgent go first, finished before to-start before in-play, rows before games, and what is dropped is logged. Games stay in the feed's order. The ETag is a hash of the body, version byte included, so it changes with every field a row shows; the JSON list has its own, over its own body.
 
 ---
 
@@ -104,7 +106,7 @@ pico-scoreboard/
 - **Core 0:** embassy executor. Tasks: net supervisor (wifi state machine), poller, HTTP server (picoserve, one task per connection — **four**, see §7.3), mDNS responder, storage/log flush, brightness loop, input loop, watchdog feeder. The OTA client and the time sync are *phases of the poll loop* rather than tasks of their own, which is what returned the socket §7.1 had reserved for OTA.
 - **Core 1:** second embassy executor (embassy-rp multicore), running exactly one task: the render loop. Core 1 never touches the network, storage, or the allocator-that-doesn't-exist. Its stack lives in SRAM allocated at spawn (embassy-rp `spawn_core1` takes an explicit static stack — size it in the budget, §11).
 - **Core 0 → Core 1 handoff** replaces today's "immutable after construction, read by the display thread" convention with a compile-checked equivalent: a double-buffered snapshot —
-  - `scoreboard-model`'s `SnapshotChannel`: **three** `ScoreboardSnapshot` slots in a `static`, one atomic index cell, ownership moving by atomic swap. Core 0 publishes; core 1 latches at the top of each frame and renders from that reference for the whole frame. The seed read "`[ScoreboardSnapshot; 2]`" — a double buffer races, because a latched frame outlives the publish that supersedes it and two commits can land inside one frame. Rationale and the measured cost: BUDGET.md, "Correction to SPEC §4". A snapshot is 3,768 B today (`the_snapshot_stays_inside_its_budget_line`; +8 B for the basketball live view's court lines, NCAAB.md B3): it holds all five sports' views side by side, the NBA's court view the largest at 496 B (NBA.md §5; 3,848 B until five fields nothing drew went on 2026-11-09, 3,224 B before the court screens). The channel is 11,312 B.
+  - `scoreboard-model`'s `SnapshotChannel`: **three** `ScoreboardSnapshot` slots in a `static`, one atomic index cell, ownership moving by atomic swap. Core 0 publishes; core 1 latches at the top of each frame and renders from that reference for the whole frame. The seed read "`[ScoreboardSnapshot; 2]`" — a double buffer races, because a latched frame outlives the publish that supersedes it and two commits can land inside one frame. Rationale and the measured cost: BUDGET.md, "Correction to SPEC §4". A snapshot is 4,056 B today (pinned in `scoreboard-model`'s tests; +280 B on 2026-12-22 for the visible rows of the list of games, 3,776 B before it): it holds all five sports' views side by side, the NBA's court view the largest at 496 B (NBA.md §5; 3,848 B until five fields nothing drew went on 2026-11-09, 3,224 B before the court screens). The channel is 12,176 B.
   - `ScoreboardSnapshot` lives in `scoreboard-model`, contains no borrows into network buffers (bounded owned fields), and is `Copy`-free but `Sync`.
   - Anything higher-rate (brightness value) is a plain `AtomicU8`.
 - MicroPython idiom → embassy mapping (for the mechanical port): `create_task` → `#[embassy_executor::task]` + `spawner.spawn`; `asyncio.Event` → `embassy_sync::signal::Signal`; `wait_for(x, t)` → `embassy_time::with_timeout`; `sleep_ms` → `Timer::after_millis`; `ticks_ms` arithmetic → `Instant`/`Duration`.
@@ -192,6 +194,7 @@ Mechanical port; largest volume, lowest risk:
 - `display.py`, `screen_geometry.py`, `textfold.py`, `menu.py`, per-sport render modules (`mlb.py`, `nba.py`, `soccer.py`, `football.py`, `inning_half.py`) → `scoreboard-render`. Viper blit kernels become ordinary Rust.
 - **Fonts:** retarget `tools/compile_fonts.py` to emit Rust (`build.rs` invokes it, or port the generator): `static GLYPHS: [Glyph; N]` with the same MONO_HLSB packing; `FontWriter` API preserved. All `&'static`, zero init cost, no import-time table building.
 - **Art (since 2026-11-08, BACKLOG 116):** everything geometric is drawn in code, with the numbers beside the math that reads them — the court, the rink (whose `STRIP` and foot constants are also hockey's goal projection), the three-stars star, the count dot, the inning arrows, the toasts' padlock and spinner ring — each pinned to exact pixels by its tests. The four hand-drawn sprites (the MLB diamond and base marker, the football and its field) are 8-bit PNGs in `crates/scoreboard-render/art/`, compiled into the committed `src/generated/art.rs` by the `tests/art_compile.rs` test (4 bpp through a palette whose index 0 is see-through; `SCOREBOARD_BLESS_ART=1` regenerates, and the test fails when the module is stale); their positions are geometry-table fields. No build script, Python or Aseprite is involved. The basketball court is code run on the host instead of the device: its static pixels depend only on the camera and the rule book, so `tests/court_compile.rs` draws them into the committed `src/generated/court.rs` as runs (`SCOREBOARD_BLESS_COURT=1` regenerates, and the test fails when stale), and the device fills those runs in the frame's team colours and projects the marks through the same camera (NCAAB.md E1, 2026-11-10). Until then the art was three `.aseprite` files compiled by `tools/compile_layout.py`.
+- **What takes the panel, in order** (`frame::render`): the league menu, then the list of games, then the mode (a game, `no games`, the error screen and the rest). The first two are full-screen views over the mode, which goes on committing beneath them. An error, an update's progress and `no games` close the list, so none of them comes up hidden. The list (2026-12-22, built, never on a panel) is six rows of ten pixels, drawn by `scoreboard-render`'s `slate.rs` from the snapshot's `SlateView`, whose texts core 0 has already formatted; its dwell line, pulse, fade and spinner are derived on core 1 from time stamps. It is redrawn every frame while it is up. What it looks like and does is KNOB.md section 5.
 - **QR codes:** setup-flow QR (replaces `miqro`). Preferred: a no-alloc no_std QR crate; the encoder needs ~4 KB of scratch for the largest version used — provide it as a caller-owned buffer. If no suitable crate passes the no-alloc audit (§10), port the needed subset of miqro (it is small and the format is stable).
 - Text scrolling, animations, brightness curves: direct port; assert frame-time headroom with a defmt timing probe around the render loop (budget: one frame period — ≤ 50 ms at the 20 FPS this was specified for, ≤ 16.7 ms since task #17 moved the loop to 60 FPS; expected: low single-digit ms). **Measured on silicon, Phase 3: worst frame 7.4 ms, worst render 2.0 ms, zero overruns** — see BUDGET.md, "Core 1: measured frame times". Dropping MicroPython's strip pre-rendering was the right call by roughly 35×, and it is what left enough headroom for 60 FPS to be a constant change rather than an optimisation project. Three quarters of that frame was never the render path but `hub75`'s repack, which task #20 then rebuilt on fused tables: `show` measured **2,241 µs** against 5,250 (BACKLOG 63, closed 2026-08-09 on device), taking core 1's duty at 60 FPS from ~44 % to ~20 %.
 - Host tests: golden-image tests per sport/state using `backend/testdata/*.json` replayed through the backend encoder → wire bytes → firmware decode → render into the simulator buffer. This was the parity harness for the whole port. **Built and green — see `firmware-rs/PARITY.md`** for the verdict table, how time is pinned, and what is deliberately out of scope. Since 2026-10-01 the same corpus runs as Rust-owned golden frames (`tests/golden_frames.rs`): the MicroPython firmware is frozen, and a deliberate visual change is re-blessed rather than mirrored. Hockey, the fifth sport (`firmware-rs/NHL.md`), has no MicroPython screen at all: it was built in Rust and joined that corpus directly. The NBA's court and game-leaders screens (`firmware-rs/NBA.md`, 2026-11-08) replaced its parity screens the same way, over a corpus of real paired fixtures.
@@ -335,23 +338,49 @@ finer grain. Four more things this section did not anticipate:
 
 - Port of `api_client.py` + `poller.py`: plain-HTTP as today (the https→http downgrade becomes simply configuring an http URL; keep the config-side https URL rewrite behavior so existing configs migrate), `Accept: application/x-scoreboard-struct`, ETag/backoff/jitter semantics copied from the Python, decode via `scoreboard-wire` straight out of the receive buffer, snapshot publish per §4.
 - Time sync: same backend endpoint as today over plain HTTP; feeds an `embassy_time`-anchored wall-clock offset (no RTC dependency).
+- **Which UTC offset a unit uses** (2026-12-22, `net::timesync::utc_offset_s`): the one a person set by hand on the settings page (`/api/timezone`), if there is one; otherwise the backend's lookup of the unit's network address, `/time`'s `utc_offset`; otherwise none, and start times are left off the panel. Never a browser's: a unit set up in one home and given to another kept the giver's timezone that way. The lookup is made hourly, which bounds how late a daylight-saving change shows, and every minute until the first one works. An answer without an offset leaves the last one in use. An override is a fixed offset and does not follow daylight saving. The request carries the unit's `X-Device-Id`, and the backend logs one `time served` line for each answer with that ID and the offset, and never the address: a unit placed wrongly is found there, and put right only by an override set at the unit.
 
 **Built and bench-validated, Phase 3** (reqwless `=0.14.0`, on the one socket
 §7.1 reserved). The endpoint-for-endpoint comparison against `api_client.py`
 and `poller.py` is PARITY.md's; the module docs in `app/src/poller.rs`,
 `app/src/net/api_client.rs` and `app/src/logos.rs` carry the reasoning. There is
 no "backoff/jitter semantics" to copy — **`poller.py` has neither**, the sleep
-is always `poll_interval_seconds`, and the port keeps it that way. Four things
-this section did not anticipate:
+is always `poll_interval_seconds`, and the port keeps it that way.
+
+**What is asked, and how often** (2026-12-22, built, unreleased; every rule is
+`scoreboard_model::poll::Course`'s and is host-tested):
+
+| | Asked for |
+|---|---|
+| The game on the panel | At every poll, 30 s by default. A settled one, over, called off or more than ten minutes from its start, when it opens and then every five minutes (`SETTLED_POLL_MS`). Not settled while its own detail, as last committed, shows it in play, whatever its list says |
+| Each league's list, rotating | At every step of the rotation, 60 s by default. A quiet league, with nothing in play, nothing starting within ten minutes and no game in play gone missing in the last three hours, every five minutes (`QUIET_LIST_REFRESH_MS`) |
+| Each league's list, pinned | Every five minutes (`PINNED_LIST_REFRESH_MS`), and once when its game's detail first answers 404 |
+| Lists, when a knob opens the list of games | Once, during the dwell; quiet leagues heard from within five minutes are left out, and the pass is dropped when the jump is due |
+| A person's skip or jump | Its game, at once, settled or not |
+| Crests | For free slots of the pool, in the idle part of a poll interval, from the teams the rows name |
+| `/time` | Hourly |
+
+The two five-minute savings are off from boot until a poll has worked and
+after any failure until one works again. Otherwise five failed polls, which
+put the error screen up and make the update check, would take most of half an
+hour to count; and a request left unanswered would have nothing after it to
+prove the link before the watchdog's three poll intervals ran out (§12). For
+the same reason a tick that has no game to poll and a request still
+unanswered asks for `/time`. An idle board with six leagues makes 2.2 requests
+a minute where it made 8; KNOB.md section 6 has the counts and what they cost
+in lateness.
+
+Four things this section did not anticipate:
 
 - **The buffer sizing in `api_client.py` was derived against the wrong
   maximum.** Its comment sizes 4 KB as "~3.5× the largest body (a 1,152 B
   logo)". The largest body is a *games list*, and it is the only one that scales
-  with anything: at the wire format's own ceiling (a `u8` count, so 255 entries)
-  with the nine-digit ESPN ids the corpus carries, that is 2,807 B, plus a
-  measured 386 B of response headers. 4 KB is still the right number; the margin
-  is 903 B rather than the 2.9 KB the comment implies. Asserted against the
-  corpus in `scoreboard-model::poll`.
+  with anything. Since list version 3 the format alone does not bound it to
+  the buffer (255 games with a row each would be nearly four times its size);
+  the backend does, at 3,584 B, plus a measured 386 B of response headers. 4 KB
+  is still the right number; the margin is 126 B rather than the 2.9 KB the
+  comment implies. The arithmetic is on `scoreboard_model::poll::RESPONSE_BYTES`,
+  and the backend's tests hold the two sides' numbers equal.
 - **A decoded game and a crest are live at the same time.** `_poll_current`
   fetches a detail, then two crests, then commits — and the decoded game borrows
   the receive buffer across all of it. MicroPython's parsers produced owned
@@ -425,7 +454,7 @@ consult BUDGET.md for what is measured and what is still a guess.
 | Item | Est. | Notes |
 |---|---|---|
 | HUB75 BCM framebuffers (×2) | 64 KB | **Measured, Phase 1**: 2 × 32,768 B. The seed read "~48 KB, 64×32" — the shipping panel is 128×64 |
-| Snapshot double buffer | ~8 KB | bounded strings dominate; measure from model. **Measured**: a triple buffer (§4) of 3,768 B snapshots, 11,312 B, plus the `Store`'s fourth copy at 3,848 B (2026-11-10; 3,760 B / 11,288 B / 3,840 B on 2026-11-09; 3,848 B / 11,552 B / 3,928 B with the NBA court screens on 2026-11-08, 3,224 B / 9,680 B / 3,304 B on 2026-10-15) |
+| Snapshot double buffer | ~8 KB | bounded strings dominate; measure from model. **Measured**: a triple buffer (§4) of 4,056 B snapshots, 12,176 B, plus the `Store`'s fourth copy at 4,136 B (2026-12-22; 3,768 B / 11,312 B / 3,848 B on 2026-11-10; 3,760 B / 11,288 B / 3,840 B on 2026-11-09; 3,848 B / 11,552 B / 3,928 B with the NBA court screens on 2026-11-08, 3,224 B / 9,680 B / 3,304 B on 2026-10-15) |
 | embassy-net buffers + sockets | ~48 KB | poller + server×2 + DNS + OTA |
 | cyw43 driver state | ~16 KB | |
 | Receive/scratch buffers (wire, HTTP, OTA chunk) | ~40 KB | unioned where phases can't overlap (OTA vs. poll) |
@@ -468,7 +497,7 @@ target is stated against 520 KB per this table; BUDGET.md reports against both.
   | heartbeat, two blips a second | healthy per the supervisor, station mode, nothing in flight |
 
   The sequences are the point: a normal update reads heartbeat, fast, dark for the swap, solid for the rejoin, inverted heartbeat, heartbeat; a rejected trial reads the same until the inverted heartbeat gives way to a longer dark for the revert; an overnight link loss differs from a power cut only by the slow blink before the dark.
-- **`hardware_diagnostic.py`'s role is the app's `--features diag` build (2026-11-07).** `app/src/diag.rs` plus `tools/diag.py`: the same radio, HTTP server and panel driver as the shipping image, but the panel shows whatever core 0 was told over `/api/diag/*` — a named test card, a rectangle, or any image pushed as RGB888 in 2 KB chunks — until `POST /api/diag/exit`. Two readbacks split a panel fault three ways without a reflash per experiment: `GET /api/diag/frame` is the 24 KB frame core 1 last drew, copied at a frame boundary, and `GET /api/diag/lanes` counts the set bits per data lane over the bitplane buffer the DMA is scanning, so "the frame is wrong", "the pack is wrong" and "the wire or panel is wrong" each have a different signature. `POST /api/diag/led` puts an IOCTL storm on the LED task for correlating radio command traffic with anything the panel does. It costs 48 KB of RAM for the two frames, which is why it is a feature and not a route, and it is absent from every shipped image. No input echo: the buttons' log line already says what they saw.
+- **`hardware_diagnostic.py`'s role is the app's `--features diag` build (2026-11-07).** `app/src/diag.rs` plus `tools/diag.py`: the same radio, HTTP server and panel driver as the shipping image, but the panel shows whatever core 0 was told over `/api/diag/*` — a named test card, a rectangle, or any image pushed as RGB888 in 2 KB chunks — until `POST /api/diag/exit`. Two readbacks split a panel fault three ways without a reflash per experiment: `GET /api/diag/frame` is the 24 KB frame core 1 last drew, copied at a frame boundary, and `GET /api/diag/lanes` counts the set bits per data lane over the bitplane buffer the DMA is scanning, so "the frame is wrong", "the pack is wrong" and "the wire or panel is wrong" each have a different signature. `POST /api/diag/led` puts an IOCTL storm on the LED task for correlating radio command traffic with anything the panel does. `POST /api/diag/knob` (2026-12-22) takes `{"clicks": N}`, positive clockwise and not 0, or `{"press": "short"}` or `{"press": "long"}`, and does what the knob's driver would have, through the functions the driver calls, on a board that may have no knob; anything else, both at once included, is `400 expected_clicks_or_press`. `tools/diag.py knob` sends it. It costs 48 KB of RAM for the two frames, which is why it is a feature and not a route, and it is absent from every shipped image. No input echo: the buttons' log line already says what they saw.
 
 ---
 
@@ -560,7 +589,7 @@ crate's**
 | `cortex-m-rt` | =0.7.6 | hub75-diag | yes | yes | n/a | Reset vector, `.bss`/`.data` init, `link.x`. |
 | `static_cell` | =2.1.1 | hub75-diag | yes | yes | caller | `ConstStaticCell<FrameBytes>` backs the 24 KB frame static; adds a 1 B taken flag (BUDGET.md). |
 | `defmt` | =1.1.1 | hub75-diag | yes | yes² | caller | ²**Ships an off-by-default `alloc` feature** (`Format` impls for `String`/`Vec`). Not activated anywhere — verified with `cargo tree -e features`. |
-| `defmt-rtt` | =1.3.0 | hub75-diag | yes | yes | own static | 1,024 B ring in `.uninit` + 48 B control block. Dev-only, out of the deployed budget. |
+| `defmt-rtt` | =1.3.0 | hub75-diag | yes | yes | own static | 1,024 B ring in `.uninit` + 48 B control block. `scoreboard-app` links it too, in every build: 1,024 B in a published image, 4,096 B on the bench (BUDGET.md). |
 | `panic-probe` | =1.0.0 | hub75-diag | yes | yes | n/a | `print-defmt`; one 1 B flag. |
 
 **Networking, pinned in Phase 3** (`firmware-rs/app`; measured sizes in BUDGET.md)

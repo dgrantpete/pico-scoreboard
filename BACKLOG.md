@@ -876,32 +876,16 @@ PNGs under `crates/scoreboard-render/art/` (2026-11-08).
     tears, the fix is a refresh-rate floor in `scoreboard-config` rather than
     anything in the driver.
 
-86. **The games list carries no team abbreviations, which costs the crest
-    warmer one detail fetch per game** — found by task #18, 2026-08-09. A crest
-    is keyed by `{league key}/{abbreviation}`, and `scoreboard-wire`'s list
-    format is `u8 version`, `u8 count`, then per game `u8 state` + a
-    length-prefixed id. So the rotation cannot say which crests a game it has
-    not shown will need, and the idle warmer has to fetch that game's *detail*
-    to find out before it can warm anything.
-
-    The cost is bounded and paid once — `prefetch::WarmIndex` remembers the
-    abbreviations, and the poll loop's own commits fill it for free, so the
-    probe is skipped entirely for games the board has already displayed — but
-    it is one request per game per slate epoch that a richer list would not
-    need, and it halves how fast a cold board converges.
-
-    The fix is a wire v3 whose list entries carry both abbreviations: ~10 extra
-    bytes per game, backend `list::encode` and the firmware decoder in the same
-    crate (they are defined together so they cannot drift), and the warmer's
-    probe deletes outright along with roughly half of `prefetch`. **It is
-    deliberately not done here**: `WIRE_VERSION = 2` is documented as frozen
-    because a device in the field decodes it, so bumping it is a coordinated
-    backend-and-firmware release, not a refactor. Worth doing the next time the
-    format opens for another reason — and if it does, note that `Slate` would
-    then want the abbreviations on `SlateEntry`, which is ~3.2 KB across
-    `MAX_SLATE`, against the ~744 B the warmer's index spends today (computed
-    from the layout, not isolated in the symbol table — it is inside the poller
-    arena). The index is the cheaper home unless the list already carries them.
+86. **CLOSED 2026-12-22 on the branch `slate-release`, unreleased — the games
+    list carried no team abbreviations, which cost the crest warmer one
+    detail fetch per game** (found by task #18, 2026-08-09). List version 3
+    carries both teams in each game's row, so `prefetch::Warmer` reads them
+    from the slate; the probe fetch and `WarmIndex` are gone, and a converged
+    board still makes no requests. In their place is a record of up to eight
+    crests that keep failing. The rows have a pool of their own (64 of them,
+    `slate::MAX_ROWS`), and the abbreviations are not on `SlateEntry`, which
+    shrank to 16 bytes. A game without a row is not warmed: its crests are
+    fetched when the board reaches it.
 
 87. **The OTA verify reads-and-hashes at ~103 KB/s, and nobody knows which
     half is slow.** Drill day measured the DFU walk at 10,635 ms for 1.09 MB
@@ -1068,8 +1052,8 @@ PNGs under `crates/scoreboard-render/art/` (2026-11-08).
     `reset_region`). Needs a migration that reads every key under the old
     range and rewrites it under the new one, power-loss-safe, drilled on the
     bench before any fielded device takes it. Targeting a single friend's
-    unit wants `X-Device-Id` on the events request (today only `/fw/*` sends
-    it).
+    unit wants `X-Device-Id` on the events request (today only `/fw/*` and
+    `/time` send it).
 101. **Back off the link-silence reset when the internet, not the Wi-Fi, is
     down (2026-10-14).** Since the health gate became mandatory on fleet
     builds (item 69's 2026-10-14 note), a unit whose router is up but whose
@@ -1098,7 +1082,11 @@ PNGs under `crates/scoreboard-render/art/` (2026-11-08).
     with how long finals stay on screen. The shape: once a game's scoreboard
     state is `post`, cache its summary for minutes rather than seconds (the
     stars come from the scoreboard, so nothing on the final screen waits on a
-    fresh summary). Measure the upstream bytes before and after.
+    fresh summary). Measure the upstream bytes before and after. **Smaller
+    since 2026-12-22, on `slate-release`, unreleased:** a unit asks for the
+    card of a finished game when it opens and then every five minutes
+    (`poll::SETTLED_POLL_MS`), not at every poll, so a board left on a final
+    causes a tenth of these fetches. The backend's cache is as it was.
 
 Items 102–106 are the cross-sport cleanups `firmware-rs/NHL.md` §7 found
 while designing hockey and kept out of the NHL change (D8). Each is its own
@@ -1245,7 +1233,8 @@ reviewed change.
     headline), a live NBA Cup body for the pregame's second line. Pull them
     from the collector's first fortnight of NBA summaries (from 2026-11-08)
     by `backend/testdata/basketball/nba/PROVENANCE.md`'s method, and re-check §2's
-    counts against it.
+    counts against it. The list's `2OT` waits on the same double-overtime body
+    (2026-12-22): until then no real game in play has been seen to produce it.
 120. **Crests at eight bits — what BACKLOG 115 left (2026-11-08).** The
     drawing surface is RGB888, but the 32-slot crest pool is still RGB565
     (36,864 B) and the blit widens each crest by bit replication, which keeps
@@ -1363,7 +1352,8 @@ reviewed change.
     placeholder as a summary's newest scoring play. Pull them from the
     collector's college summaries (kept since 2026-11-09 21:13 UTC) by
     `backend/testdata/basketball/mens-college-basketball/PROVENANCE.md`'s
-    method, and re-check NCAAB.md §2 against them.
+    method, and re-check NCAAB.md §2 against them. The overtime body is also
+    what would confirm the list's `OT` for a college game (2026-12-22).
 129. **NCAA women's basketball, a third league.** The collector has kept
     `ncaaw` scoreboards since 2026-11-09 21:34 UTC, without summaries. The
     device's rules already fit it: `Periods::QUARTERS`, `CourtLines::NCAA`,
@@ -1494,7 +1484,9 @@ reviewed change.
     dismissal are sent on and move the board. A press has no such tail. Spend
     the whole gesture: once a turn has dismissed a clip, drop the clicks that
     follow until the knob has been still for the time a gesture's end is
-    judged by (`poll::TURN_SETTLE_MS`).
+    judged by (`poll::TURN_SETTLE_MS`). Since 2026-12-22 (`slate-release`)
+    those later clicks open the list and move its frame, and the board moves
+    only if the frame is then left to rest, which it would be.
 139. **FIXED in the working tree 2026-12-21, uncommitted and unreleased —
     after an outage, a board whose game answered 404 kept the error screen
     (found building the pin that holds an absent game; older than it, and
@@ -1668,3 +1660,99 @@ reviewed change.
     row. If it shows anything, the remedies are in hardware (a pull-up on
     OE at the panel) or in the description's absence being shorter, not
     in the firmware guessing a pin.
+152. **States no corpus has, which the list's words were written for
+    (2026-12-22, `slate-release`).** `crates/scoreboard-espn/tests/list_rows.rs`
+    covers them with edited fixtures only. Football: overtime in play, and any
+    college game that is live or final. MLB: `Mid` and `End`, and extra
+    innings. NHL: a playoff overtime in play (`2OT` where the regular season
+    has `SO`). Soccer: a draw at full time, which should grey neither side.
+    Basketball's are in 119 and 128. Pull real bodies from the collector and
+    check each row's word, icon and arrow against them.
+153. **`PPD` and `CANC` have never met a real called-off game (2026-12-22).**
+    `called_off_word` (`crates/scoreboard-espn/src/row.rs`) matches
+    `status.type.description` against `Postponed`, `Canceled` and
+    `Cancelled`; no corpus has such a game in any sport, so the spellings and
+    the state ESPN files one under are assumptions. If a spelling is wrong
+    the game reads as a pregame or as a 0-0 final. Capture one of each and
+    compare. The two words also wait for the owner (KNOB.md section 7).
+154. **Suspended, abandoned and forfeited games have no word (2026-12-22).**
+    They show whatever their state gives: an abandoned soccer match that ESPN
+    files as finished reads `FT`. Choose the words, or decide that they are
+    called off, and add them in `called_off_word`.
+155. **A basketball or football game delayed in play looks as if play were
+    running (2026-12-22).** Its row has the play triangle and its period,
+    because only halftime and the end of a period count as stopped. Baseball
+    has the opposite rule: a rain-delayed game is left out of the list
+    altogether. Find what ESPN sends for a delay in each sport (128 wants a
+    delayed college body too), then set the row's stopped flag for it.
+156. **Two ways a whole game is still lost over one field (older than the
+    list; left alone 2026-12-22 because the details have the same rule and
+    units in the field read them).** MLB and soccer drop a game when a team
+    has no colours, where the other sports show it in black, which the device
+    lifts. And every sport but the NHL drops a game that has no `score` field
+    for a team, before the start as well, when it means nothing. The list's
+    own rule is that a bad row costs the row and never the game. Bring both
+    in line, in the list and the detail together.
+157. **A game left out because all 160 places are taken stays out until its
+    league's list changes (older than the list).** The unit's next request is
+    answered 304, which brings nothing, even if places have come free. The
+    same gap for rows is closed (`Slate::short_of_rows` drops the tag); this
+    one is not. A list frozen on the panel can now cause it too, since games
+    that have left keep their places until it closes. `slate::MAX_SLATE` is
+    past any day seen so far. The fix is the rows' one: remember that a
+    source had a game refused, and ask for its list without the tag.
+158. **22,752 bytes of flash for the list screen, unexplained (2026-12-22).**
+    Measured when the screen landed, by the size of the whole image, and
+    never taken apart by symbol. It is a 351-line module that draws with
+    helpers the image already had. Find out before the release: something
+    may have been duplicated that need not be. The published build's 1,808
+    bytes over the bench build are not explained either. BUDGET.md has the
+    table; 228 KB of the partition are free, so nothing is blocked on it.
+159. **A settled card whose crest failed waits up to five minutes for it
+    (2026-12-22).** A crest whose request got an HTTP error used to be tried
+    again at the next poll, 30 s later, as part of the card's fetch. The card
+    of a finished game or one hours away is now fetched every five minutes.
+    The idle warmer may fetch the crest into the pool sooner, but the card
+    shows it only at its next commit. Mark a card committed without both
+    crests as not settled.
+160. **A poll interval under about 10 s can reset the unit over one timeout
+    (older than the list).** The watchdog's gate allows a request three poll
+    intervals without an answer (`poll::SILENCE_INTERVALS`), and a request
+    times out after 15 s. At short intervals one lost request and the wait
+    for the next answer use that up. The default is 30 s. Give the gate a
+    floor in seconds, or the setting a minimum.
+161. **An encoder that chatters without stopping holds the list open
+    (2026-12-22).** Every false click counts as input, so the list stays up
+    and the slate under it stays frozen: games that join the day wait. The
+    card beneath goes on being polled and update checks go on
+    (`poll::TURN_HOLD_MS`), so the unit can still be mended over the air, but
+    its panel shows nothing but the list. A limit on how long a list may
+    stay open with no jump would let the card back.
+162. **The idle list can open late by one crest request (2026-12-22).** The
+    warmer stops when the list is due, but not a request already out. Usually
+    a fraction of a second; 15 s at worst. `Board::hear` could give the
+    list's opening the same way out that a by-hand refresh has.
+163. **What the list's tests do not copy from the firmware's loop
+    (2026-12-22; see also 143 and 145).** The drivers in
+    `crates/scoreboard-model/tests/browse.rs` and `savings.rs` make the
+    course's calls in the firmware's order, but leave out: the update check
+    (nothing is heard while it runs, and the list's time is not kept), the
+    hardware description's request, flash writes, crest requests and the
+    warmer, the menu's timeout, and event clips. The clock sync is there only
+    as the question a board with no game asks. The firmware also sets `no
+    games` only when it changes, publishes a few times more, and at the end
+    of a dwell publishes and then ticks. None of these is known to matter; a
+    board has to say (KNOB.md section 7).
+164. **Hockey's list stops at 32 games and soccer's at 64, before the
+    backend's own caps (found 2026-12-22; the limits are older).** Both
+    extractors collect into a fixed list (`LIST_MAX` in
+    `crates/scoreboard-espn/src/hockey.rs` and `soccer.rs`), so the NHL can
+    never reach the 48 rows a league may send. No NHL day has more than 16
+    games. What it means is that the cap which prefers games in play
+    (`encode_game_list`) never gets to choose for a hockey list that is too
+    long: the extractor's limit goes by feed order.
+165. **Static RAM was not measured after the list cutover (2026-12-22).** The
+    figures in BUDGET.md and KNOB.md, 314,736 bytes published, are the
+    wiring step's (`5c4c5d6`). The commit after it (`50e84b6`) removes the
+    version-2 reader and should cost nothing. Measure the image that is to be
+    released, with the publish environment, before it is.

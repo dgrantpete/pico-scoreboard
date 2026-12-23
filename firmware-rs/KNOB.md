@@ -1,16 +1,17 @@
 # The knob, the slate screen and the wire changes behind them
 
-**Status, 2026-12-21.** The input firmware is written and proven on hardware.
-The gestures (section 4) are built, host-tested and compiled, not yet tried on
-the real knob. The hardware description (section 8) is built on both ends,
-host-tested and compiled, and **has not run on a board**; its device side is
-not committed. The slate screen and the wire changes are decided and not
-built. Sections 2 and 4 are committed. One release has shipped ahead of them
-(`2026.12.21-9c34c54`, section 7). This file is the record of what was decided
-and why, and the order of what is left; the figures and byte layouts are in
-the proposal page, https://claude.ai/artifact/2KqwHCUrpM1vh56omBoCuX
-(private to the owner; revision 3), which this file summarises and does not
-replace.
+**Status, 2026-12-22.** The input firmware (section 2) is proven on hardware
+and released. So is the first form of the gestures, in which a turn walked the
+board. The list of games, the
+wire changes behind it and the request savings (sections 3 to 6) are built on
+the branch `slate-release`. **They are host-tested and compiled, no board has
+run any of it, and nothing of it is released**; section 7 has what comes
+first, and the questions that wait for the owner. The hardware description
+(section 8) is released, and section 10 says what of it has run on hardware.
+This file is the record of what was decided and why, what was built, and the
+order of what is left. The proposal page the owner approved, with its figures,
+is https://claude.ai/artifact/2KqwHCUrpM1vh56omBoCuX (private to the owner;
+revision 3). Where it and this file differ, this file says what the code does.
 
 ## 1. What this is for
 
@@ -18,8 +19,8 @@ A unit with a rotary encoder in place of the two buttons: the first is the
 hand-wired board for the owner's father (Christmas 2026), and the controller
 PCB takes either. A knob has direction and speed, which two buttons do not, so
 it can pick a game out of a day's slate instead of stepping through it. That
-needs one new screen, and the screen needs data the device does not have
-today: a games list carries only an id and a state for each game.
+needs one new screen, and the screen needed data the device did not have: a
+games list carried only an id and a state for each game.
 
 ## 2. Input firmware (built, proven, committed in `b65c609`)
 
@@ -96,50 +97,61 @@ own state machine: 25 of 32 instruction words.
   bench board is described like any other unit: a row in the backend's
   table, or `PUT /api/hardware` on the board itself (section 8).
 
-## 3. Gestures (decided)
+## 3. Gestures (built)
 
-| Gesture | On a game screen | On the slate |
+| Gesture | On a game screen | On the list of games |
 |---|---|---|
-| Turn one click | The slate opens with the frame one row past the game showing: right is next, left is previous | The frame moves one row; nothing is fetched |
-| Stop for about 1.2 s | | Jump to the framed game, pinned |
-| Press | Toggle pinned / auto-rotation | Jump now |
-| Long press | Open the menu | Close the slate, open the menu |
+| Turn one click | The list opens with the frame one row past the game showing: right is next, left is previous | The frame moves one row; nothing is fetched for it |
+| Stop for 1.2 s | | Jump to the framed game, pinned |
+| Press | Toggle pinned / auto-rotation | Jump now, pinned |
+| Long press | Open the menu | Close the list without a jump, open the menu |
 
 In the menu, turning moves, pressing selects, and a long press or a timeout
 saves and leaves. Brightness is a menu item (the father's unit has no light
-sensor). Every turn ends pinned. No press-and-turn and no double press: both
+sensor). Every jump that completes ends pinned; one that does not leaves the
+board as it was, pinned or rotating. No press-and-turn and no double press: both
 are hard to discover, and a double press delays every single press.
 
-## 4. Turns and presses that do something (built 2026-12-20 and 21, committed in `b65c609` and `5696c85`)
+A two-button unit has no way to open the list, but the idle list (section 5)
+comes up on it by itself. While it is up, button A short opens the next
+game's card at once and leaves the pin as it is, button B short opens the
+framed game's card pinned, and the long presses do what they always do and
+close the list.
 
-Built, host-tested and compiled for the bench board. **Not yet run on the
-knob.** No backend change. The gesture table for both kinds of unit is in
-`scoreboard_input::menu`'s module docs.
+## 4. Turns and presses that do something (built)
 
-1. **The gestures of section 3, without the slate.** With the menu closed a
-   turn walks the day's games and pins the board; a short press pins or
-   releases, with the padlock toast button B gives; a long press opens the
-   menu. In the menu a turn moves the cursor either way, a press selects, and
-   a long press, DONE or the 10 s timeout saves and closes. A menu the knob
-   opens has a `BRIGHTNESS` row above the leagues; the buttons' menu is as it
-   was. A press on that row hands it the knob (owner, 2026-12-21): until the
-   next press a turn changes the brightness and the cursor stays, one click
-   for 5 of the setting's 100, so one turn of the knob is the whole range.
-   It stops at 5 and at 100 and does not wrap. The panel follows as the knob
-   turns, a long press saves and closes from either state, and there is
-   still one flash write, at the close.
+Two pieces of work. The first (`b65c609`, `5696c85`) made a turn walk the
+board itself, and is in the release `2026.12.23-c9a227f`. The second
+(`5cf42a8`, `5c4c5d6`, on the branch `slate-release`, unreleased) put the
+list between the hand and the board: a turn moves a frame, and the board
+moves when a game is chosen. What follows is the second. The gesture table
+for both kinds of unit is in `scoreboard_input::menu`'s module docs.
+
+1. **With the menu closed** a turn opens or moves the list; a short press
+   goes to the framed game, or with no list up pins or releases, with the
+   padlock toast button B gives; a long press opens the menu. In the menu a
+   turn moves the cursor either way, a press selects, and a long press, DONE
+   or the 10 s timeout saves and closes. A menu the knob opens has a
+   `BRIGHTNESS` row above the leagues; the buttons' menu is as it was. A
+   press on that row hands it the knob (owner, 2026-12-21): until the next
+   press a turn changes the brightness and the cursor stays, one click for 5
+   of the setting's 100, so one turn of the knob is the whole range. It stops
+   at 5 and at 100 and does not wrap. The panel follows as the knob turns, a
+   long press saves and closes from either state, and there is still one
+   flash write, at the close.
 2. **A turn is heard while a request is in flight.** Every wait on the
    network listens (`poller::Board::hear`). The loop's state is split into
    what a request borrows and the board a command changes, so there is still
-   one owner and no lock. Nothing is cancelled: an answer for a game the
-   board has left is dropped. The update check and an install do not listen.
-   Every decision the loop makes between two requests is in one host-tested
-   type, `scoreboard_model::poll::Course`, which the tests drive through the
-   same calls the firmware makes; the firmware's loop is the requests, the
-   toasts and the order of those calls.
+   one owner and no lock. An answer for a game the board has left is dropped.
+   One request can be cut short: a list asked for because the list was opened
+   by hand, if it is still out when the jump is due (`Board::hear_in_pass`).
+   The update check and an install do not listen. Every decision the loop
+   makes between two requests is in one host-tested type,
+   `scoreboard_model::poll::Course`, which the tests drive through the same
+   calls the firmware makes; the firmware's loop is the requests, the toasts
+   and the order of those calls.
 3. **Turns add up.** The driver sends the knob's position, and a newer
    position replaces an unread one without losing a click (`menu::Position`).
-   `Command::Turn` is gone.
 4. **A pinned board keeps its lists fresh** on a clock of their own
    (`poll::Pacer`): every five minutes, and once more on the tick after its
    game's detail first answers 404 (once for each absence, not at every
@@ -150,57 +162,50 @@ knob.** No backend change. The gesture table for both kinds of unit is in
    baseball game out of its list, and answers 404 for it, for as long as
    rain has stopped it, and a list that will not decode names no game. The
    board stays on the game with its last screen up, the game's detail is
-   still the one request each poll makes, and play that resumes is on the
-   panel at the next poll with nothing touched. When the game has been
-   absent for three hours without a break (`poll::PIN_ABSENCE_MS`) the pin
-   is released, without a toast, and the rotation resumes from its top.
-   This is BACKLOG 133, and two-button units get it too.
+   still asked for at each poll, and play that resumes is on the panel at the
+   next poll with nothing touched. When the game has been absent for three
+   hours without a break (`poll::PIN_ABSENCE_MS`) the pin is released,
+   without a toast, and the rotation resumes from its top. This is BACKLOG
+   133, and two-button units get it too.
 5. **The order is in play, still to start, finished** (`Slate`). The
    rotation still shows only the games in play while there are any; the knob
-   walks all of them.
+   walks every game that has a row.
 
-**Chosen where section 3 was silent; each is the owner's to overrule.**
+**Chosen where section 3 was silent; each is the owner's to overrule.** These
+are about the board and the menu. The list's own are in section 5.
 
-- A turn is fetched once, when the knob has rested 300 ms
-  (`poll::TURN_SETTLE_MS`). Until then each click moves the board's place
-  and the spinner is up. A turn does not refresh the lists.
 - A poll that falls due while the knob is turning waits for the knob to
   rest, but only until the turn is five seconds old
   (`poll::TURN_HOLD_MS`, `Course::wake`). After that the board polls on its
-  own clock through the turn, asking for the game it is on at that moment,
-  and the turn is still fetched when it rests. A hand never gets that far;
-  an encoder whose contacts chatter never rests, and without the limit it
-  would stop the polls and the update check for good.
+  own clock through the turn, for the game whose card is under the list, and
+  the turn is still fetched when it rests. A person reading down a long list
+  gets that far and sees nothing of it; an encoder whose contacts chatter
+  never rests, and without the limit it would stop the polls and the update
+  check for good.
 - A tick whose fetch was held back for a turn that began while it was in
   flight is no poll: it neither ends a run of failed polls nor adds to one
   (`poll::Tick::HeldBack`).
 - A turn counts from the game on the panel. The board's place can be a game
   ahead of it, while a rotation's fetch is out or after a fetch that failed,
   and a click counted from there would land one game past the one meant.
-  Once the panel has gone to `no games` there is no such game: the next
-  turn counts from the board's place, and a pin is not sent back to the
-  game that was up before the day emptied (`Course::target`).
-- If the fetch for the game a knob stopped on fails, the choice stands, the
-  spinner comes down and the next poll asks again: what a failed skip does,
-  and every failed poll. If it answers 404 the game is not on the backend
-  and was never on the panel, so the pin does not stay on it: it goes back
-  to the game the panel shows, pinned, and that game is polled again from
-  the next poll (`Course::answered`, `Slate::pin_to`). The lists are looked
-  at once, early, which takes a game that has really gone out of the walk.
-  A skip that moves a pinned board onto such a game is put back the same
-  way, and so is a pin pressed while the rotation is fetching one. So a pin
-  only ever holds a game whose last screen is the one that is up. If the
-  panel's game was itself being held when the board was turned off it, it
-  is held again, and its three hours start over.
-- A turn wraps at either end of the day. With one game it pins that game and
-  refetches it; with none it does nothing.
-- A turn shows no padlock: every turn ends pinned, and a toast over each
+  Once the panel has gone to `no games` there is no such game, and a pin is
+  not sent back to the game that was up before the day emptied
+  (`Course::target`).
+- A pin only ever holds a game whose last screen is the one that is up. A
+  skip that moves a pinned board onto a game that answers 404 is put back on
+  the panel's game, and so is a pin pressed while the rotation is fetching
+  such a game (`Course::answered`, `Slate::pin_to`). The lists are looked at
+  once, early, which takes a game that has really gone out of the walk. If
+  the panel's game was itself being held when a skip moved the board off it,
+  it is held again, and its three hours start over. A jump that comes to
+  nothing does not restart them.
+- A jump shows no padlock: a completed jump ends pinned, and a toast over each
   game chosen would be in the way. The press that releases the pin shows
   one.
 - A game a pin is holding has a place of its own after the day's last game,
-  outside the rotation: one click on from it is the top of the day and one
-  back is the last game. Turning or skipping off it lets it go, and it
-  cannot be turned back to while no list has it.
+  outside the rotation, and no row: one click on from it is the first row and
+  one back is the last. Once the board has gone to another game it cannot be
+  turned back to while no list has it.
 - The three hours run from the first look at the lists that does not find
   the game, and are checked at each look after, so the release can come up
   to five minutes past them. A list that names the game again, or a detail
@@ -211,7 +216,7 @@ knob.** No backend change. The gesture table for both kinds of unit is in
 - A pin released by hand during an absence leaves the last screen up until
   the rotation's next step, usually the next poll, which is the top of the
   rotation.
-- A game the knob stopped on gets a full dwell before the rotation moves
+- A game chosen from the list gets a full dwell before the rotation moves
   on, if the pin is released by hand.
 - A poll that is answered and has nothing to put on the panel, a 404 or an
   answer for a game the board has since left, takes the error screen down
@@ -240,112 +245,362 @@ knob.** No backend change. The gesture table for both kinds of unit is in
   levels there: 5 and 10 are both the duty floor (13 of 255), and the next
   few clicks are small (14, 15, 17, 19, 23, 28).
 - An event clip on screen takes a turn, as it takes a press. Today that is
-  only the clicks read as it is dismissed; the turn's later clicks walk the
-  games (BACKLOG 138).
-- The crest warmer still warms only the games the rotation visits, so a
-  turn onto another game fetches its own two crests.
+  only the clicks read as it is dismissed; the turn's later clicks open the
+  list and move its frame (BACKLOG 138).
+- The crest warmer warms only the games the rotation visits, so a jump to
+  another game fetches its own two crests.
 
-**Two-button units change in five ways**, all from items 2, 4 and 5. A press
-is acted on when it lands and not a request later. A press during a skip is
-rejected with the dimmed toast, where it used to queue a second skip (what
-`tests/burst.rs` has always described). Games still to start rotate before
-finished ones. A locked board refreshes its lists, holds its game when
-another starts and while no list names it, and unlocks when its game has
-been gone for three hours. And when the game on the panel drops out of the
-rotation or leaves the day, the next rotation or skip lands on the
-rotation's first game, where it used to land on its second (BACKLOG 137).
+**Two-button units changed in five ways with the first piece**, all from
+items 2, 4 and 5. A press is acted on when it lands and not a request later.
+A press during a skip is rejected with the dimmed toast, where it used to
+queue a second skip (what `tests/burst.rs` has always described). Games still
+to start rotate before finished ones. A locked board refreshes its lists,
+holds its game when another starts and while no list names it, and unlocks
+when its game has been gone for three hours. And when the game on the panel
+drops out of the rotation or leaves the day, the next rotation or skip lands
+on the rotation's first game, where it used to land on its second (BACKLOG
+137). The second piece adds the idle list and the request savings.
 
-**Evidence.** Host tests: `scoreboard-model` 272 (the slate's order, turns,
-pins and held games; `TurnSettle`; `Pacer`; `Course`, driven tick by tick
-against a stand-in backend, through a rain delay, an outage and the three
-hours; and the error screen coming down, in the store and beside the
-course) and `scoreboard-input` 136 + 4 + 9 (the menu under a knob
-and its brightness adjustment, `Position`, `SetBrightness`, and
-`tests/knob.rs`, which follows a turn from the driver's report to its one
-fetch through the menu and the real `Course`, and states which way a
-positive turn goes). Two golden screens were
-added, `menu_knob` and `menu_knob_adjusting`, and no existing frame changed.
-The default image, the boot-integrated image and the bench knob image build,
-and clippy is clean on stable and on 1.100.1. The poller's task arena is
-17,000 B, up 128, and a snapshot is 3,776 B, up 8, for the number a menu row
-can now show. Not covered by any host test: `Board::hear` itself, that the
-firmware makes `Course`'s calls in the order the tests do, and its two
-calls of `Store::lift_error`.
-**None of it has run on the father's board:** how the 300 ms rest feels,
-whether the spinner is the right answer to a click, and how the brightness
-follows the knob, at the dim end above all, are for the bench.
+**Evidence.** Host tests only, at `50e84b6`: 1,610 in the workspace, all
+passing, of which `scoreboard-model` has 378 (265 in the crate, and
+`browse`, `savings`, `slate_rows`, `slate_view` and `warmer` beside it) and
+`scoreboard-input` 152 (137, `burst` 4, `knob` 11). They drive the real
+`Course` tick by tick against stand-in backends, with loops written for the
+tests that make the firmware's calls; BACKLOG 163 lists what those loops do
+not copy.
 
-## 5. The slate screen (decided)
+## 5. The list of games (built, never run on a board)
 
-- **Layout.** Six rows of 10 pixels in `spleen_5x8`, from y = 2 to y = 61.
-  A row is: status icon (3x6, outside the frame), away colour chip (3x6) and
-  abbreviation, away score right-aligned, home chip, abbreviation and score,
-  status at the right, and a scrollbar at the right edge when there are more
-  games than rows. Exact columns are in the proposal's geometry table.
+The proposal called it the slate screen, and the code still does:
+`crates/scoreboard-render/src/slate.rs` draws it,
+`crates/scoreboard-model/src/browse.rs` holds where it is, and `Course` in
+`poll.rs` decides everything it does.
+
+- **Layout.** Six rows of 10 pixels in `spleen_5x8`, from y = 2 to y = 61;
+  fewer than six games sit in the middle. A row is: status icon (3x6, outside
+  the frame), away colour chip (3x6) and abbreviation, away score
+  right-aligned, home chip, abbreviation and score, status at the right, and
+  a scrollbar at the right edge when there are more games than rows. The
+  columns are constants at the top of `slate.rs`, pinned to exact pixels by
+  its tests. An abbreviation shows five glyphs, or as many as fit before its
+  score.
 - **States by form, not only colour.** In play: a green play triangle, white
-  scores, the period in green. Live but stopped (halftime, intermission,
-  delay): a green pause mark. Still to start: no icon, no scores, the start
-  time. Finished: no icon, the loser greyed, `F`, `F/OT` or `F/SO`.
-- **Words are the game screens' words.** `Q1` to `Q4` for basketball and
-  football, `1ST` `2ND` `3RD` for hockey, `HALF`; soccer shows the half and
-  never the minute. Glyphs may touch the cursor frame: the owner relaxed his
-  dark-gap rule for this screen on purpose.
-- **Cursor.** A one-pixel yellow frame, and yellow means nothing else here.
-  Its bottom line drains during the dwell so the jump is not a surprise.
+  scores, the period in green. Live but stopped: a green pause mark. Still to
+  start: no icon, no scores, the start time, or the weekday if it is not
+  today, or nothing while the unit has no UTC offset. Finished: no icon and
+  the loser greyed; a game that ended level greys neither. Called off: no
+  icon, no scores, the word in grey.
+- **Words are the game screens' words**, in at most five glyphs, written by
+  the backend (`crates/scoreboard-espn/src/row.rs`):
+
+  | Sport | In play | Stopped | Finished |
+  |---|---|---|---|
+  | NBA | `Q1` to `Q4`, `OT`, `2OT` | halftime `HALF`; a break keeps the period | `FINAL`, `F/OT`, `F/2OT` |
+  | NFL, college football | `Q1` to `Q4`, `OT`, `2OT` | halftime `HT`; a break keeps the period | `FINAL`, `F/OT`, `F/2OT` |
+  | College basketball | `1ST`, `2ND`, `OT` | halftime `HALF`; a break keeps the period | `FINAL`, `F/OT` |
+  | NHL | `1ST` to `3RD`, `OT`, then `SO`, or `2OT` in the playoffs | the period just played | `FINAL`, `F/OT`, `F/SO`, `F/2OT` |
+  | MLB | the inning, with an arrow for its top or bottom | never | `FINAL`, `F/10` and up |
+  | Soccer | `1ST`, `2ND`, `ET`, `PENS`, never the minute | `HT`; other breaks keep the phase | `FT`, `AET`, `PENS` |
+
+  Postponed is `PPD` and cancelled `CANC` in every sport. Glyphs may touch
+  the cursor frame: the owner relaxed his dark-gap rule for this screen on
+  purpose.
+- **Cursor.** A one-pixel frame in the accent colour, yellow by default, and
+  nothing else on the screen uses it. Its bottom line drains from the right
+  during the 1.2 s dwell, so the jump is not a surprise.
+- **Scrolling.** The list opens with the game being left on the third row
+  where the ends allow it. The frame walks down to the fifth row, or up to
+  the second, and then the list moves under it. Both ends wrap.
 - **No league cue, no idle animation.** Look-alike colour chips are accepted.
 - **Loading.** On a jump the list dims to half and the chosen row's frame
-  pulses at once; after 300 ms a small spinner replaces that row's status.
-  The game screen replaces the list in one commit when the detail and both
-  crests are in.
-- **Idle.** When nothing is in play, game cards alternate with the slate: a
-  card, then the slate with the frame on that game, the frame cross-fades to
-  the next game and lingers, then that game's card (about 6 s of slate inside
-  each 60 s; starting values for the bench). With games in play the cards cut
-  directly and the slate is one click away. The pregame and final cards stay:
-  they are what a chosen game looks like.
-- **Cost.** About 3.3 KB of RAM by estimate, not measured; BUDGET.md has
-  about 1.4 KB above its 40 % floor after that.
+  pulses at once; after 300 ms (`SLATE_SPINNER_DELAY_MS`) a small spinner
+  replaces that row's status. The game screen replaces the list in one commit
+  when the detail and both crests are in.
+- **The order holds still while the list is open** (`Slate::freeze`). Scores
+  and periods change in place; games that join, leave or change group wait
+  for the list to close.
+- **Idle.** When nothing is in play, the board is not pinned and the rotation
+  period is at least 12 s, each step of the rotation passes through the list:
+  6 s before the step is due the list replaces the card with the frame on
+  that game, after 1.5 s the frame cross-fades to the next one in 250 ms, and
+  at the step's own time that game's card opens. The 6 s come out of the
+  card's time, so a lap of the day takes as long as it did. The step's
+  requests are made behind the list; if the card is late the list waits for
+  it, a minute at most. A turn takes the list over from the row the frame is
+  on. If the refresh finds a game in play the list closes and the board goes
+  to that game. With games in play the cards cut directly and the list is one
+  click away. The pregame and final cards stay: they are what a chosen game
+  looks like.
 
-## 6. Wire and backend changes (decided, one breaking release)
+**Choices made while building it; each is the owner's to overrule.**
 
-- **The rows ride the existing games list.** No new route and no `ext`
-  negotiation: the list format changes outright (list version 3). A row
-  carries both teams' abbreviations and colours, scores, start time and
-  status, about 36 bytes a game. The backend makes no new ESPN request: the
-  league scoreboard it already fetches and caches for 5 s holds all of it.
-  Rows are capped at 48 a league (live first, then upcoming, then finished) so
-  the largest college Saturday fits the 4,096-byte buffer, and the device
-  keeps at most 64 rows.
-- **Basketball loses its `ext` levels.** One detail format, identical to
-  today's level-2 bytes with every block required. Fielded firmware already
-  asks for level 2 and keeps working; only new firmware against a rolled-back
-  backend fails.
-- **Two request savings, in the same release.** Leagues with nothing in play
-  and cards that cannot change are asked every 5 minutes, not every poll: an
-  idle six-league board goes from about 8 requests a minute to about 2.
+- *Choice:* the durations: 1.2 s dwell (`poll::TURN_SETTLE_MS`), 6 s idle
+  list, 1.5 s rest and 12 s shortest rotation (`IDLE_LIST_MS`,
+  `IDLE_REST_MS`, `IDLE_MIN_ROTATION_MS` in `browse.rs`), 60 s wait for a
+  late card (`IDLE_PATIENCE_MS`), and a pulse of 800 ms. All are starting
+  values for the bench.
+- *Choice:* games without a row are not stopped on and not counted. With no
+  rows at all a turn does nothing.
+- *Choice:* a jump that fails, or finds the game gone, gives the list back
+  with the frame where it was and tries nothing by itself. A press tries
+  again. Untouched, the list closes after ten seconds (`LIST_PATIENCE_MS`).
+- *Choice:* a turn while a game loads takes the choice back and moves the
+  frame on from there.
+- *Choice:* only a jump that completes changes the pin. One that fails, finds
+  its game gone, is taken back by a turn or is overtaken by a skip leaves the
+  board as it was before: on the panel's game, pinned if it was pinned and
+  rotating if it was not (`Course::undo_jump`). So does closing the list
+  without a jump. A game the pin was holding through an absence is held
+  still, and its three hours run on from when they began. If the
+  menu has closed the list with the jump still out and the board is then
+  pinned or released by hand, that is what it goes back to.
+- *Choice:* closing the list without a jump gives the card its whole dwell
+  again.
+- *Choice:* a game already loading when the menu opens still arrives, under
+  the menu.
+- *Choice:* a turn on the error screen opens the list over it. The idle list
+  never covers an error.
+- *Choice:* in the idle list's first 1.5 s, while the frame is still on the
+  old game, button A means the next game, and button B and the knob's press
+  mean the framed one.
+- *Choice:* if the next game's detail answers 404, the idle list closes on
+  the old card. A step to or from a game without a row is a direct cut.
+- *Choice:* when a game starts, the old card is up again for the length of
+  one fetch before the new game's.
+- *Choice:* a list whose framed game loses its row closes.
+- *Choice:* a pin whose three hours run out while the list is open is
+  released at the next look at the lists after it closes.
+- *Choice:* a pregame's and a called-off game's scores are sent as 0 and not
+  drawn, and ten or more overtimes read `F/OT`.
+- *Choice:* an MLB arrow sits one dark column left of its inning, in the same
+  green.
+- *Choice:* crest warming stops when the idle list is due.
+- *Choice:* the frame-time probe reports the list as a screen of its own.
+
+**Cost, measured in the build.** The published image has 314,736 B of static
+RAM, 4,752 B under the 40 % ceiling, as of `5c4c5d6`; before this work a bench build had
+315,508 B, and 3,072 B of what the published image saves is its smaller debug
+buffer. The image is 1,339,452 B, 85.2 % of its partition. The screen's
+22,752 B of flash have not been explained (BACKLOG 158). BUDGET.md has the
+steps. Frame time with the list up has not been measured.
+
+## 6. Wire and backend changes (built, one breaking release)
+
+- **The rows ride the existing games list**, which is now list version 3
+  (`crates/scoreboard-wire/src/games.rs`, the layout table; SPEC section 3).
+  No new route and no negotiation. Version 2 is deleted at both ends. A game
+  is 12 bytes without a row and at most 60 with one, at today's nine-digit
+  ids. A row carries both teams' abbreviations and colours, scores, start
+  time and status, with flags for play stopped, the inning arrow and a game
+  called off. The backend makes no new ESPN request: the league scoreboard it
+  already fetches and caches for 5 s holds all of it.
+- **Caps.** The backend sends rows for at most 48 games a league and a body
+  of at most 3,584 bytes, dropping the least urgent rows first (finished,
+  then to start), and logs what it dropped (`encode_game_list` in
+  `backend/src/shared/wire.rs`). The device keeps 64 rows across all leagues
+  and 160 games. A game without a row still rotates, pins and polls.
+- **The tag** is a hash of the body, so it changes with every field a row
+  shows. A list of a league in play therefore comes back whole more often
+  than it did; the proposal estimates how often, and nobody has measured it.
+  The version byte is in the hash, so a unit that cannot read version 3 is
+  never answered 304. The JSON list has a tag of its own, over its own body.
+  That departs from the plan, which had one tag for both, on purpose: the
+  packed list leaves out rows that the JSON list still shows, and under its
+  tag a browser would be told that a score in one of those had not changed.
+- **A game never leaves the list because its row is bad.** Two older ways to
+  lose a whole game are still there (BACKLOG 156).
+- **Basketball lost its `ext` levels.** One detail format, byte for byte what
+  level 2 was, every block required. Released Rust firmware asks for level 2,
+  the backend ignores the parameter, and those units go on reading
+  basketball. New firmware against a rolled-back backend fails, for
+  basketball and for every list (section 7). **The frozen MicroPython firmware reads
+  neither the longer basketball payload nor list version 3**: a unit still
+  running it loses basketball, and with the list every score, for good.
+- **The crest warmer reads the rows.** It no longer fetches a game's detail
+  to learn who is playing (BACKLOG 86).
+- **Two request savings.** Both are the device's alone (`Slate::quiet`,
+  `Slate::settled`, `Course` in `poll.rs`):
+  - *Quiet leagues.* A rotating board asks for a league's list every five
+    minutes, and not at every rotation, while nothing in it can change: no
+    game in play, none due to start within ten minutes or at an unknown time,
+    and no game in play that has gone missing in the last three hours, which
+    is what a rain delay looks like from here.
+  - *Settled cards.* The card of a game that is over, called off or more than
+    ten minutes from its start is fetched when it opens and then every five
+    minutes, on a pinned board too. The list's word is not enough: while the
+    card's own detail, as last committed, still shows the game in play, it
+    keeps its normal poll. Two backend machines can disagree for a while, and
+    otherwise the last in-play screen could stay up for five minutes.
+  - Both are off from boot until a poll has worked, and again after any
+    failed poll, any list request that failed, any request still unanswered
+    at a tick, and a change of UTC offset. So five failed polls still take
+    two minutes, and the error screen and its update check come no later. The
+    quiet rule and a pregame's settled card also need the clock to have
+    synced.
+
+  Requests a minute, six leagues, default cadence, counted over a simulated
+  hour (`the_requests_of_an_hour`, `tests/savings.rs`). Crests, the clock and
+  update checks are not in them:
+
+  | Board | Before | Now |
+  |---|---:|---:|
+  | Nothing in play, rotating | 8 | 2.2 |
+  | Nothing in play, pinned on a final | 3.2 | 1.4 |
+  | Four leagues in play, rotating | 8 | 6.4 |
+  | Six leagues in play, rotating | 8 | 8 |
+  | Four in play, pinned on a game in play | 3.2 | 3.2 |
+
+  What it costs, the longest time from a game's start to the board knowing,
+  over simulated starts one second apart, with the backend's 5 s cache in it:
+
+  | Case | Worst case |
+  |---|---:|
+  | A game that starts at its time or late | 64 s |
+  | A game that starts unannounced, 60 s rotation | 304 s |
+  | The same, 59 s rotation (five minutes is then no whole number of steps) | 358 s |
+  | A pinned pregame card | 34 s |
+
+- **Opening the list by hand refreshes it once**, in the dwell, so the scores
+  a person reads are the newest (`Course::begin_refresh`). The request gives
+  way to the jump.
 - **The owner's constraint:** calls are fine where needed, but cache
   short-term wherever possible, on the device and on the backend.
+
+**Choices made while building it; each is the owner's to overrule.**
+
+- *Choice:* a pinned board refreshes every league's list every five minutes,
+  quiet or not. The proposal had 60 seconds (see the questions below).
+- *Choice:* opening the list skips quiet leagues heard from within five
+  minutes, and makes no second pass if one is already out.
+- *Choice:* a press, a skip or a jump always fetches, even a settled game.
+- *Choice:* a league that lost a game in play is asked at the full pace for
+  the whole three hours, even if the game returns and finishes. A list that
+  will not decode can set this off.
+- *Choice:* a called-off game keeps the state ESPN files it under. Its place
+  in the order is that state's.
+- *Choice:* a manual timezone change shows on the card at the next poll.
+- *Choice:* a tick with no game to poll and a request still unanswered asks
+  for the time, so that one lost request on a quiet day cannot reach the
+  watchdog's limit. That gap is older than this work.
+- *Choice:* a list request cut short for a jump drops its connection.
+- *Choice:* an abbreviation over eight bytes is cut by the backend with a
+  warning. A game id over ten bytes is skipped by the device with an error
+  line, never cut.
 
 ## 7. Releases
 
 1. **Done: `2026.12.21-9c34c54`, stable and dev.** Update checks hourly, and
    one check when the error screen first goes up. It had to ship first: a
    faster check only shortens an outage if the boards already have it.
-2. **Next: everything else, together, once clean.** The new input programs
-   on every unit, the knob behaviour, the slate, the list format, basketball
-   without `ext`, the request savings, and the hardware description. The
-   hardware description adds its own conditions, and they come first: both
-   rehearsals of section 8, a row in the device table for every fielded chip
-   ID, and the backend deployed in the same step as an image whose sidecar
-   says it reads descriptions. Before
-   it: run the new button program on a real two-button unit (the hardware
-   proof of 2026-12-20 was the knob board only: one button machine beside the
-   encoder, never two button machines together); confirm from the backend's `fw device request` log lines that every
-   fielded board reports `2026.12.21-9c34c54`, and rehearse on a bench board
-   what old firmware does when the list changes (traced in the code only:
-   error screen after five failed polls, update checks carry on). The backend
-   and the firmware go out in one deploy; boards then lose scores for about
-   five minutes each.
+2. **Done: `2026.12.23-c9a227f`, stable and dev.** The input programs of
+   section 2, the first piece of section 4, and the hardware description
+   (section 8).
+3. **Next, not made: the list release.** Sections 3 to 6 and the timezone
+   change (section 8a), commits `b0c073a` to `50e84b6` on the branch
+   `slate-release` and the fixes from the review after them. Nothing of it has been published or deployed. **None of
+   this code has run on a board: it is host-tested, linted and compiled.**
+   The backend and the firmware must go out in one deploy, because the
+   released firmware cannot read list version 3 and the new firmware reads
+   nothing else.
+
+**What the released firmware does when the list changes.** Its decoder
+refuses every version-3 body at the first byte (tested on a copy of the
+released source, `crates/scoreboard-wire/tests/fielded_list.rs`); the rest is
+read in the code and not run.
+
+- *Rotating:* its last card stays up while each poll fails. The fifth failure
+  makes the update check, then puts the error screen up. Estimated at four to
+  five minutes from the deploy to scores again.
+- *Pinned:* no error screen. Its own game goes on being polled and shown, and
+  it learns of the update from the hourly check. So up to an hour on one
+  game, then the length of an install, about 100 seconds by the drill-day
+  times.
+- *Pinned after the change:* on a rotating board, a press of the pin button
+  after its first failed list pass shows `no games`. The lists have been
+  emptied and a pinned board does not need them, so each poll then counts as
+  a good one: the count of failures goes back to nothing, the early update
+  check is never made, and the unit waits for its hourly one.
+- *Updates switched off:* it stays on the error screen. It asks for no
+  update, early or hourly, until somebody switches them on.
+- *While the deploy is rolling:* old and new backend machines both answer for
+  a while. One league that an old machine answers makes the whole pass good
+  and the count of failures start again, so the fifth failure comes later.
+
+**What the new firmware does if the backend is rolled back.** It refuses a
+version-2 list as the old firmware refuses a version-3 one, so every updated
+unit goes through the same sequence in the other direction: failed polls, the
+update check, the old image installed from the rolled-back backend. Read in
+the code and not run. It can start later than at the cutover: a pass that
+asked only some of the leagues and got none is not a failed poll, so a
+rotating board goes on with the games of its quiet leagues until their five
+minutes are up.
+
+**Before it is made:**
+
+- [ ] The questions below answered, the MicroPython one above all.
+- [ ] Every fielded unit seen on `2026.12.23-c9a227f` in the backend's
+      `fw device request` lines.
+- [ ] The hop rehearsed on staging with the bare Pico: today's released pair
+      first, a mock day with games in play, then the new pair deployed; once
+      rotating and once pinned. Record the first failure, the fifth, the
+      check, the install and the confirmation.
+- [ ] The mock run through nothing in play, a game that starts between two
+      slow polls, a postponed game and 70 games in one league, with the
+      requests counted against section 6.
+- [ ] Staging rolled back to the released pair, and the unit seen to follow.
+      That is the way out in production.
+- [ ] The button program run on a real two-button unit, if it has not been:
+      the hardware proof of 2026-12-20 was one button machine beside the
+      encoder, never two together.
+- [ ] A clean tree, `publish-fw --channel stable --deploy` at a quiet hour,
+      and every Fly machine on the new release before walking away (BACKLOG
+      88).
+
+**After it is made: read each unit's timezone from the backend's log.** The
+backend writes one `time served` line for each answer to `/time`, with the
+unit's `device_id` and the `utc_offset` it was given, in seconds (`-` where
+there is none), and no network address. The new firmware names itself on that
+request (`X-Device-Id`), as it starts and then hourly; older firmware does not
+and shows as `-`. Compare each unit's offset with where the unit is. The
+lookup places a network address and can be wrong, and nothing remote can
+correct it: somebody at the unit has to set the override on its settings page.
+The line says what the lookup answered, not whether an override is set over
+it.
+
+**First on a board** (a `diag` build, a panel, the new backend). The gestures
+can be made with no knob: `python tools/diag.py --host HOST knob 1`, `knob
+short`, `knob long` (SPEC section 12).
+
+1. `knob 1`: frame time and overruns with the list up, which is redrawn every
+   frame for as long as it is open, above all while a game loads.
+2. Rest until it jumps; press to jump; turn while it loads; a jump that
+   fails.
+3. Open the list on a slow network: the jump still arrives and the requests
+   after it work.
+4. A pinned final for fifteen minutes or more, once with a lost request: no
+   reset.
+5. The idle rotation through the list.
+
+Only the panel can say how the dwell feels, whether the pulse and the idle
+timings are right, and how the rows read across a room.
+
+### Questions for the owner (open)
+
+1. **Does any unit still run the frozen MicroPython firmware?** This release
+   ends its scores for good: basketball because the payload grew, every
+   league because the list changed. It cannot be rebuilt to follow.
+2. **Should a unit without a knob show the idle list?** Built as yes, on
+   every unit: one constant, `IDLE_LIST` in `poll.rs`, and
+   `Course::set_idle_list` to tie it to having a knob.
+3. **How fresh should the lists be on a pinned board?** Built as every five
+   minutes, plus one refresh when the list is opened by hand. The approved
+   proposal said 60 seconds, which is 6.4 requests a minute in place of 3.2
+   with four leagues in play.
+4. **`PPD` and `CANC` for called-off games?** Built, not confirmed, and not
+   in the proposal's table of words. They are written in one place,
+   `called_off_word` in `row.rs`.
+5. **An evening on the father's board before the release?** Nobody has turned
+   a real knob through the list.
 
 ## 8. The hardware description (built 2026-12-21, never run on a board)
 
@@ -457,21 +712,27 @@ been flashed to anything.
 
 ## 8a. What this still waits on
 
-- **Timezone.** Built 2026-12-22, not yet run on a unit. The offset comes
-  from the backend's IP lookup, or from the manual override if one is set;
-  the settings page no longer posts the browser's timezone.
-- **The father's unit before it is given:** real backend address (it holds
-  the staging one), its name, and a published image.
+- **Timezone.** Built 2026-12-22 (`2d7716f`), not yet run on a unit; it goes
+  out with the list release. The offset is the manual override if one is set,
+  otherwise the backend's IP lookup, asked for hourly; the settings page no
+  longer posts the browser's timezone.
+- **The father's unit before it is given:** its name, and a published image.
+  It has pointed at the production backend since 2026-12-21, so a staging
+  deploy does not reach it and a production one does.
 
 ## 9. Where things are
 
 - Proposal page with all figures: the artifact above. The scripts that drew
   them and the page's source are in `.claude/scratch/slate-proposal/`, which
   git ignores (`slate.js`, `lib.js`, `render.js`, `build.js`, run with bun).
-- Defects found on the way: BACKLOG 131 to 135.
+- Defects found on the way: BACKLOG 131 to 135, and 152 to 165 with the list.
 - Code: `crates/scoreboard-input/src/{button,encoder,encoder_duel,pio_model}.rs`,
   `firmware-rs/app/src/inputs.rs`, `poller.rs` (the `KNOB` position signal,
-  `Command::KnobPress`, `Board::hear`), `brightness.rs`. The hardware
+  `Command::KnobPress`, `Board::hear`), `brightness.rs`. The list:
+  `crates/scoreboard-wire/src/games.rs` (format),
+  `crates/scoreboard-espn/src/row.rs` (words),
+  `crates/scoreboard-model/src/{slate,browse,poll}.rs` (games, list, course),
+  `crates/scoreboard-render/src/slate.rs` (screen). The hardware
   description's is listed in section 8.
 
 ## 10. What has run on hardware (hardware description)

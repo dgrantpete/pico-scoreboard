@@ -421,8 +421,8 @@ hold a goal — plus an SO column) so the box-score variant stays one
 **Frozen** (phase 6.1, 2026-10-14). The crate module is normative; this
 section mirrors it for the lanes that implement against it. New sport, new
 payloads, same `WIRE_VERSION = 2` header: the version byte gates layout *per
-endpoint*, and no deployed decoder has ever requested `/hockey/nhl/*`, so
-there is no `ext=1` extension — the first layout carries everything.
+endpoint*, and no deployed decoder had ever requested `/hockey/nhl/*`, so
+the first layout carries everything.
 Conventions as every sport: little-endian, `u8`-prefixed UTF-8 strings, flags
 gate optional groups and strings, a group whose flag is unset is zeroed, no
 trailing bytes. Bit 4 of every state's flags is "playoffs": it is what tells

@@ -48,7 +48,9 @@ no heap to absorb a mistake.
 
 **Headroom: 40.9 %** (217,744 B free of 532,480 B) in a published image,
 measured 2026-12-22 on the `slate-release` branch with the list of games and
-the request savings wired in, `--locked` and boot-integrated. Against the
+the request savings wired in (`5c4c5d6`), `--locked` and boot-integrated. The
+commit after it, which removed list version 2, has not been measured (BACKLOG
+165). Against the
 524,032 B the linker declares it is 39.9 %.
 
 | | `.data` | `.bss` | `.uninit` | Total | Under the ceiling |
@@ -519,11 +521,10 @@ of two fetchers taking turns evicting each other's work. Its own memory is a
 record of eight crests that keep failing, inside the poller arena line.
 
 **The steady state is zero traffic, not just zero logo traffic.** A crest is
-keyed by `{league key}/{abbreviation}`, and a version-3 games list names both
-teams of every game in its row, so the warmer knows what a game needs from a
-list the board has already fetched. Against a version-2 list, which carries a
-state and an id only, it has nothing to go by and warms nothing: each crest is
-fetched when the board first reaches its game. (Until 2026-12-22 it fetched a
+keyed by `{league key}/{abbreviation}`, and the games list names both teams of
+every game that has a row, so the warmer knows what a game needs from a list
+the board has already fetched. A game without a row is not warmed: its crests
+are fetched when the board first reaches it. (Until 2026-12-22 it fetched a
 game's whole detail to learn its two teams, once per game, and kept an index of
 sixteen of them.)
 

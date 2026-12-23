@@ -54,7 +54,7 @@ primitives rule. The last column keeps what was turned down.
 | D6 | Fouls and timeouts | **Five count dots above the score** = team fouls this quarter, the row **red when the side has no fouls to give** (the opponent shoots on its next foul); **seven 2 × 2 blocks below the score** = timeouts remaining, burned ones dark; a **"BONUS" caption on the floor** with the arrow at the side that shoots, so the dots name themselves within a quarter (owner, 2026-11-08: B5 plus the caption) | Dots and blocks in a labelled "FOUL"/"TO" ledger between the scores (B); the ledger on the floor (B3); fouls-to-give pips |
 | D7 | Floor caption | One 56 px slot painted on the wood at the bottom centre; **run > newest score > BONUS > nothing**: a run while it lasts, else "FAMILY-NAME pts" of the newest scorer for the news window, else BONUS while a side is in the bonus, else bare floor (B5's rule; the priority order is this spec's) | An always-on situation line (B2: eight court rows); the game's leading scorer in the slot |
 | D8 | Play flash | **Proposed:** the flash is for **stoppages and news** — timeouts (with the calling team), coach's-challenge and review outcomes, flagrant and technical fouls, ejections — and **made baskets do not flash**: the court's blink and the caption already announce them, and a make every ~80 s of wall time against a 15–20 s flash window would hide the court a fifth of the time, more in hot stretches | Every `lastPlay` (today: rebounds, substitutions and all); every make with ESPN's full text; a short "JOHNSON 3PT" flash (duplicates the caption and hides the court exactly when the new mark blinks) |
-| D9 | Wire | **Proposed:** the new fields ride a **second extension level, `ext=2`**, appended after the frozen v2 payload and after the `ext=1` block on the existing `/basketball/nba/games/{id}`; the gift fleet (no `ext`) and every Rust firmware before this change (`ext=1`) keep decoding what they decode today, and a backend that predates the level answers plain v2, which the new decoder accepts as "groups absent" | A breaking relayout of the frozen NBA payload (deployed decoders on both fleets); a new endpoint |
+| D9 | Wire | **Proposed:** the new fields ride a **second extension level, `ext=2`**, appended after the frozen v2 payload and after the `ext=1` block on the existing `/basketball/nba/games/{id}`; the gift fleet (no `ext`) and every Rust firmware before this change (`ext=1`) keep decoding what they decode today, and a backend that predates the level answers plain v2, which the new decoder accepts as "groups absent". **Replaced 2026-12-22** by one format, level 2's bytes with every block required and nothing negotiated (owner; §4) | A breaking relayout of the frozen NBA payload (deployed decoders on both fleets); a new endpoint |
 | D10 | Pregame | **Proposed:** the shared "Big time" screen as today (records, venue, the betting line) with the info cycle's second line filled from the scoreboard: `notes[0].headline` ("NBA CUP - GROUP PLAY", "NBA FINALS - GAME 4"), plus " - " and `series.summary` in the playoffs — hockey's shape, free | The injury report as the second line (mocked; needs the 122 KB pregame summary per game per cache window for a cosmetic line — a BACKLOG candidate) |
 | D11 | Primitives | **Everything through the shared helpers**: `big_score`, `chip`, `font::draw` with the one `Scroll`, the bottom-strip flash mechanism, `count_dots`, `pulse`, the toast overlay, the scroll rails. What the mockups invented becomes a **shared widget the moment two sports want it**: football's three timeout bars generalise to N and both sports call them; the possession arrow leaves `football.rs` for `widgets`; hockey's `mix`/`scale` move to the crate root beside `rgb565` and `pulse` (colour arithmetic, not a drawn primitive) and the court composites with them. No private copies in `nba.rs` (owner, 2026-11-08; landed as 6.5a) | Per-sport copies |
 | D12 | Default | **Open (owner):** `sports.nba` defaults **off** today. NHL D5's reasoning (friends' units should rotate the sport without opening the settings page) applies once these screens ship | — |
@@ -461,14 +461,13 @@ change-detection rule applies unchanged. While the flash is up the court
 hides entirely and the line scrolls across the court's rows with its ink
 centred (the hockey rule, §6.5); the band and its ledger stay.
 
-The same filtered play fills the frozen v2 `last_play` field that older
-decoders flash, so the gift fleet's NBA flash becomes timeouts-and-news too
-— a behaviour change on frozen firmware, not a break.
+The same filtered play is the payload's `last_play`, the only play on the
+wire.
 
 ### 3.8 Pregame (D10)
 
 The shared "Big time" screen: W-L records (two rows), the start time, the
-info cycle, the betting line per team (the `ext=1` lines, unchanged).
+info cycle, the betting line per team.
 Info cycle: primary = venue; secondary = `notes[0].headline` upper-cased
 when present, plus " - " and `series.summary` in the playoffs ("NBA FINALS
 - GAME 4 - NY LEADS SERIES 2-1"), else empty (the shared cycle skips empty
@@ -499,30 +498,33 @@ BKN) yield to the alternate (landed 2026-11-08, ecd6b2e, from this design's
 "black is the loser's colour" finding). Lane lines use the team colour at
 2/3; marks the full colour under alpha.
 
-## 4. Wire format — `scoreboard-wire/src/nba.rs`
+## 4. Wire format — `scoreboard-wire/src/basketball.rs`
 
-Normative once phase 6.1 lands; this section is the design. The frozen v2
-NBA layouts (the crate docs) **do not change**: the gift fleet decodes
-them, and every Rust firmware before this change decodes v2 plus the
-`ext=1` pregame lines.
+The crate module is normative; this section mirrors it.
 
-**Extension levels (D9).** The `Accept` parameter becomes a level:
-`ext=1` is today's (the pregame lines), `ext=2` adds the blocks below after
-the `ext=1` bytes. The backend serves the highest level it knows, capped by
-the request (so a future `ext=3` device gets 2 from this backend); a decoder
-accepts a payload that ends after any complete block, so an older backend's
-plain v2 or `ext=1` answer decodes with the new groups absent. The Rust
-firmware asks for `ext=2` (`STRUCT_CONTENT_TYPE_EXT`); the backend's
-`wants_ext` becomes `ext_level`, and its test that rejects `ext=2` flips.
-It landed in three commits, each leaving the workspace green and coherent:
-6.1 added `encode_at(game, level, out)` (0 = v2, 1 = + the pregame lines,
-2 = + the blocks below) and the decoder, keeping `encode`/`encode_ext`
-compiling for the backend (0667ef8); 6.3 switched the backend to the
-parsed level and deleted `encode_ext`; 6.6 flips the device's `Accept` to
-`ext=2`.
+**One format per state (2026-12-22, unreleased).** A payload is the shared
+v2 section, then the blocks below, and every block is always there. What the
+backend did not have, a failed summary fetch or a pregame without a line, is a
+clear flag bit or an empty string inside its block. A payload that stops
+before a block is truncated, and refused. There is no level to ask for.
+
+The bytes are exactly what level 2 was, so released Rust firmware, which
+still sends `ext=2`, reads them unchanged; the backend ignores the parameter.
+Two readers are not served by this. The frozen MicroPython firmware asked for
+the shortest form and refuses the longer payload, so a unit still running it
+loses basketball when this backend is deployed (KNOB.md section 7). And
+firmware that requires the blocks cannot read a backend from before the
+change.
+
+**What it replaced.** Until 2026-12-22 the blocks were extension levels (D9;
+the second since 2026-11-08): a request without a parameter got the v2 section alone, `ext=1`
+added the pregame lines and `ext=2` the rest, and a decoder accepted a
+payload that ended after any complete block. The phases in §6 describe that
+mechanism as it was built. `encode_at`, `STRUCT_CONTENT_TYPE_EXT`,
+`EXT_PARAM_NAME`, `EXT_LEVEL_MAX` and the backend's `ext_level` are gone.
 
 **Live (state 1)** — after the v2 strings (`clock`, and the last play iff
-v2 bit 0), the `ext=2` block:
+v2 bit 0), the groups block:
 
 | off | type | field |
 |-----|------|-------|
@@ -550,11 +552,12 @@ Then N make records, oldest first, 3 bytes each (`<Bbb`):
 Then, iff b2, the scorer's family name (§3.6). The play id and text for the
 flash stay in the v2 field (§3.7).
 
-**Pregame (state 0)** — after the `ext=1` lines block, the `ext=2` block:
-one string, `info_secondary` (§3.8; empty when there is none).
+**Pregame (state 0)** — after `venue`, the team lines: a flags byte (b0 away
+line, b1 home line) and the lines it names. Then one string,
+`info_secondary` (§3.8; empty when there is none).
 
 **Final (state 2)** — after the shared v2 final (`common::write_final`),
-the `ext=2` block:
+the groups block:
 
 | off | type | field |
 |-----|------|-------|
@@ -572,8 +575,8 @@ flag bit, a side code outside 1–2 where a flag says it is present, a run
 flagged with points < 6, a make record with b2–7 set, N > 128, a coordinate
 outside the ranges, a zero leader side, truncation inside a block; a group
 whose flag is unset is a placeholder, decoded as absent and never validated
-(the football situation rule). A payload that ends before a block begins
-decodes with that block absent (the extension rule above).
+(the football situation rule). A payload that ends before a block begins is
+refused as truncated.
 
 ## 5. Budgets
 
@@ -606,6 +609,11 @@ decodes with that block absent (the extension rule above).
   5–35 MB, against the Fly machine's 256 MB. Re-measure after 6.3.
 
 ## 6. Phases (each ends green: `cargo test --workspace`, clippy, thumbv8m builds)
+
+The record of how it was built. Extension levels, `ext=1` and `ext=2`, and
+goldens named for them are of that time: §4 has what replaced them on
+2026-12-22. The goldens are `<name>.bin` and `<name>.no_summary.bin` now, the
+level-2 files under plain names.
 
 ### 6.0 Corpus and fixtures — done 2026-11-08
 Landed: 21 events, 20 of them paired with a time-consistent summary (every
@@ -899,9 +907,10 @@ finding. ARCHITECTURE.md is gitignored and updated outside the repo.
   mark alpha quantised through 565 like hockey's power-play glow; the owner
   noticed the stair on the panel. The canvas is eight bits a channel now, and
   the court, its makes and the run glow composite in them.
-- **C9 The extension level** (D9) is the first time a sport's existing
-  payload grows after deployment; the `ext_level` mechanism is now the
-  documented way to do it (crate docs, §4).
+- **C9 The extension level** (D9) was the first time a sport's existing
+  payload grew after deployment. The mechanism is gone since 2026-12-22 (§4):
+  a layout that has to change is changed outright, backend and firmware
+  released together.
 - **C10 The extractor's per-team pool, side lookup and code parsing** exist
   in `hockey.rs` and `nba.rs` alike (DESIGN.md ruling 15: promote once a
   second lane exists — this is it). After 6.3.

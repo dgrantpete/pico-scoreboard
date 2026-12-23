@@ -408,7 +408,7 @@ the buffer sizing — is host-tested in `scoreboard-model::poll`.
 | Live-first rotation; finals before pregames; empty merged slate → `no_games` | **Match**, then **Deviation** (2026-12-20) | `Slate`, host-tested. Matched as ported; games still to start now rotate before finished ones. See the post-parity register. |
 | League filter, its empty-slate fallback, and the index restore | **Match**, then **Deviation** (2026-11-08) | Matched as ported. The filter is gone now: the menu edits the `sports` configuration instead, so there is nothing to fall back from. The index restore stays, host-tested. See the post-parity register. |
 | Per-source ETag; `304` keeps the cached slate | **Match** | Bench-validated. |
-| One source failing keeps its cached slate; only an all-source failure fails the tick | **Match** | Bench-validated: `baseball/mlb list refresh failed, keeping cached slate`. |
+| One source failing keeps its cached slate; only an all-source failure fails the tick | **Match**, then **Deviation** (2026-12-22, unreleased) | Bench-validated: `baseball/mlb list refresh failed, keeping cached slate`. A pass can ask only some of the leagues now, and one that asked some and got none does not fail the tick: the game's own fetch decides. See the post-parity register. |
 | `MAX_FAILURES = 5` → `set_error("API ERROR", …)` | **Match** | Bench-validated: five timeouts, then `Mode::Error` on the panel. |
 | `_friendly_error`'s four arms and the two 25-character detail lines | **Match** | Host-tested arm for arm. The `OSError` arm says what failed in words rather than an errno — see below. |
 | `failing for {n}m`, recomputed on every failure past the fifth | **Match** | |
@@ -417,7 +417,7 @@ the buffer sizing — is host-tested in `scoreboard-model::poll`.
 | Sleep interrupted by a wake | **Match** | An `embassy_sync` channel rather than an `Event`; see `poller`'s module docs. |
 | Skip machine: armed/rejected, one in flight, sticky spinner, `finally` teardown on every path | **Match** | Host-tested. The *sender* was task #12's — at the time of this table the button loop did not exist yet; it does now. |
 | `skip_league` stays within the league filter | **Match**, then **Deviation** (2026-11-08) | No filter to stay within any more; it steps to the next configured league. `Slate::advance_league`, host-tested. |
-| `_poll_current` re-fetches every tick, including static screens | **Match** | Bench-validated: three detail fetches per rotation at `poll_interval=5`, `game_rotation=15`. |
+| `_poll_current` re-fetches every tick, including static screens | **Match**, then **Deviation** (2026-12-22, unreleased) | Bench-validated: three detail fetches per rotation at `poll_interval=5`, `game_rotation=15`. The card of a game that is over, called off or more than ten minutes from its start is fetched every five minutes now. See the post-parity register. |
 | Detail `404` skips the slot; the next rotation refreshes the list | **Match** | |
 | `_flash_play`: one slot for every sport, previous id carried in the snapshot | **Match** | `Store::commit_detail`, host-tested. |
 | Soccer stale-clock guard | **Match** | `Store`, host-tested. |
@@ -1300,8 +1300,10 @@ MicroPython keeps its daily check.
 
 ## A knob, and a loop that listens while it waits, 2026-12-20
 
-Built and host-tested, the brightness adjustment on 2026-12-21; in no
-release, and not yet run on a knob.
+Built and host-tested, the brightness adjustment on 2026-12-21; released in
+`2026.12.23-c9a227f`. What a turn does was changed again on 2026-12-22, not
+yet released: the next entry says how, and the entry here is what the release
+does.
 
 **Was:** two buttons, and a poll loop that applied a command between ticks, so
 a press that landed during a request waited for it (deviations 6 and 10
@@ -1395,3 +1397,44 @@ meant one thing on every board: a bias on the room, measured or assumed.
 row; the skip machine; the 15 s request timeout; the crest warmer, which
 still warms only the games the rotation visits; and the update check, which
 is the one wait that does not listen.
+
+## The list of games, one basketball format, and fewer requests, 2026-12-22
+
+Built and host-tested on the branch `slate-release`; in no release, and not
+run on a board. KNOB.md sections 3 to 7 have the whole of it, with the choices
+the owner can overrule.
+
+**Was:** a turn of the knob moved the board through the day's games one by
+one, with the spinner up, and fetched the one it had rested on for 300 ms. A
+games list carried an id and a state for each game. Basketball details came
+in three sizes. Every league's list was asked for at every rotation and the
+game on the panel at every poll, whether or not anything in them could change.
+
+**Is:**
+
+* **A turn opens a list of the day's games** and moves a frame in it. The
+  board moves when the frame has rested 1.2 s or the knob is pressed, and is
+  pinned to the game chosen. The list dims while that game loads, and the
+  game replaces it in one frame. A jump that fails gives the list back and
+  leaves the pin as it was before, where a failed turn used to leave the
+  choice standing, pinned, for the next poll.
+* **With nothing in play, a rotating board passes through the list** for six
+  seconds between two cards. Two-button units do too, and it is the one new
+  thing they show.
+* **The games list is version 3**, a row for each game, and version 2 is gone
+  at both ends. `poller.py`'s decoder refuses it at the version byte.
+* **Basketball has one detail format**, the longest of the three. `nba.py`
+  refuses it for its trailing bytes. With the line above, the frozen
+  firmware gets no scores from a backend of this version.
+* **Quiet leagues and settled cards are asked for every five minutes**
+  (`Slate::quiet`, `Slate::settled`), and at the full pace again after any
+  failure until a poll has worked. A pinned board's lists keep their five
+  minutes and are also refreshed when the list is opened by hand.
+* **The crest warmer reads the teams from the rows** and fetches no details.
+* **One list request can be dropped half way**, connection and all: the pass
+  made for a list opened by hand, when its jump is due. Everything else is
+  still let finish.
+
+**Unchanged:** what each button does while no list is up; the menu; the skip
+machine; the order in play, still to start, finished; a pin's hold on a game
+no list names; when the error screen goes up, and the update check it owes.

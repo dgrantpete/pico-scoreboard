@@ -210,10 +210,15 @@ string table kept in the ELF's `.defmt` section — 287 B in the app, 18 B in
 `panic-probe` with `print-defmt` routes panics through the same channel.
 
 RTT costs 1,078 B of RAM (a 1,024 B ring in `.uninit` plus the control block in
-`.data`). That is **dev-only** and leaves the release image; SPEC §9's deployed
-story is a RAM ring buffer served over `/api/logs` instead. The app raises the
-ring to 4 KB (`DEFMT_RTT_BUFFER_SIZE` in its `.cargo/config.toml`) because two
-cores log into it.
+`.data`) at `defmt-rtt`'s own default. **It is in every image, published ones
+included**: the app links it unconditionally. Nobody can read it on a deployed
+unit, whose log is a RAM ring buffer served over `/api/logs` (SPEC §9). The
+app raises the ring to 4 KB on the bench (`DEFMT_RTT_BUFFER_SIZE` in its
+`.cargo/config.toml`) because two cores log into it, and `tools/build.py`
+sets it back to 1,024 B for an image it builds to publish
+(`PUBLISHED_RTT_BUFFER_BYTES`, 2026-12-22). Until then every published image
+carried the 4 KB. To measure what a published image costs, build with that
+variable set.
 
 ### Capturing a session to a file
 
