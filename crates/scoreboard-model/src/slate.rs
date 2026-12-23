@@ -15,9 +15,10 @@
 //! * **The rotation** ([`Slate::advance`], which a button skip also uses)
 //!   visits the front of that order: the games in play while there are any,
 //!   and every game when there are none.
-//! * **A knob** ([`Slate::turn`]) walks all of it, in play or not, and pins the
-//!   board where it stops. A day's finished game or tonight's start is one
-//!   turn away while another game is being played.
+//! * **A knob** walks all of it, in play or not, on the on-screen list
+//!   ([`crate::browse`]), and the board is pinned to the game it stops on
+//!   ([`Slate::pin_to`]). A day's finished game or tonight's start is one turn
+//!   away while another game is being played.
 //!
 //! So the board can be on a game the rotation does not visit. It stays there
 //! for as long as it is pinned, and once it is not, until the rotation's next
@@ -711,6 +712,40 @@ impl Slate {
         self.rows.get(usize::from(entry.row))
     }
 
+    /// The games that have a row, in order: the place each has in the order,
+    /// where it stands, and its row.
+    pub fn rows(&self) -> impl Iterator<Item = (u8, GameState, &SlateRow)> {
+        self.order
+            .iter()
+            .zip(0u8..)
+            .filter_map(|(&place, position)| {
+                // A held game has no entry, and so no row.
+                let entry = self.entries.get(usize::from(place))?;
+                let row = self.rows.get(usize::from(entry.row))?;
+                Some((position, entry.state, row))
+            })
+    }
+
+    /// Whether the newest lists have a game in play. Read from the lists and
+    /// not from the order, which a frozen slate has not brought up to date.
+    pub fn in_play(&self) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| entry.listed && entry.state == GameState::Live)
+    }
+
+    /// Whether the newest lists name no game at all. A frozen slate can be
+    /// this and still have every place it had.
+    pub fn deserted(&self) -> bool {
+        !self.entries.iter().any(|entry| entry.listed)
+    }
+
+    /// The place [`Slate::advance`] would step to.
+    pub fn next(&self) -> u8 {
+        let next = self.index + 1;
+        if next < self.rotating { next } else { 0 }
+    }
+
     /// The game to poll now.
     pub fn current(&self) -> Option<Entry<'_>> {
         self.at(self.index)
@@ -746,16 +781,10 @@ impl Slate {
     /// released by hand, a skip pressed on a pinned board, a game only a pin
     /// was holding — that is the top of the rotation.
     pub fn advance(&mut self) {
-        let rotating = self.rotating as usize;
-        if rotating == 0 {
+        if self.rotating == 0 {
             return;
         }
-        let index = self.index as usize;
-        self.index = if index < rotating {
-            ((index + 1) % rotating) as u8
-        } else {
-            0
-        };
+        self.index = self.next();
         self.sync_current();
     }
 
@@ -804,11 +833,11 @@ impl Slate {
     /// Pin the board to this game whether or not a list names it. Returns
     /// whether it could; if not, nothing has changed.
     ///
-    /// For a pin that has to go back to the game on the panel, because the
-    /// game it was moved to turned out not to be there. The panel's game can
-    /// itself be one that no list names: it was being held when the board
-    /// left it, and its place went with the board. It is held again, in a
-    /// place of its own. Refused by a slate with no place to spare, and for an
+    /// For the game a person chose, which the lists named when they chose it,
+    /// and for a pin that has to go back to the game on the panel, because the
+    /// chosen one could not be had. The panel's game can itself be one that no
+    /// list names: it was being held when the board left it, and its place
+    /// went with the board. It is held again, in a place of its own. Refused by a slate with no place to spare, and for an
     /// id no list could have put here ([`LISTED_ID`]).
     pub fn pin_to(&mut self, source: u8, id: &str) -> bool {
         if self.seat(source, id) {
@@ -826,30 +855,6 @@ impl Slate {
         self.current = Some((source, game));
         self.locked = true;
         self.hold()
-    }
-
-    /// Walk `clicks` games through everything listed, wrapping at either end,
-    /// and pin the board where it stops: forward for a positive count, back
-    /// for a negative one.
-    ///
-    /// Every turn ends pinned, including one that lands back on the game it
-    /// left — a day with a single game, or a turn of exactly the day's length.
-    /// Returns whether there was a game to land on; an empty board has nothing
-    /// to walk and nothing to pin.
-    ///
-    /// A game a pin is holding is after the last listed game, so one click on
-    /// from it is the top of the day and one back is the day's last game; and
-    /// turning away from it is letting it go, because the pin goes with the
-    /// turn.
-    pub fn turn(&mut self, clicks: i32) -> bool {
-        let games = self.order.len() as i32;
-        if games == 0 {
-            return false;
-        }
-        self.index = (self.index as i32 + clicks).rem_euclid(games) as u8;
-        self.locked = true;
-        self.sync_current();
-        true
     }
 
     /// Whether the board is pinned to its game: the rotation lock. Polling of

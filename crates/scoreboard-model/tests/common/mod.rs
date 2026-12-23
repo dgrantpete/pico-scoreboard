@@ -111,3 +111,12 @@ pub fn scores(slate: &Slate) -> Vec<Option<u16>> {
         })
         .collect()
 }
+
+/// Pin the board to the game so many places on, wrapping at either end: what
+/// choosing it from the list does to a slate.
+pub fn pin_on(slate: &mut Slate, places: i32) {
+    let place = (i32::from(slate.position()) + places).rem_euclid(slate.games() as i32);
+    let game = slate.at(place as u8).unwrap();
+    let (source, id) = (game.source, game.id.to_string());
+    assert!(slate.pin_to(source, &id));
+}

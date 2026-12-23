@@ -1615,6 +1615,27 @@ fn rowless(state: GameState, id: &str) -> Game<'_> {
     }
 }
 
+/// The same game from a list that sends its row.
+fn rowed(state: GameState, id: &str) -> Game<'_> {
+    let team = |abbreviation| scoreboard_wire::TeamState {
+        abbreviation,
+        score: 0,
+        colors: scoreboard_wire::TeamColors {
+            primary: 0x00FF_8000,
+            alternate: 0,
+        },
+    };
+    Game {
+        row: Some(scoreboard_wire::games::Row {
+            away: team("BOS"),
+            home: team("NY"),
+            start: 0,
+            status: "",
+        }),
+        ..rowless(state, id)
+    }
+}
+
 fn list(slate: &mut Slate, source: u8, games: &[(GameState, &str)]) {
     let mut update = slate.update_source(source);
     for (state, id) in games {
@@ -1834,75 +1855,24 @@ fn shown(slate: &Slate) -> &str {
     slate.current().expect("a game on the board").id
 }
 
+/// Pin the board to the game so many places on, wrapping at either end: what
+/// choosing it from the list does to a slate.
+fn pin_on(slate: &mut Slate, places: i32) {
+    let place = (i32::from(slate.position()) + places).rem_euclid(slate.games() as i32);
+    let game = slate.at(place as u8).unwrap();
+    let (source, id) = (game.source, game.id.to_string());
+    assert!(slate.pin_to(source, &id));
+}
+
 #[test]
-fn a_turn_walks_the_whole_day_in_play_then_to_start_then_finished() {
+fn a_game_the_rotation_does_not_visit_can_be_pinned() {
     let mut slate = a_full_day();
     assert_eq!(slate.rotating(), 2, "the rotation is the two games in play");
     assert_eq!(slate.games(), 6);
-
-    let mut walked = vec![shown(&slate).to_string()];
-    for _ in 1..slate.games() {
-        assert!(slate.turn(1));
-        walked.push(shown(&slate).to_string());
-    }
-    assert_eq!(
-        walked,
-        vec!["m-live", "n-live", "m-pre", "n-pre", "m-final", "n-final"],
-        "a knob reaches the games the rotation is not showing"
-    );
-    slate.turn(1);
-    assert_eq!(shown(&slate), "m-live", "and wraps forward");
-    slate.turn(-1);
-    assert_eq!(shown(&slate), "n-final", "and back");
-}
-
-#[test]
-fn a_turn_takes_a_whole_count_at_once_in_either_direction() {
-    let mut slate = a_full_day();
-    slate.turn(4);
+    assert!(!slate.locked());
+    pin_on(&mut slate, 4);
     assert_eq!(shown(&slate), "m-final");
-    slate.turn(-3);
-    assert_eq!(shown(&slate), "n-live");
-    // More clicks than there are games is a lap and the remainder.
-    slate.turn(6 * 3 + 1);
-    assert_eq!(shown(&slate), "m-pre");
-    slate.turn(-(6 * 2 + 2));
-    assert_eq!(shown(&slate), "m-live");
-}
-
-#[test]
-fn every_turn_ends_pinned() {
-    let mut slate = a_full_day();
-    assert!(!slate.locked());
-    slate.turn(1);
     assert!(slate.locked());
-    // Releasing the pin and turning again pins again.
-    assert!(!slate.toggle_lock());
-    slate.turn(-1);
-    assert!(slate.locked());
-}
-
-#[test]
-fn a_turn_on_a_day_with_one_game_pins_it_where_it_is() {
-    let mut slate = Slate::new();
-    slate.set_sources(&sources());
-    list(&mut slate, 0, &[(GameState::Pregame, "only")]);
-    slate.rebuild();
-    assert!(slate.turn(1));
-    assert_eq!(shown(&slate), "only");
-    assert!(slate.locked());
-    assert!(slate.turn(-3));
-    assert_eq!(shown(&slate), "only");
-}
-
-#[test]
-fn a_turn_on_an_empty_board_does_nothing_and_pins_nothing() {
-    let mut slate = Slate::new();
-    slate.set_sources(&sources());
-    slate.rebuild();
-    assert!(!slate.turn(1));
-    assert!(!slate.locked());
-    assert!(slate.current().is_none());
 }
 
 #[test]
@@ -1916,7 +1886,7 @@ fn a_pinned_game_holds_when_another_game_starts() {
     );
     list(&mut slate, 1, &[(GameState::Pregame, "n1")]);
     slate.rebuild();
-    slate.turn(2);
+    pin_on(&mut slate, 2);
     assert_eq!(shown(&slate), "n1");
 
     // m2 starts: the rotation is m2 alone now, and n1 is not in it.
@@ -2017,7 +1987,7 @@ fn seating_puts_the_board_on_a_listed_game_and_changes_nothing_else() {
     assert_eq!(shown(&slate), "n-pre");
     assert!(!slate.locked(), "seating is not pinning");
 
-    slate.turn(1);
+    pin_on(&mut slate, 1);
     assert!(slate.seat(0, "m-live"));
     assert!(slate.locked(), "nor releasing");
 
@@ -2034,7 +2004,7 @@ fn seating_puts_the_board_on_a_listed_game_and_changes_nothing_else() {
 /// that game: the rain has stopped it, and the backend leaves it out.
 fn holding_m_live() -> Slate {
     let mut slate = a_full_day();
-    slate.turn(6);
+    pin_on(&mut slate, 6);
     assert_eq!(shown(&slate), "m-live");
     assert!(slate.locked());
     list(
@@ -2090,23 +2060,23 @@ fn a_pin_holds_a_game_that_no_list_names() {
 fn a_held_game_is_after_the_last_game_and_turning_off_it_lets_it_go() {
     // One click on from it is the top of the day.
     let mut slate = holding_m_live();
-    assert!(slate.turn(1));
+    pin_on(&mut slate, 1);
     assert_eq!(shown(&slate), "n-live");
     assert!(!slate.held(), "the pin went with the turn");
     assert!(slate.locked());
     assert_eq!(slate.games(), 5, "and the game it held has no place left");
-    slate.turn(-1);
+    pin_on(&mut slate, -1);
     assert_eq!(shown(&slate), "n-final", "it is not there to turn back to");
 
     // One click back from it is the day's last game.
     let mut slate = holding_m_live();
-    slate.turn(-1);
+    pin_on(&mut slate, -1);
     assert_eq!(shown(&slate), "n-final");
     assert!(!slate.held());
 
     // A whole lap comes back to it, and it is still held.
     let mut slate = holding_m_live();
-    slate.turn(6);
+    pin_on(&mut slate, 6);
     assert_eq!(shown(&slate), "m-live");
     assert!(slate.held());
 }
@@ -2158,7 +2128,7 @@ fn releasing_a_held_game_unpins_the_board_and_puts_it_at_the_top() {
 #[test]
 fn a_list_that_did_not_decode_holds_the_pin_as_a_missing_game_does() {
     let mut slate = a_full_day();
-    slate.turn(1);
+    pin_on(&mut slate, 1);
     assert_eq!(shown(&slate), "n-live");
 
     // The NBA's list arrived and would not decode: its games are whatever
@@ -2184,7 +2154,7 @@ fn a_held_game_alone_is_still_a_game_on_the_board() {
     slate.set_sources(&sources());
     list(&mut slate, 0, &[(GameState::Final, "only")]);
     slate.rebuild();
-    slate.turn(1);
+    pin_on(&mut slate, 1);
 
     // The league's day rolls over to one with no games.
     list(&mut slate, 0, &[]);
@@ -2274,7 +2244,7 @@ fn a_pin_lets_go_when_there_is_no_room_to_hold_its_game() {
     list(&mut slate, 0, &games[..games.len() - 1]);
     list(&mut slate, 1, &[(GameState::Final, "pinned")]);
     slate.rebuild();
-    slate.turn(-1);
+    pin_on(&mut slate, -1);
     assert_eq!(shown(&slate), "pinned");
 
     // Its league drops it as the other fills the slate to the last place.
@@ -2289,7 +2259,7 @@ fn a_pin_lets_go_when_there_is_no_room_to_hold_its_game() {
 #[test]
 fn a_pin_outlasts_a_refresh_that_failed_for_its_league() {
     let mut slate = a_full_day();
-    slate.turn(1);
+    pin_on(&mut slate, 1);
     assert_eq!(shown(&slate), "n-live");
 
     // Source 1 never opened an update; source 0 lost a game.
@@ -2302,12 +2272,12 @@ fn a_pin_outlasts_a_refresh_that_failed_for_its_league() {
 #[test]
 fn a_skip_from_a_game_the_rotation_does_not_visit_goes_to_its_top() {
     let mut slate = a_full_day();
-    slate.turn(3);
+    pin_on(&mut slate, 3);
     assert_eq!(shown(&slate), "n-pre");
     slate.advance();
     assert_eq!(shown(&slate), "m-live");
 
-    slate.turn(3);
+    pin_on(&mut slate, 3);
     assert_eq!(shown(&slate), "n-pre");
     slate.advance_league();
     assert_eq!(
@@ -2320,7 +2290,7 @@ fn a_skip_from_a_game_the_rotation_does_not_visit_goes_to_its_top() {
 #[test]
 fn the_board_can_be_turned_between_two_leagues_of_one_refresh() {
     let mut slate = a_full_day();
-    slate.turn(1);
+    pin_on(&mut slate, 1);
     assert_eq!(shown(&slate), "n-live");
 
     // Source 0's list has landed and source 1's is still on its way. The
@@ -2333,7 +2303,7 @@ fn the_board_can_be_turned_between_two_leagues_of_one_refresh() {
     );
     assert_eq!(shown(&slate), "n-live");
     assert_eq!(slate.games(), 5);
-    slate.turn(1);
+    pin_on(&mut slate, 1);
     assert_eq!(shown(&slate), "m-pre");
 
     list(
@@ -2349,7 +2319,7 @@ fn the_board_can_be_turned_between_two_leagues_of_one_refresh() {
 #[test]
 fn a_refresh_reaches_one_verdict_on_a_pin_at_its_end() {
     let mut slate = a_full_day();
-    slate.turn(4);
+    pin_on(&mut slate, 4);
     assert_eq!(shown(&slate), "m-final");
 
     // The pinned game goes in the first source's update. Nothing is decided
@@ -2374,7 +2344,7 @@ fn the_rotation_resumes_at_its_top_after_a_pin_outside_it_is_released_by_hand() 
         2,
         "two games in play, so a top and a second"
     );
-    slate.turn(4);
+    pin_on(&mut slate, 4);
     assert_eq!(shown(&slate), "m-final");
     assert!(!slate.toggle_lock(), "released by hand");
 
@@ -2402,7 +2372,7 @@ fn shows_names_the_game_on_the_board_and_no_other() {
     let mut slate = a_full_day();
     assert!(slate.shows(0, "m-live"));
     assert!(!slate.shows(1, "m-live"), "the league is half of the name");
-    slate.turn(1);
+    pin_on(&mut slate, 1);
     assert!(!slate.shows(0, "m-live"));
     assert!(slate.shows(1, "n-live"));
 }
@@ -4388,6 +4358,8 @@ struct Backend {
     garbled: Option<usize>,
     list_passes: usize,
     asked: Vec<String>,
+    /// Where the course puts its list of games.
+    store: Store,
 }
 
 /// What one tick did.
@@ -4435,6 +4407,23 @@ impl Backend {
             garbled: None,
             list_passes: 0,
             asked: Vec::new(),
+            store: Store::new(),
+        }
+    }
+
+    /// The list as it stands at `now_ms`, as the loop puts it in the store
+    /// before each publish.
+    fn show_list(&mut self, course: &mut Course, now_ms: Millis) {
+        course.show_list(&mut self.store, clock(), now_ms);
+    }
+
+    /// The time up to `now_ms` passes with the loop asleep, which gets up for
+    /// the list whenever the list has something to do.
+    fn sleep_until(&mut self, course: &mut Course, now_ms: Millis) {
+        while let Some(at_ms) = course.list_deadline()
+            && at_ms < now_ms
+        {
+            self.show_list(course, at_ms);
         }
     }
 
@@ -4447,6 +4436,19 @@ impl Backend {
     /// with this standing in for the requests between them. `during_lists`
     /// and `during_detail` are what the board hears while each is out.
     fn tick_hearing(
+        &mut self,
+        course: &mut Course,
+        now_ms: Millis,
+        during_lists: impl FnOnce(&mut Course),
+        during_detail: impl FnOnce(&mut Course),
+    ) -> Ticked {
+        self.sleep_until(course, now_ms);
+        let ticked = self.tick_inner(course, now_ms, during_lists, during_detail);
+        self.show_list(course, now_ms);
+        ticked
+    }
+
+    fn tick_inner(
         &mut self,
         course: &mut Course,
         now_ms: Millis,
@@ -4473,7 +4475,7 @@ impl Backend {
                         continue;
                     }
                     for (state, id) in games {
-                        update.entry(rowless(*state, id));
+                        update.entry(rowed(*state, id));
                     }
                 }
             }
@@ -4500,6 +4502,7 @@ impl Backend {
             Answer::Found
         };
         if course.answered(source, &id, answer) == Verdict::Keep && course.on(source, &id) {
+            self.store.set_mode(Mode::Pregame);
             course.committed(source, &id);
             ticked.committed = Some(id);
         }
@@ -4781,14 +4784,16 @@ fn a_click_during_a_rotations_fetch_counts_from_the_game_on_the_panel() {
         );
         assert_eq!(ticked.plan, Plan::Rotate);
         assert_eq!(ticked.asked.as_deref(), Some("n-live"));
-        assert_eq!(on_board(&course), lands_on, "{clicks} from m-live");
-        assert!(course.slate().locked());
         assert_eq!(
-            ticked.committed.as_deref(),
-            (lands_on == "n-live").then_some("n-live"),
-            "the answer is kept only if it is for the game the knob chose"
+            on_board(&course),
+            "m-live",
+            "back on the card the list is open over"
         );
-        assert!(!ticked.spinner_down, "the turn still owns the spinner");
+        assert_eq!(
+            ticked.committed, None,
+            "the card beneath does not change under the hand"
+        );
+        assert!(!ticked.spinner_down, "the turn is still owed its fetch");
 
         // The knob rests, and its own tick fetches where it stopped.
         let Due::At(rested) = course.due() else {
@@ -4796,7 +4801,12 @@ fn a_click_during_a_rotations_fetch_counts_from_the_game_on_the_panel() {
         };
         let ticked = backend.tick(&mut course, rested);
         assert_eq!(ticked.plan, Plan::Jump);
-        assert_eq!(ticked.committed.as_deref(), Some(lands_on));
+        assert_eq!(
+            ticked.committed.as_deref(),
+            Some(lands_on),
+            "{clicks} from m-live"
+        );
+        assert!(course.slate().locked());
         assert!(ticked.spinner_down);
     }
 }
@@ -4808,14 +4818,9 @@ fn the_clicks_after_the_first_count_from_where_the_gesture_has_got_to() {
     assert_eq!(course.turn(1, 1_000), Turned::Began);
     assert_eq!(course.turn(1, 1_060), Turned::Continued);
     assert_eq!(course.turn(1, 1_120), Turned::Continued);
-    assert_eq!(
-        on_board(&course),
-        "m-final",
-        "three clicks from m-live, though the panel has shown none of them"
-    );
 
-    // And a click while the game the knob stopped on is being fetched carries
-    // on from that game, which is where the person knows they are.
+    // Three clicks from m-live is m-final. A click while it is being fetched
+    // carries on from there, which is where the person can see the frame.
     let rested = 1_120 + TURN_SETTLE_MS;
     let ticked = backend.tick_hearing(
         &mut course,
@@ -4828,8 +4833,10 @@ fn the_clicks_after_the_first_count_from_where_the_gesture_has_got_to() {
         ticked.committed, None,
         "that answer is for a game left behind"
     );
-    assert_eq!(on_board(&course), "n-pre");
+    assert_eq!(on_board(&course), "m-live");
     assert!(!ticked.spinner_down);
+    let ticked = backend.tick(&mut course, rested + 50 + TURN_SETTLE_MS);
+    assert_eq!(ticked.committed.as_deref(), Some("n-pre"));
 }
 
 #[test]
@@ -4845,48 +4852,51 @@ fn a_turn_on_a_board_with_no_games_goes_nowhere() {
 }
 
 #[test]
-fn a_jump_that_fails_keeps_the_choice_and_asks_again_at_the_next_poll() {
+fn a_jump_that_fails_goes_back_to_the_panels_game_and_is_not_tried_again() {
     let mut backend = Backend::new();
     let mut course = under_way(&mut backend);
 
     backend.details_up = false;
     let (jumped, ticked) = turn_and_rest(&mut course, &mut backend, 2, 1_000);
     assert_eq!(ticked.plan, Plan::Jump);
+    assert_eq!(ticked.asked.as_deref(), Some("n-pre"));
     assert!(ticked.failed, "a failed poll, counted as one");
     assert!(
         ticked.spinner_down,
         "the spinner does not outlive the attempt"
     );
-    assert_eq!(on_board(&course), "n-pre", "the choice stands");
+    assert_eq!(on_board(&course), "m-live", "the card that is still up");
     assert!(course.slate().locked());
-    assert_eq!(
-        course.due(),
-        Due::Later,
-        "the network has just said no: the next try is the next poll's"
-    );
+    assert_eq!(course.due(), Due::Later, "nothing asks but a person");
 
-    // The next poll asks for the chosen game again, and when the network is
-    // back it is on the panel.
+    // The next polls are the panel's game's.
     let ticked = backend.tick(&mut course, jumped + POLL_MS);
     assert_eq!(ticked.plan, Plan::Poll);
-    assert_eq!(ticked.asked.as_deref(), Some("n-pre"));
+    assert_eq!(ticked.asked.as_deref(), Some("m-live"));
     assert!(ticked.failed);
     backend.details_up = true;
     let ticked = backend.tick(&mut course, jumped + 2 * POLL_MS);
-    assert_eq!(ticked.committed.as_deref(), Some("n-pre"));
+    assert_eq!(ticked.committed.as_deref(), Some("m-live"));
 }
 
 #[test]
-fn a_turn_after_a_jump_that_failed_counts_from_the_game_still_on_the_panel() {
-    let mut backend = Backend::new();
-    let mut course = under_way(&mut backend);
-    backend.details_up = false;
-    let (jumped, _) = turn_and_rest(&mut course, &mut backend, 2, 1_000);
-    assert_eq!(on_board(&course), "n-pre");
-
-    // The panel never left m-live, so one click on is n-live.
-    assert_eq!(course.turn(1, jumped + 5_000), Turned::Began);
-    assert_eq!(on_board(&course), "n-live");
+fn a_turn_after_a_jump_that_failed_counts_from_the_frame_and_later_from_the_panel() {
+    for (later, begins, lands_on) in [
+        // The list is still up with its frame on n-pre.
+        (5_000, Turned::Continued, "m-final"),
+        // It has gone, and the panel never left m-live.
+        (15_000, Turned::Began, "n-live"),
+    ] {
+        let mut backend = Backend::new();
+        let mut course = under_way(&mut backend);
+        backend.details_up = false;
+        let (jumped, _) = turn_and_rest(&mut course, &mut backend, 2, 1_000);
+        backend.details_up = true;
+        backend.sleep_until(&mut course, jumped + later);
+        assert_eq!(course.turn(1, jumped + later), begins);
+        let ticked = backend.tick(&mut course, jumped + later + TURN_SETTLE_MS);
+        assert_eq!(ticked.committed.as_deref(), Some(lands_on));
+    }
 }
 
 #[test]
@@ -5388,8 +5398,8 @@ fn a_knob_turned_onto_a_game_that_proves_absent_goes_back_to_the_game_on_the_pan
     );
 
     // The same two clicks now stop on the game after the one that vanished.
-    assert_eq!(course.turn(2, now + 1_000), Turned::Began);
-    assert_eq!(on_board(&course), "m-final");
+    let (_, ticked) = turn_and_rest(&mut course, &mut backend, 2, now + 1_000);
+    assert_eq!(ticked.committed.as_deref(), Some("m-final"));
 }
 
 #[test]
@@ -5457,8 +5467,10 @@ fn a_turn_after_no_games_counts_from_the_boards_place_and_not_the_game_before_th
 
     // One click on is the second game of the day. Counted from m-final, the
     // last game that was on the panel, it would be the first.
-    assert_eq!(course.turn(1, emptied + ROTATION_MS + 1_000), Turned::Began);
-    assert_eq!(on_board(&course), "n-live");
+    backend.details_up = true;
+    let turned = emptied + ROTATION_MS + 1_000;
+    let (_, ticked) = turn_and_rest(&mut course, &mut backend, 1, turned);
+    assert_eq!(ticked.committed.as_deref(), Some("n-live"));
 }
 
 #[test]
@@ -5633,19 +5645,11 @@ fn a_game_held_after_a_turn_off_another_does_not_inherit_its_hours() {
         rained + nearly_three_hours,
     );
 
-    // A turn onto m-live, whose detail cannot be had: the request fails, and
-    // goes on failing. Then m-live leaves its list as well, before any look
-    // at the lists has found the board on a game that is there.
-    backend.details_up = false;
-    backend.lists[0] = vec![(GameState::Final, "m-final")];
+    // A turn onto m-live, and then m-live is rained off as well.
     let (jumped, ticked) = turn_and_rest(&mut course, &mut backend, 1, now + 1_000);
-    assert_eq!(ticked.asked.as_deref(), Some("m-live"));
-    assert!(ticked.failed);
-    assert_eq!(
-        on_board(&course),
-        "m-live",
-        "a failed fetch leaves the choice"
-    );
+    assert_eq!(ticked.committed.as_deref(), Some("m-live"));
+    backend.lists[0] = vec![(GameState::Final, "m-final")];
+    backend.gone.push("m-live");
 
     // Its pin holds it from the next look at the lists. The game before it
     // had ten minutes left; this one has three hours.
@@ -5654,7 +5658,6 @@ fn a_game_held_after_a_turn_off_another_does_not_inherit_its_hours() {
     while now < jumped + 30 * 60 * 1_000 {
         now += POLL_MS;
         let ticked = backend.tick(&mut course, now);
-        assert!(ticked.failed);
         assert!(course.slate().locked(), "released at {now} ms");
         if ticked.settled == Some(Settled::Absent) && held_since.is_none() {
             held_since = Some(now);
@@ -6093,7 +6096,7 @@ fn a_knob_that_never_rests_does_not_stop_the_board_polling() {
     let mut poll_ms = POLL_MS;
 
     // It starts two seconds before a poll falls due and goes on for ten
-    // minutes without a third of a second's pause.
+    // minutes without a dwell's pause.
     let began = POLL_MS - 2_000;
     let stopped = began + 600_000;
     let ticks = run_loop(
@@ -6134,7 +6137,7 @@ fn a_knob_that_never_rests_does_not_stop_the_board_polling() {
         &mut backend,
         &mut poll_ms,
         stopped,
-        stopped + 1_000,
+        stopped + 2_000,
         |_| 0,
     );
     assert_eq!(ticks.len(), 1);
@@ -6142,7 +6145,7 @@ fn a_knob_that_never_rests_does_not_stop_the_board_polling() {
     assert_eq!(
         *at,
         stopped - 100 + TURN_SETTLE_MS,
-        "300 ms after the last click"
+        "one dwell after the last click"
     );
     assert_eq!(ticked.plan, Plan::Jump);
     assert_eq!(ticked.committed.as_deref(), Some(on_board(&course)));
@@ -6259,7 +6262,7 @@ fn a_tick_fetches_nothing_for_a_knob_that_turned_while_its_lists_were_out() {
     assert_eq!(ticked.asked, None, "the hand may not be done");
     assert_eq!(
         on_board(&course),
-        "m-final",
+        "m-live",
         "and the rotation did not step it"
     );
 

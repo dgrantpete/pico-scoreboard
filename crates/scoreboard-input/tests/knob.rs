@@ -8,7 +8,7 @@
 //! No one layer keeps it. [`Position`] is what makes the clicks add up when
 //! reports are written over, [`MenuController`] decides whether a turn is the
 //! menu's or the board's, and [`Course`] does the rest: it walks the day and
-//! pins, holds the fetch until the knob has rested, and says what each tick
+//! list and holds the fetch until the knob has rested, and says what each tick
 //! does. Each is tested where it lives. This is the three together, joined as
 //! the firmware's poll loop joins them — the same calls on the same types,
 //! with a stand-in where the loop has a network.
@@ -20,9 +20,10 @@ use scoreboard_model::poll::{
     Answer, Course, Due, PIN_ABSENCE_MS, PINNED_LIST_REFRESH_MS, Plan, TURN_SETTLE_MS, Target,
     Turned, Verdict,
 };
-use scoreboard_model::{ListSink, Sport, Store};
+use scoreboard_model::{ListSink, LocalClock, Mode, Sport, Store};
 use scoreboard_wire::GameState;
-use scoreboard_wire::games::Game;
+use scoreboard_wire::games::{Game, Row};
+use scoreboard_wire::{TeamColors, TeamState};
 
 /// The shipped rotation period and poll interval.
 const ROTATION_MS: u64 = 60_000;
@@ -33,15 +34,28 @@ const SETTINGS: Settings = Settings {
     brightness: 100,
 };
 
-/// A game as a list without rows names it.
-fn rowless(state: GameState, id: &str) -> Game<'_> {
+/// A game as its league's list sends it, its away team named after it.
+fn listed(state: GameState, id: &str) -> Game<'_> {
+    let team = |abbreviation| TeamState {
+        abbreviation,
+        score: 0,
+        colors: TeamColors {
+            primary: 0x00FF_8000,
+            alternate: 0,
+        },
+    };
     Game {
         state,
         id,
         stopped: false,
         arrow: None,
         called_off: false,
-        row: None,
+        row: Some(Row {
+            away: team(id),
+            home: team("HOME"),
+            start: 0,
+            status: "",
+        }),
     }
 }
 
@@ -55,8 +69,8 @@ struct Board {
     /// The setting the brightness loop would be reading.
     brightness: u8,
     saved: Option<Changes>,
-    /// How many times the spinner was put up.
-    spinners: usize,
+    /// How many times the list was opened.
+    opened: usize,
     /// What each league lists.
     lists: [Vec<(GameState, &'static str)>; 2],
     /// Games whose detail answers 404.
@@ -79,7 +93,7 @@ impl Board {
             knob: Position::new(),
             brightness: SETTINGS.brightness,
             saved: None,
-            spinners: 0,
+            opened: 0,
             lists: [
                 vec![(GameState::Live, "m-live"), (GameState::Final, "m-final")],
                 vec![(GameState::Live, "n-live"), (GameState::Pregame, "n-pre")],
@@ -122,17 +136,37 @@ impl Board {
         match action {
             Action::Handled => {}
             Action::ToggleLock => {
-                self.course.toggle_pin();
+                if !self.course.list_pressed(true, now_ms) {
+                    self.course.toggle_pin();
+                }
             }
             Action::Turn(clicks) => {
                 if self.course.turn(clicks, now_ms) == Turned::Began {
-                    self.spinners += 1;
+                    self.opened += 1;
                 }
             }
             Action::Brightness(level) => self.brightness = level,
             Action::Save(changes) => self.saved = Some(changes),
             Action::Skip | Action::SkipLeague => panic!("a knob does not skip"),
         }
+        self.show_list(now_ms);
+    }
+
+    /// What comes before every publish.
+    fn show_list(&mut self, now_ms: u64) {
+        let clock = LocalClock {
+            now_epoch_s: 0,
+            utc_offset_s: None,
+        };
+        self.course.show_list(&mut self.store, clock, now_ms);
+    }
+
+    /// The game the list's frame is on, or `None` while the list is not in the
+    /// store.
+    fn framed(&self) -> Option<&str> {
+        let slate = &self.store.snapshot().slate;
+        let row = &slate.rows[usize::from(slate.cursor?)];
+        Some(&row.abbreviations[0])
     }
 
     /// One tick with nothing arriving while its requests are out.
@@ -150,7 +184,7 @@ impl Board {
             for (source, games) in self.lists.iter().enumerate() {
                 let mut update = self.course.update_source(source as u8);
                 for (state, id) in games {
-                    update.entry(rowless(*state, id));
+                    update.entry(listed(*state, id));
                 }
             }
             self.course
@@ -169,10 +203,12 @@ impl Board {
             if self.course.answered(source, &id, answer) == Verdict::Keep
                 && self.course.on(source, &id)
             {
+                self.store.set_mode(Mode::Pregame);
                 self.course.committed(source, &id);
             }
         }
         self.course.finish();
+        self.show_list(now_ms);
         plan
     }
 
@@ -209,9 +245,13 @@ fn a_spin_of_the_knob_is_one_fetch_of_the_game_it_stops_on() {
         board.report(driver.turn(1), now);
         now += 60;
     }
-    assert_eq!(board.shown(), "m-final", "three games on from the first");
-    assert!(board.pinned(), "and pinned there");
-    assert_eq!(board.spinners, 1, "one spinner for the whole gesture");
+    assert_eq!(
+        board.framed(),
+        Some("m-final"),
+        "three games on from the first"
+    );
+    assert_eq!(board.opened, 1, "one list for the whole gesture");
+    assert_eq!(board.shown(), "m-live", "and the board has not moved");
     assert_eq!(board.fetched, ["m-live"], "nothing fetched on the way past");
 
     // The knob rests, and the tick its rest brings is the fetch.
@@ -219,6 +259,9 @@ fn a_spin_of_the_knob_is_one_fetch_of_the_game_it_stops_on() {
     assert_eq!(rested, 10_000 + 2 * 60 + TURN_SETTLE_MS);
     assert_eq!(board.tick(rested), Plan::Jump);
     assert_eq!(board.fetched, ["m-live", "m-final"]);
+    assert_eq!(board.shown(), "m-final");
+    assert!(board.pinned(), "and pinned there");
+    assert_eq!(board.framed(), None, "with the list gone");
     assert_eq!(
         board.refreshes, 1,
         "the lists were not refetched for a turn"
@@ -237,7 +280,11 @@ fn reports_written_over_on_the_way_cost_no_clicks() {
         newest = driver.turn(clicks);
     }
     board.report(newest, 5_000);
-    assert_eq!(board.shown(), "m-final", "three on, net, of four games");
+    assert_eq!(
+        board.framed(),
+        Some("m-final"),
+        "three on, net, of four games"
+    );
 }
 
 #[test]
@@ -250,7 +297,7 @@ fn a_knob_that_goes_out_and_comes_back_between_two_looks_changes_nothing() {
     assert_eq!(board.shown(), "m-live");
     assert!(!board.pinned(), "no turn reached the board, so no pin");
     assert_eq!(board.course.due(), Due::Later);
-    assert_eq!(board.spinners, 0);
+    assert_eq!(board.opened, 0);
 }
 
 #[test]
@@ -266,15 +313,13 @@ fn a_click_during_the_fetch_drops_that_answer_and_fetches_again() {
     });
     assert_eq!(plan, Plan::Jump);
     assert_eq!(board.fetched.last().map(String::as_str), Some("n-live"));
+    assert_eq!(board.framed(), Some("n-pre"));
     assert_eq!(
         board.shown(),
-        "n-pre",
+        "m-live",
         "the board has left the game whose answer was on its way"
     );
-    assert_eq!(
-        board.spinners, 1,
-        "the spinner stays up; it is not raised twice"
-    );
+    assert_eq!(board.opened, 1, "the list stays up");
 
     let rested_again = board.rested();
     assert_eq!(rested_again, rested + 80 + TURN_SETTLE_MS);
@@ -294,11 +339,15 @@ fn a_positive_turn_is_the_next_game_the_row_below_and_brighter() {
     // The menu closed: on through the day's order, and back.
     assert_eq!(board.shown(), "m-live");
     board.report(driver.turn(1), 1_000);
-    assert_eq!(board.shown(), "n-live", "positive is the next game");
+    assert_eq!(board.framed(), Some("n-live"), "positive is the next game");
     board.report(driver.turn(1), 1_100);
-    assert_eq!(board.shown(), "n-pre");
+    assert_eq!(board.framed(), Some("n-pre"));
     board.report(driver.turn(-1), 1_200);
-    assert_eq!(board.shown(), "n-live", "negative is the game before");
+    assert_eq!(
+        board.framed(),
+        Some("n-live"),
+        "negative is the game before"
+    );
 
     // The menu open: down the rows, and back up.
     board.press(Press::Long, 2_000);
@@ -371,7 +420,7 @@ fn inside_the_menu_a_turn_moves_the_cursor_and_the_board_stays() {
 
     // With the menu closed the knob is the board's again.
     board.report(driver.turn(1), 5_000);
-    assert_eq!(board.shown(), "n-live");
+    assert_eq!(board.framed(), Some("n-live"));
     assert_eq!(board.brightness, 60);
 }
 
@@ -515,4 +564,42 @@ fn a_pinned_game_that_answers_not_found_is_checked_against_the_lists_on_the_next
     board.tick(5 * POLL_MS);
     assert_eq!(board.fetched.last().map(String::as_str), Some("m-final"));
     assert!(board.pinned());
+}
+
+#[test]
+fn a_press_on_the_list_goes_to_the_framed_game_and_is_not_the_pins() {
+    let mut board = Board::new();
+    let mut driver = Position::new();
+    board.report(driver.turn(1), 1_000);
+    board.press(Press::Short, 1_200);
+    assert_eq!(board.course.due(), Due::At(1_200), "now, not at the dwell");
+    assert_eq!(board.tick(1_200), Plan::Jump);
+    assert_eq!(board.shown(), "n-live");
+    assert!(board.pinned());
+    assert_eq!(board.framed(), None);
+
+    // The list is gone, and the same press is the pin's.
+    board.press(Press::Short, 5_000);
+    assert!(!board.pinned());
+}
+
+#[test]
+fn a_long_press_on_the_list_opens_the_menu_and_nothing_was_chosen() {
+    let mut board = Board::new();
+    let mut driver = Position::new();
+    board.report(driver.turn(1), 1_000);
+    board.press(Press::Long, 1_500);
+    assert!(board.menu.active());
+    assert_eq!(board.framed(), None);
+    assert!(!board.course.list_open());
+    assert_eq!(board.course.due(), Due::Later);
+
+    // The knob is the menu's while it is open, and the board's after it: a
+    // turn opens the list afresh, from the game on the panel.
+    board.report(driver.turn(3), 2_000);
+    assert_eq!(board.store.snapshot().menu.highlight, 3);
+    board.press(Press::Long, 3_000);
+    assert_eq!((board.shown(), board.pinned()), ("m-live", false));
+    board.report(driver.turn(2), 4_000);
+    assert_eq!(board.framed(), Some("n-pre"));
 }

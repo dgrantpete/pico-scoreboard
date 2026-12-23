@@ -13,6 +13,8 @@
 //! - [`Slate`] — the merged games list and the live-first rotation over it,
 //!   and [`Warmer`] over the top of it: which crest an idle poller should
 //!   fetch next, so a skip lands on a game whose logos are already in the pool.
+//! - [`Course`] — every decision the poll loop makes between two requests, the
+//!   on-screen list of games ([`browse`]) among them.
 //! - [`WireFeed`] — decodes the backend's packed format, the one way upstream
 //!   data arrives.
 //!
@@ -23,6 +25,7 @@
 extern crate std;
 
 pub mod basketball;
+pub mod browse;
 pub mod channel;
 pub mod color;
 pub mod feed;

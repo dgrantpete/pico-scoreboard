@@ -14,9 +14,19 @@
 //! | button A, long | next league | nothing (but it counts as input) |
 //! | button B, short | pin or release the board | select the highlighted row |
 //! | button B, long | open the menu | save and close |
-//! | knob, a turn | walk that many games and pin | cursor that many rows, either way, wrapping; or the brightness, while it is being adjusted |
+//! | knob, a turn | move that many games in the list, opening it | cursor that many rows, either way, wrapping; or the brightness, while it is being adjusted |
 //! | knob, short press | pin or release the board | select the highlighted row |
 //! | knob, long press | open the menu | save and close |
+//!
+//! **"Menu closed" includes the list of games**, which is not this
+//! controller's: it belongs to the board's course, and so does what a press
+//! means over it. A short press comes back from here as [`Action::Skip`] or
+//! [`Action::ToggleLock`] whether or not the list is up, and the caller offers
+//! it to the list first
+//! ([`list_pressed`](scoreboard_model::Course::list_pressed)), which takes it
+//! as "go to the framed game now". A long press that opens the menu needs
+//! nothing said about it: the course finds the menu in the store, and the list
+//! is over.
 //!
 //! [`MenuController::press`] takes the buttons and [`MenuController::knob`]
 //! the knob; underneath them the session is the same one. The one thing that
@@ -223,14 +233,16 @@ pub struct Changes {
 pub enum Action {
     /// The menu handled it, or refused it. Nothing else to do.
     Handled,
-    /// Advance to the next game.
+    /// Advance to the next game; or, with the list of games up, open the one
+    /// the rotation is on its way to.
     Skip,
     /// Advance to the next league's games.
     SkipLeague,
-    /// Toggle the rotation lock.
+    /// Toggle the rotation lock; or, with the list of games up, go to the
+    /// framed game now and pin it.
     ToggleLock,
-    /// Walk this many games through the day and pin the board where the walk
-    /// stops: a knob turned with the menu closed.
+    /// Move this many games through the list, opening it if it is closed: a
+    /// knob turned with the menu closed.
     Turn(i32),
     /// The knob turned the brightness to this setting. Show it now, by
     /// putting it in the running configuration, and do not save it yet: the

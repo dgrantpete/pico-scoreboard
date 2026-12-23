@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{game, refresh, rowless, slate};
+use common::{game, pin_on, refresh, rowless, slate};
 use scoreboard_model::prefetch::MAX_FAILED;
 use scoreboard_model::{Crest, Slate, Warmer};
 use scoreboard_wire::GameState::{Final, Live};
@@ -131,7 +131,7 @@ fn a_board_pinned_outside_the_rotation_is_warmed_from_the_top_of_it() {
         ],
     );
     slate.rebuild();
-    slate.turn(2);
+    pin_on(&mut slate, 2);
     assert_eq!(slate.current().unwrap().id, "m3");
 
     // Only the two games in play; the pinned final is not the warmer's

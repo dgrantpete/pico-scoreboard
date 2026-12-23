@@ -3,10 +3,10 @@
 mod common;
 
 use common::{
-    game, order, receive, refresh, rowless, scores, slate, sources, version_2, version_3,
+    game, order, pin_on, receive, refresh, rowless, scores, slate, sources, version_2, version_3,
 };
 use scoreboard_model::color::Rgb888;
-use scoreboard_model::poll::{Course, Plan};
+use scoreboard_model::poll::{Course, Plan, Turned};
 use scoreboard_model::slate::{LISTED_ID, MAX_ROWS, MAX_SLATE, Settled};
 use scoreboard_model::{Slate, SlateRow};
 use scoreboard_wire::GameState::{Final, Live, Pregame};
@@ -260,7 +260,7 @@ fn a_game_only_a_pin_is_holding_has_no_row() {
     let mut slate = slate();
     refresh(&mut slate, 0, &[game(Live, "1", TEAMS, 1)]);
     slate.rebuild();
-    slate.turn(1);
+    pin_on(&mut slate, 1);
     refresh(&mut slate, 0, &[game(Live, "2", TEAMS, 2)]);
     assert_eq!(slate.rebuild(), Settled::Absent);
     assert_eq!(slate.current().unwrap().id, "1");
@@ -303,10 +303,10 @@ fn a_frozen_slate_changes_its_scores_and_not_its_order() {
     assert_eq!(order(&slate), ["a", "b", "x", "y"]);
     assert_eq!(scores(&slate), [Some(5), Some(2), Some(7), Some(6)]);
 
-    // The hand still walks what it sees.
-    slate.turn(1);
+    // A game can still be chosen from what is on the panel.
+    pin_on(&mut slate, 1);
     assert_eq!(slate.current().unwrap().id, "b");
-    slate.turn(2);
+    pin_on(&mut slate, 2);
     assert_eq!(slate.current().unwrap().id, "y");
 
     assert_eq!(slate.thaw(), Settled::Stayed);
@@ -349,7 +349,7 @@ fn the_thaw_settles_the_board_as_a_refresh_would() {
 
     // Pinned: held.
     let mut slate = on_the_panel();
-    slate.turn(4);
+    pin_on(&mut slate, 4);
     refresh(&mut slate, 0, &[game(Live, "b", TEAMS, 2)]);
     assert_eq!(slate.thaw(), Settled::Absent);
     assert_eq!(slate.current().unwrap().id, "a");
@@ -393,7 +393,7 @@ fn a_full_frozen_slate_leaves_new_games_out_and_updates_the_rest() {
 }
 
 #[test]
-fn the_course_walks_a_day_of_version_2_lists() {
+fn a_day_of_version_2_lists_polls_and_has_no_list_to_open() {
     let mut course = Course::new();
     course.set_sources(&sources());
     let plan = course.begin(0, 60_000);
@@ -405,8 +405,10 @@ fn the_course_walks_a_day_of_version_2_lists() {
     course.listed(plan, true, 0).unwrap();
     assert_eq!(course.slate().current().unwrap().id, "401000002");
     course.committed(0, "401000002");
-    course.turn(1, 1_000);
-    assert_eq!(course.slate().current().unwrap().id, "401000001");
+    assert_eq!(course.turn(1, 1_000), Turned::Nowhere);
+    assert!(!course.list_open());
+    assert!(!course.slate().locked());
+    assert_eq!(course.slate().current().unwrap().id, "401000002");
 }
 
 /// A small generator, so that a failure is the same failure every run.
