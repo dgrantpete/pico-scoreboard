@@ -11,6 +11,7 @@ use scoreboard_espn::football::{
     Counts, DetailExtractor, DetailOutcome, ExtractError, FootballError, GameExtract, ListEntries,
     ListExtractor,
 };
+use scoreboard_espn::row::ListGame;
 use scoreboard_wire::{GameState, SliceSink, football as wire};
 
 // ---------------------------------------------------------------- helpers
@@ -115,8 +116,8 @@ fn hex(bytes: &[u8]) -> String {
 struct Collect(Vec<(String, GameState)>);
 
 impl ListEntries for Collect {
-    fn entry(&mut self, game_id: &str, state: GameState) {
-        self.0.push((game_id.to_string(), state));
+    fn entry(&mut self, game: &ListGame) {
+        self.0.push((game.id.to_string(), game.state));
     }
 }
 

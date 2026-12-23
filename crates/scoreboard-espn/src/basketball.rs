@@ -112,6 +112,7 @@ use crate::common::{
     Market, OddsScratch, Quirk, Quirks, WireText,
 };
 use crate::path::{ContainerKind, Directive, Error, Pattern, Seg, Sink, StreamMatcher, Value};
+use crate::row::{self, final_word, period_word, word, ListGame, Play};
 use scoreboard_wire::basketball::{
     Ledger, Make, Records, Run, TeamLedger, MAX_COORDINATE_X, MAX_COORDINATE_Y, MAX_MAKES,
     MIN_COORDINATE_Y, RUN_SHOW,
@@ -225,6 +226,14 @@ impl Rules {
         regulation: 2,
         flash_types: &COLLEGE_FLASH_TYPES,
     };
+
+    /// Regulation's periods as the games list names them.
+    fn period_names(&self) -> &'static [&'static str] {
+        match self.regulation {
+            2 => row::HALVES,
+            _ => row::QUARTERS,
+        }
+    }
 
     /// §3.7's filter.
     fn flashes(&self, type_id: u16) -> bool {
@@ -895,9 +904,10 @@ struct LeaderSlot {
 )]
 enum Mode<'c> {
     List {
-        /// Called once per clean event that has a competition, with the
-        /// event id and its state — the games-list payload.
-        on_game: &'c mut dyn FnMut(&str, GameState),
+        /// Called once per clean event that has a competition — the
+        /// games-list payload.
+        on_game: &'c mut dyn FnMut(&ListGame),
+        rules: Rules,
     },
     Detail {
         target: &'c str,
@@ -917,11 +927,15 @@ pub struct Extractor<'c, Q: Quirks> {
 }
 
 impl<'c, Q: Quirks> Extractor<'c, Q> {
-    /// Games-list mode: every clean event with a competition yields
-    /// `(id, state)` — basketball's `list_state` is total, no exclusions,
-    /// and the same for every league, so the list takes no rules.
-    pub fn games_list(on_game: &'c mut dyn FnMut(&str, GameState), quirks: &'c mut Q) -> Self {
-        Self::new(Mode::List { on_game }, quirks)
+    /// Games-list mode: every clean event with a competition yields a
+    /// [`ListGame`] — basketball's `list_state` is total, no exclusions. The
+    /// league's `rules` name the periods.
+    pub fn games_list(
+        rules: Rules,
+        on_game: &'c mut dyn FnMut(&ListGame),
+        quirks: &'c mut Q,
+    ) -> Self {
+        Self::new(Mode::List { on_game, rules }, quirks)
     }
 
     /// Game-detail mode for one event id under its league's `rules`. Every
@@ -986,14 +1000,9 @@ impl<'c, Q: Quirks> Extractor<'c, Q> {
         }
 
         match &mut self.mode {
-            Mode::List { on_game } => {
+            Mode::List { on_game, rules } => {
                 if let Some(state) = s.state {
-                    let listed = match state {
-                        StateKind::Pre => GameState::Pregame,
-                        StateKind::In => GameState::Live,
-                        StateKind::Post => GameState::Final,
-                    };
-                    on_game(s.id.as_str(), listed);
+                    on_game(&list_game(s, state, phase, rules.period_names()));
                 }
                 // A clean event with an empty competitions array lists
                 // nothing, exactly like the backend's filter_map.
@@ -1549,6 +1558,51 @@ fn deserializes(s: &EventScratch) -> bool {
         StateKind::In => s.situation_seen,
         StateKind::Post => true,
     }
+}
+
+/// The games list's view of a clean event with a competition.
+fn list_game(
+    s: &EventScratch,
+    state: StateKind,
+    phase: LivePhase,
+    period_names: &[&str],
+) -> ListGame {
+    let (state, play) = match state {
+        StateKind::Pre => (GameState::Pregame, Play::default()),
+        StateKind::In => (
+            GameState::Live,
+            Play {
+                status: match phase {
+                    LivePhase::Halftime => word("HALF"),
+                    LivePhase::EndOfPeriod | LivePhase::InProgress => {
+                        period_word(period_names, s.period)
+                    }
+                },
+                stopped: phase != LivePhase::InProgress,
+                arrow: None,
+            },
+        ),
+        StateKind::Post => (
+            GameState::Final,
+            Play::result(final_word(period_names, s.period)),
+        ),
+    };
+    row::list_game(row::Event {
+        id: s.id.as_str(),
+        state,
+        description: s.desc_seen.then_some(s.desc.as_str()),
+        start: s.start_time,
+        teams: s.competitors.each_ref().map(|competitor| row::Team {
+            home_away: competitor.home_away,
+            abbreviation: competitor.abbreviation.as_str(),
+            score: competitor.score,
+            colors: TeamColors {
+                primary: competitor.color.unwrap_or(0),
+                alternate: competitor.alternate.unwrap_or(0),
+            },
+        }),
+        play,
+    })
 }
 
 /// The transform tier (`backend/src/nba/transform.rs`): runs only on the

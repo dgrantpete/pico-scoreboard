@@ -3,7 +3,7 @@
 //! One const path table over the ESPN scoreboard body (`$.events[*]…`)
 //! drives both entry points:
 //!
-//! - [`ListExtractor`] — the games list: `(game_id, state)` per displayable
+//! - [`ListExtractor`] — the games list: a [`ListGame`] per displayable
 //!   event plus ok/failed counts. The list is not a cheaper parse: every
 //!   event runs the full deserialize-tier validation, exactly like the
 //!   backend's `parse_events` (DESIGN.md rulings 1 and 13).
@@ -38,11 +38,13 @@
 //! see the variant's doc.
 
 use crate::common::{
-    EText, Exact, HomeAway, LineTeam, Market, OddsScratch, Quirk, Quirks, linescore_byte, num_i16,
-    num_u8, num_u16, order_home_away, parse_hex_rgb, parse_live_phase, parse_record,
-    parse_start_time, saturate_score, set_text, stable_sort_by_key, team_lines, wire_phase,
+    EText, Exact, HomeAway, IgnoreQuirks, LineTeam, LivePhase, Market, OddsScratch, Quirk, Quirks,
+    linescore_byte, num_i16, num_u8, num_u16, order_home_away, parse_hex_rgb, parse_live_phase,
+    parse_record, parse_start_time, saturate_score, set_text, stable_sort_by_key, team_lines,
+    wire_phase,
 };
 use crate::path::{self, ContainerKind, Directive, Pattern, Seg, Sink, StreamMatcher, Value};
+use crate::row::{self, ListGame, Play, final_word, period_word, word};
 use scoreboard_wire::football as wire;
 use scoreboard_wire::{GameState, MAX_LINE_SCORE, Record, Side, TeamColors};
 
@@ -304,11 +306,9 @@ pub struct ListReport<E, Q> {
     pub quirks: Q,
 }
 
-/// Receives finalized games-list entries in event order. `game_id` borrows
-/// the extractor's scratch and is only valid for the duration of the call
-/// (bounded at the wire's 255-byte string cap, same truncation as encode).
+/// Receives finalized games-list entries in event order.
 pub trait ListEntries {
-    fn entry(&mut self, game_id: &str, state: GameState);
+    fn entry(&mut self, game: &ListGame);
 }
 
 /// The detail extractor's stand-in — detail mode emits no list entries.
@@ -316,7 +316,7 @@ pub trait ListEntries {
 pub struct NoEntries;
 
 impl ListEntries for NoEntries {
-    fn entry(&mut self, _game_id: &str, _state: GameState) {}
+    fn entry(&mut self, _game: &ListGame) {}
 }
 
 // --------------------------------------------------------- the extract
@@ -1125,7 +1125,7 @@ impl<E: ListEntries, Q: Quirks> FootballSink<E, Q> {
             None => {
                 if self.ev.comp_count > 0 {
                     if let Some(state) = self.ev.comp0.state {
-                        self.entries.entry(&self.ev.id, state.game_state());
+                        self.entries.entry(&list_game(&self.ev, state));
                     }
                 }
                 Directive::Continue
@@ -1181,6 +1181,49 @@ impl<E: ListEntries, Q: Quirks> Sink for FootballSink<E, Q> {
         }
         self.on_leave(pattern, indices)
     }
+}
+
+// --------------------------------------------------------- the list view
+
+/// The games list's view of a clean event with a competition. An unknown
+/// live description raises no quirk here: the game's detail reports it.
+fn list_game(ev: &EventScratch, state: St) -> ListGame {
+    let d = &ev.comp0;
+    let description = d.description.then_some(d.description_text.as_str());
+    let play = match state {
+        St::Pre => Play::default(),
+        St::In => {
+            let phase = parse_live_phase(description, &mut IgnoreQuirks);
+            Play {
+                status: match phase {
+                    LivePhase::Halftime => word("HT"),
+                    LivePhase::EndOfPeriod | LivePhase::InProgress => {
+                        period_word(row::QUARTERS, d.period)
+                    }
+                },
+                stopped: phase != LivePhase::InProgress,
+                arrow: None,
+            }
+        }
+        St::Post => Play::result(final_word(row::QUARTERS, d.period)),
+    };
+    let color = |text: &Option<EText>| text.as_deref().and_then(parse_hex_rgb).unwrap_or(0);
+    row::list_game(row::Event {
+        id: &ev.id,
+        state: state.game_state(),
+        description,
+        start: parse_start_time(&ev.date),
+        teams: d.competitors.each_ref().map(|competitor| row::Team {
+            home_away: competitor.home_away,
+            abbreviation: &competitor.abbreviation,
+            score: competitor.score.parse().ok(),
+            colors: TeamColors {
+                primary: color(&competitor.color),
+                alternate: color(&competitor.alternate_color),
+            },
+        }),
+        play,
+    })
 }
 
 // -------------------------------------------------------- the transform

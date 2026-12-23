@@ -4,10 +4,11 @@
 //! 1 and 14); the extraction itself is the shared crate's.
 
 use scoreboard_espn::mlb::{self, DetailError, Extract, ListError, TransformError};
+use scoreboard_espn::row::ListGame;
 
 use crate::error::AppError;
 use crate::espn::adapt::{
-    SCRATCH_LEN, TracingQuirks, TransformKind, domain_colors, domain_record, domain_state,
+    SCRATCH_LEN, TracingQuirks, TransformKind, domain_colors, domain_list_entry, domain_record,
     events_malformed, stream_error, transform_error, warn_failed_events,
 };
 use crate::shared::game::{GameListEntry, LastPlay};
@@ -21,11 +22,8 @@ use super::types::{
 struct Entries(Vec<GameListEntry>);
 
 impl mlb::ListSink for Entries {
-    fn entry(&mut self, id: &str, state: scoreboard_wire::GameState) {
-        self.0.push(GameListEntry {
-            id: id.to_string(),
-            state: domain_state(state),
-        });
+    fn entry(&mut self, game: &ListGame) {
+        self.0.push(domain_list_entry("mlb", game));
     }
 }
 

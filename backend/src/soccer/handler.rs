@@ -37,7 +37,7 @@ async fn fetch_commentary(
     params(("league" = String, Path, description = "ESPN soccer league slug (fifa.world, usa.1, eng.1, mex.1)")),
     responses(
         (status = 200, description = "Today's games with per-game state. Binary encoding available via `Accept: application/x-scoreboard-struct` (see crates/scoreboard-wire)", body = Vec<GameListEntry>),
-        (status = 304, description = "Game set and states unchanged since client's If-None-Match"),
+        (status = 304, description = "The list, in the representation asked for, is unchanged since client's If-None-Match"),
         (status = 404, description = "Unknown league", body = ErrorResponse),
         (status = 502, description = "ESPN upstream error", body = ErrorResponse),
     ),

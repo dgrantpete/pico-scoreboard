@@ -72,6 +72,8 @@ use espn::league::AnyLeague;
         logo::OutputFormat,
         shared::game::GameListEntry,
         shared::game::GameState,
+        shared::game::GameRow,
+        shared::game::InningArrow,
         shared::game::Record,
         shared::game::LivePhase,
         shared::game::Side,

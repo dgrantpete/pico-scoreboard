@@ -11,6 +11,7 @@ use scoreboard_espn::common::{Quirk, Quirks};
 use scoreboard_espn::mlb::{
     Counts, DetailError, DetailExtractor, Extract, ListExtractor, ListSink, TransformError,
 };
+use scoreboard_espn::row::ListGame;
 use scoreboard_wire::{GameState, SliceSink};
 use serde_json::{Value, json};
 use std::fs;
@@ -52,8 +53,8 @@ fn wrap(events: &[&str]) -> Vec<u8> {
 struct Entries(Vec<(String, GameState)>);
 
 impl ListSink for Entries {
-    fn entry(&mut self, id: &str, state: GameState) {
-        self.0.push((id.to_string(), state));
+    fn entry(&mut self, game: &ListGame) {
+        self.0.push((game.id.to_string(), game.state));
     }
 }
 

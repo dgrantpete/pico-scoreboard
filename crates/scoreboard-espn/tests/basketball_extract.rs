@@ -10,6 +10,7 @@ use scoreboard_espn::basketball::{
     self, DetailOutcome, Extractor, Kind, Rules, ScanStats, TransformError,
 };
 use scoreboard_espn::common::{IgnoreQuirks, Quirk, Quirks};
+use scoreboard_espn::row::ListGame;
 use scoreboard_espn::StreamMatcher;
 use scoreboard_wire::{GameState, SliceSink};
 use std::fs;
@@ -117,11 +118,11 @@ fn run_detail(body: &str, target: &str, sizes: &[usize]) -> (DetailOutcome, Scan
 
 fn run_list(body: &str, sizes: &[usize]) -> (Vec<(String, GameState)>, ScanStats) {
     let mut entries: Vec<(String, GameState)> = Vec::new();
-    let mut on_game = |id: &str, state: GameState| entries.push((id.to_string(), state));
+    let mut on_game = |game: &ListGame| entries.push((game.id.to_string(), game.state));
     let mut quirks = IgnoreQuirks;
     let extractor = feed(
         body,
-        Extractor::games_list(&mut on_game, &mut quirks),
+        Extractor::games_list(Rules::NBA, &mut on_game, &mut quirks),
         sizes,
     );
     let stats = extractor.stats();

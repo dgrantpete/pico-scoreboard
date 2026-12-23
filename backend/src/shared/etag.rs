@@ -1,5 +1,4 @@
 use axum::{
-    Json,
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -21,6 +20,14 @@ pub(crate) fn compute_games_etag(tokens: &[String]) -> String {
     hex::encode(&digest[..8])
 }
 
+/// First 16 hex chars of SHA-1 over a list body as it is sent, so the tag
+/// changes with every field the body carries — its version byte included,
+/// which is what keeps an empty list of one version from answering 304 to a
+/// client holding another's.
+pub fn list_body_etag(body: &[u8]) -> String {
+    hex::encode(&Sha1::digest(body)[..8])
+}
+
 /// True when the client asked for the packed binary format (see `wire.rs`). A
 /// substring match, so parameters after the media type are ignored: released
 /// firmware asks for game details with `; ext=2` and must keep being served.
@@ -36,19 +43,29 @@ pub(crate) fn wants_struct(headers: &HeaderMap) -> bool {
 /// the client's `If-None-Match` header, and the negotiated format. Shared by
 /// every sport — the list wire encoding is sport-agnostic (`state` + id).
 ///
-/// Both representations share the ETag (with `Vary: Accept`); there are no
-/// shared caches in this deployment and a given client always requests one
-/// format.
+/// Each representation has its own ETag (with `Vary: Accept`), because they
+/// carry different things: the packed list's covers ids and states, all it
+/// holds, while the JSON one's covers its whole body, or a browser asking
+/// again would be told a changed score had not changed.
 pub(crate) fn games_response(
     entries: Vec<GameListEntry>,
     if_none_match: Option<&str>,
     use_struct: bool,
 ) -> Response {
-    let tokens: Vec<String> = entries
-        .iter()
-        .map(|e| format!("{}:{}", e.id, e.state.code()))
-        .collect();
-    let etag = compute_games_etag(&tokens);
+    let (etag, content_type, body) = if use_struct {
+        let tokens: Vec<String> = entries
+            .iter()
+            .map(|e| format!("{}:{}", e.id, e.state.code()))
+            .collect();
+        (
+            compute_games_etag(&tokens),
+            wire::STRUCT_CONTENT_TYPE,
+            encode_game_list(&entries),
+        )
+    } else {
+        let body = serde_json::to_vec(&entries).expect("plain fields always serialize");
+        (list_body_etag(&body), "application/json", body)
+    };
     let quoted = format!("\"{}\"", etag);
 
     if if_none_match == Some(quoted.as_str()) {
@@ -59,23 +76,15 @@ pub(crate) fn games_response(
             .into_response();
     }
 
-    if use_struct {
-        (
-            [
-                (header::ETAG, quoted.as_str()),
-                (header::VARY, "Accept"),
-                (header::CONTENT_TYPE, wire::STRUCT_CONTENT_TYPE),
-            ],
-            encode_game_list(&entries),
-        )
-            .into_response()
-    } else {
-        (
-            [(header::ETAG, quoted.as_str()), (header::VARY, "Accept")],
-            Json(entries),
-        )
-            .into_response()
-    }
+    (
+        [
+            (header::ETAG, quoted.as_str()),
+            (header::VARY, "Accept"),
+            (header::CONTENT_TYPE, content_type),
+        ],
+        body,
+    )
+        .into_response()
 }
 
 #[cfg(test)]
@@ -89,6 +98,10 @@ mod tests {
             .map(|(id, state)| GameListEntry {
                 id: id.to_string(),
                 state: *state,
+                stopped: false,
+                arrow: None,
+                called_off: false,
+                row: None,
             })
             .collect()
     }
@@ -133,7 +146,7 @@ mod tests {
             ("401570001", GameState::Pregame),
         ]);
         let tag = format!("\"{}\"", compute_games_etag(&tokens(&list)));
-        let resp = games_response(list, Some(tag.as_str()), false);
+        let resp = games_response(list, Some(tag.as_str()), true);
         assert_eq!(resp.status(), StatusCode::NOT_MODIFIED);
         assert_eq!(etag_header(&resp), tag);
         let body = to_bytes(resp.into_body(), 4096).await.unwrap();
@@ -153,7 +166,7 @@ mod tests {
             ("401570001", GameState::Live),
             ("401570002", GameState::Live),
         ]);
-        let resp = games_response(after, Some(before_tag.as_str()), false);
+        let resp = games_response(after, Some(before_tag.as_str()), true);
 
         assert_eq!(resp.status(), StatusCode::OK);
         assert_ne!(etag_header(&resp), before_tag);
@@ -165,14 +178,8 @@ mod tests {
             ("401570729", GameState::Pregame),
             ("401570001", GameState::Live),
         ]);
-        let json_tag = {
-            let resp = games_response(list.clone(), None, false);
-            etag_header(&resp).to_string()
-        };
-
         let resp = games_response(list, None, true);
         assert_eq!(resp.status(), StatusCode::OK);
-        assert_eq!(etag_header(&resp), json_tag);
         assert_eq!(
             resp.headers().get(header::CONTENT_TYPE).unwrap(),
             wire::STRUCT_CONTENT_TYPE

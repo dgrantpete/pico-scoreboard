@@ -18,6 +18,7 @@ pub mod football;
 pub mod hockey;
 pub mod mlb;
 pub mod path;
+pub mod row;
 pub mod soccer;
 
 pub use path::{ContainerKind, Directive, Error, Pattern, Seg, Sink, StreamMatcher, Value};

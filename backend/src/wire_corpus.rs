@@ -21,6 +21,7 @@ use crate::espn::league::BasketballLeague;
 use crate::football::FootballGame;
 use crate::hockey::HockeyGame;
 use crate::mlb::MlbGame;
+use crate::shared::game::GameListEntry;
 use crate::soccer::SoccerGame;
 
 /// One corpus entry: the fixture's path relative to its sport directory
@@ -306,6 +307,62 @@ pub(crate) fn encoded_corpus() -> Vec<Encoded> {
     out
 }
 
+/// Every league's games list over its whole corpus: the league's fixtures, in
+/// name order, as one scoreboard body through its real adapter.
+pub(crate) fn game_lists() -> Vec<(&'static str, Vec<GameListEntry>)> {
+    fn board(sport: &str, league: &str) -> String {
+        let events: Vec<String> = fixture_names(sport)
+            .into_iter()
+            .filter(|name| name.starts_with(league))
+            .map(|name| {
+                let path = testdata().join(sport).join(format!("{name}.json"));
+                std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {path:?}: {e}"))
+            })
+            .collect();
+        format!("{{\"events\":[{}]}}", events.join(","))
+    }
+    let url = "test://corpus/list";
+    let basketball = |league: &str| {
+        crate::basketball::adapter::list_entries(
+            board("basketball", league).as_bytes(),
+            basketball_league(league),
+            url,
+        )
+    };
+    let football = |league: &str| {
+        crate::football::adapter::list_entries(board("football", league).as_bytes(), url)
+    };
+    [
+        (
+            "mlb",
+            crate::mlb::adapter::list_entries(board("mlb", "").as_bytes(), url),
+        ),
+        ("basketball/nba", basketball("nba/")),
+        (
+            "basketball/mens-college-basketball",
+            basketball("mens-college-basketball/"),
+        ),
+        ("football/nfl", football("nfl/")),
+        ("football/college-football", football("college-football/")),
+        (
+            "hockey/nhl",
+            crate::hockey::adapter::list_entries(board("hockey", "nhl/").as_bytes(), url),
+        ),
+        (
+            "soccer/fifa.world",
+            crate::soccer::adapter::list_entries(board("soccer", "fifa.world/").as_bytes(), url),
+        ),
+    ]
+    .into_iter()
+    .map(|(league, entries)| {
+        (
+            league,
+            entries.unwrap_or_else(|e| panic!("{league}: {e:?}")),
+        )
+    })
+    .collect()
+}
+
 /// Running per-class maximum. A struct rather than closures so the borrow
 /// checker lets the sport walks interleave string and team measurements.
 struct Maxima(BTreeMap<&'static str, usize>);
@@ -580,6 +637,38 @@ mod tests {
             on_disk, expected,
             "golden files and corpus entries disagree"
         );
+    }
+
+    /// The version-3 list of every league, pinned like the details. They live
+    /// beside `testdata/wire/` and not in it, because everything that walks
+    /// that directory reads each file as one game's detail.
+    #[test]
+    fn game_lists_encode_to_the_committed_golden_bytes() {
+        use scoreboard_wire::games;
+
+        let blessing = std::env::var_os("UPDATE_WIRE_GOLDENS").is_some();
+        for (league, entries) in game_lists() {
+            let bytes = crate::shared::wire::encode_game_list_v3(&entries);
+
+            // Nothing was cut: every listed fixture is in it, with its row.
+            let decoded: Vec<games::Game<'_>> = games::decode(&bytes)
+                .and_then(Iterator::collect)
+                .unwrap_or_else(|e| panic!("{league}: {e}"));
+            let expected: Vec<games::Game<'_>> = entries.iter().map(Into::into).collect();
+            assert_eq!(decoded, expected, "{league}");
+            assert!(decoded.iter().all(|game| game.row.is_some()), "{league}");
+
+            let path = testdata().join("wire_lists").join(format!("{league}.bin"));
+            if blessing {
+                std::fs::create_dir_all(path.parent().unwrap()).expect("golden dir");
+                std::fs::write(&path, &bytes).expect("write golden");
+                continue;
+            }
+            let golden = std::fs::read(&path).unwrap_or_else(|e| {
+                panic!("read golden {path:?}: {e} (bless with UPDATE_WIRE_GOLDENS=1)")
+            });
+            assert_eq!(hex::encode(&bytes), hex::encode(&golden), "{league}");
+        }
     }
 
     /// Decode is only trustworthy if it is exact, so every corpus payload is

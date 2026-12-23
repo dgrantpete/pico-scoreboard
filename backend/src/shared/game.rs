@@ -4,13 +4,48 @@
 use serde::Serialize;
 use utoipa::ToSchema;
 
-/// One entry in the games list: an ESPN event id and its current state. The
-/// firmware needs the state to know which detail payload to expect and to
-/// order its rotation (finals, then pregames) when no game is live.
-#[derive(Serialize, ToSchema, Clone)]
+use crate::shared::team::TeamState;
+
+/// One entry in the games list: an ESPN event id, its current state, and what
+/// one line of an on-screen list shows. The firmware needs the state to know
+/// which detail payload to expect and to order its rotation (finals, then
+/// pregames) when no game is live.
+///
+/// The packed list fielded units read carries the id and the state alone.
+#[derive(Serialize, ToSchema, Clone, PartialEq, Eq, Debug)]
 pub struct GameListEntry {
     pub id: String,
     pub state: GameState,
+    /// Play is stopped: halftime, or the end of a period.
+    pub stopped: bool,
+    /// The half of the inning in play; baseball only, null between halves.
+    pub arrow: Option<InningArrow>,
+    /// Postponed or cancelled.
+    pub called_off: bool,
+    /// Null when ESPN's event has no usable pair of teams or scores: the game
+    /// is still in the league's list, it only cannot be drawn there.
+    pub row: Option<GameRow>,
+}
+
+/// Top or bottom of the inning.
+#[derive(Serialize, ToSchema, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "lowercase")]
+pub enum InningArrow {
+    Up,
+    Down,
+}
+
+/// What one line of the on-screen list shows.
+#[derive(Serialize, ToSchema, Clone, PartialEq, Eq, Debug)]
+pub struct GameRow {
+    /// The score is 0 before the game and in one that was called off.
+    pub away: TeamState,
+    pub home: TeamState,
+    /// Unix epoch seconds, UTC; 0 is unknown.
+    pub start_time: u32,
+    /// The period or result, at most five characters ("Q3", "F/OT"); empty
+    /// before the game, whose line shows the start time.
+    pub status: String,
 }
 
 #[derive(Serialize, ToSchema, Clone, Copy, PartialEq, Eq, Debug)]

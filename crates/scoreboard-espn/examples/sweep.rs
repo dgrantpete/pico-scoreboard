@@ -26,8 +26,8 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use scoreboard_espn::basketball::{Extract, Rules};
 use scoreboard_espn::common::{Quirk, Quirks};
+use scoreboard_espn::row::ListGame;
 use scoreboard_espn::{basketball, football, mlb, soccer};
-use scoreboard_wire::GameState;
 
 #[derive(Default)]
 struct QuirkCount(BTreeMap<String, u64>);
@@ -289,7 +289,7 @@ fn process(
     }
 
     // List pass: full per-event validation, exact ok/failed counts.
-    let (ok, failed) = list_pass(sport, body, stats);
+    let (ok, failed) = list_pass(sport, league, body, stats);
     stats.events_ok += ok;
     stats.events_failed += failed;
 
@@ -303,14 +303,14 @@ fn process(
     }
 }
 
-fn list_pass(sport: &str, body: &[u8], stats: &mut Stats) -> (u64, u64) {
+fn list_pass(sport: &str, league: &str, body: &[u8], stats: &mut Stats) -> (u64, u64) {
     let mut quirks = QuirkCount::default();
     let mut scratch = vec![0u8; SCRATCH];
     let counts = match sport {
         "mlb" => {
             struct NoopSink;
             impl mlb::ListSink for NoopSink {
-                fn entry(&mut self, _id: &str, _state: GameState) {}
+                fn entry(&mut self, _game: &ListGame) {}
             }
             let mut sink = NoopSink;
             let mut ex =
@@ -333,8 +333,9 @@ fn list_pass(sport: &str, body: &[u8], stats: &mut Stats) -> (u64, u64) {
             }
         }
         "basketball" => {
-            let mut on_game = |_id: &str, _state: GameState| {};
-            let extractor = basketball::Extractor::games_list(&mut on_game, &mut quirks);
+            let rules = hoops_rules(league).expect("process screens the league");
+            let mut on_game = |_game: &ListGame| {};
+            let extractor = basketball::Extractor::games_list(rules, &mut on_game, &mut quirks);
             let mut matcher =
                 scoreboard_espn::StreamMatcher::new(basketball::PATHS, extractor, &mut scratch)
                     .expect("table");
@@ -370,7 +371,7 @@ fn list_pass(sport: &str, body: &[u8], stats: &mut Stats) -> (u64, u64) {
         "football" => {
             struct NoopEntries;
             impl football::ListEntries for NoopEntries {
-                fn entry(&mut self, _id: &str, _state: GameState) {}
+                fn entry(&mut self, _game: &ListGame) {}
             }
             let mut ex =
                 football::ListExtractor::new(NoopEntries, quirks, &mut scratch).expect("table");

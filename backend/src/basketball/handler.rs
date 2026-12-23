@@ -44,7 +44,7 @@ async fn fetch_summary(
     params(("league" = String, Path, description = "ESPN basketball league slug (nba, mens-college-basketball)")),
     responses(
         (status = 200, description = "Today's games with per-game state (pregame/live/final). Binary encoding available via `Accept: application/x-scoreboard-struct` (see crates/scoreboard-wire)", body = Vec<GameListEntry>),
-        (status = 304, description = "Game set and states unchanged since client's If-None-Match"),
+        (status = 304, description = "The list, in the representation asked for, is unchanged since client's If-None-Match"),
         (status = 404, description = "Unknown league", body = ErrorResponse),
         (status = 502, description = "ESPN upstream error", body = ErrorResponse),
     ),

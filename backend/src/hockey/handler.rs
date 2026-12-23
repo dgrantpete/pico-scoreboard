@@ -36,7 +36,7 @@ async fn fetch_summary(state: &AppState, extract: &Extract, game_id: &str) -> Op
     path = "/hockey/nhl/games",
     responses(
         (status = 200, description = "Today's NHL games with per-game state (pregame/live/final). Binary encoding available via `Accept: application/x-scoreboard-struct` (see crates/scoreboard-wire)", body = Vec<GameListEntry>),
-        (status = 304, description = "Game set and states unchanged since client's If-None-Match"),
+        (status = 304, description = "The list, in the representation asked for, is unchanged since client's If-None-Match"),
         (status = 502, description = "ESPN upstream error", body = ErrorResponse),
     ),
     tag = "hockey"

@@ -4,5 +4,7 @@
 pub mod etag;
 pub mod game;
 pub mod handler;
+#[cfg(test)]
+mod list_tests;
 pub mod team;
 pub mod wire;

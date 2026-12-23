@@ -100,6 +100,7 @@ use crate::common::{
     WireText,
 };
 use crate::path::{ContainerKind, Directive, Error, Pattern, Seg, Sink, StreamMatcher, Value};
+use crate::row::{self, hockey_final_word, hockey_period_word, ListGame, Play};
 
 use Seg::{AnyIndex, Index, Key};
 
@@ -833,6 +834,8 @@ const P_PROBABLE: usize = 40;
 const P_PROBABLE_NAME: usize = 41;
 const P_PROBABLE_ATHLETE: usize = 42;
 const P_PROBABLE_ATHLETE_ID: usize = 43;
+/// Read for the games list alone, to tell a called-off game.
+const P_DESCRIPTION: usize = 44;
 
 #[rustfmt::skip]
 static SCOREBOARD_TABLE: &[Pattern] = &[
@@ -880,6 +883,7 @@ static SCOREBOARD_TABLE: &[Pattern] = &[
     /* P_PROBABLE_NAME            */ &[Key("events"), AnyIndex, Key("competitions"), Index(0), Key("competitors"), AnyIndex, Key("probables"), AnyIndex, Key("name")],
     /* P_PROBABLE_ATHLETE         */ &[Key("events"), AnyIndex, Key("competitions"), Index(0), Key("competitors"), AnyIndex, Key("probables"), AnyIndex, Key("athlete"), Key("shortName")],
     /* P_PROBABLE_ATHLETE_ID      */ &[Key("events"), AnyIndex, Key("competitions"), Index(0), Key("competitors"), AnyIndex, Key("probables"), AnyIndex, Key("athlete"), Key("id")],
+    /* P_DESCRIPTION              */ &[Key("events"), AnyIndex, Key("competitions"), Index(0), Key("status"), Key("type"), Key("description")],
 ];
 
 // Summary body. Everything else in its 85–630 KB (rosters, standings, odds,
@@ -1053,6 +1057,7 @@ struct EventScratch {
     state: Option<GameState>,
     status_name: Exact<STATUS_NAME_BYTES>,
     alt_detail: Exact<ALT_DETAIL_BYTES>,
+    description: WireText,
     period: Option<u8>,
     period_bad: bool,
     clock: WireText,
@@ -1119,6 +1124,47 @@ pub enum TransformError {
     Score,
     /// The pregame `event.date` failed the start-time parse.
     Date,
+}
+
+/// The games list's view of a clean event with a competition, in its
+/// resolved state (§3.1).
+fn list_game(s: &EventScratch, state: GameState, phase: LivePhase) -> ListGame {
+    let playoffs = s.season_type == Some(SEASON_POSTSEASON);
+    let period = s.period.unwrap_or(0); // required for live and final by du_ok
+    let play = match state {
+        GameState::Pregame => Play::default(),
+        GameState::Live => Play {
+            status: hockey_period_word(period, playoffs),
+            stopped: phase != LivePhase::InProgress,
+            arrow: None,
+        },
+        GameState::Final => Play::result(hockey_final_word(period, playoffs)),
+    };
+    row::list_game(row::Event {
+        id: s.id.as_str(),
+        state,
+        description: s.description.get(),
+        start: s.date.valid().and_then(parse_start_time),
+        teams: s.competitors.each_ref().map(|competitor| {
+            let primary = competitor.color.valid().and_then(parse_hex_rgb).unwrap_or(0);
+            row::Team {
+                home_away: competitor.home_away,
+                abbreviation: competitor.abbreviation.as_str(),
+                score: team_score(competitor).ok(),
+                colors: TeamColors {
+                    primary,
+                    // The detail's rule: ESPN rarely sends the NHL's
+                    // alternate, and an absent one is the primary.
+                    alternate: if competitor.alternate.seen() {
+                        competitor.alternate.valid().and_then(parse_hex_rgb).unwrap_or(0)
+                    } else {
+                        primary
+                    },
+                },
+            }
+        }),
+        play,
+    })
 }
 
 fn team_colors(competitor: &CompetitorScratch) -> Result<TeamColors, TransformError> {
@@ -1344,7 +1390,7 @@ enum DetailResult {
 #[allow(clippy::large_enum_variant)]
 enum Mode {
     List {
-        games: heapless::Vec<ListEntry, LIST_MAX>,
+        games: heapless::Vec<ListGame, LIST_MAX>,
         overflowed: bool,
     },
     Detail {
@@ -1492,17 +1538,13 @@ impl<Q: Quirks> ScoreboardSink<Q> {
                 if let (true, Some(state)) = (scratch.comp0_present, scratch.state) {
                     // The list agrees with the detail: a DELAYED game at
                     // period 0 is listed as a pregame (§3.1).
-                    let (state, _) = resolve_state(
+                    let (state, phase) = resolve_state(
                         state,
                         &scratch.status_name,
                         scratch.period.unwrap_or(0),
                         &mut self.quirks,
                     );
-                    let entry = ListEntry {
-                        state,
-                        id: owned(scratch.id.as_str()),
-                    };
-                    if games.push(entry).is_err() {
+                    if games.push(list_game(scratch, state, phase)).is_err() {
                         *overflowed = true;
                         self.quirks.quirk(Quirk::BoundedOverflow);
                     }
@@ -1574,6 +1616,11 @@ impl<Q: Quirks> Sink for ScoreboardSink<Q> {
             P_STATUS_NAME => {
                 if let Value::Str(text) = value {
                     s.status_name.set(text);
+                }
+            }
+            P_DESCRIPTION => {
+                if let Value::Str(text) = value {
+                    s.description.set(text);
                 }
             }
             P_ALT_DETAIL => {
@@ -1897,19 +1944,12 @@ impl<'scratch, Q: Quirks> GameExtractor<'scratch, Q> {
     }
 }
 
-/// One games-list entry: the cross-sport `(state, id)` pair. The state is
-/// the resolved one — a delayed start at period 0 lists as a pregame.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ListEntry {
-    pub state: GameState,
-    pub id: EText,
-}
-
 /// The games list plus the counts `find_event` semantics need (ruling 13).
 #[derive(Debug)]
 pub struct GamesList {
-    /// Clean events with a competition, in body order.
-    pub games: heapless::Vec<ListEntry, LIST_MAX>,
+    /// Clean events with a competition, in body order. Each state is the
+    /// resolved one — a delayed start at period 0 lists as a pregame.
+    pub games: heapless::Vec<ListGame, LIST_MAX>,
     /// Events that parsed clean (including competition-less ones).
     pub ok: u16,
     /// Events the required-field rule dropped.

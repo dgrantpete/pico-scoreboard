@@ -14,12 +14,14 @@ use scoreboard_espn::StreamMatcher;
 use scoreboard_espn::basketball::{
     self, DetailOutcome, Extract, Kind, Summary, SummaryExtractor, TransformError,
 };
+use scoreboard_espn::row::ListGame;
 use scoreboard_wire as wire;
 
 use crate::error::AppError;
 use crate::espn::adapt::{
-    SCRATCH_LEN, TracingQuirks, TransformKind, absent_verdict, domain_colors, domain_record,
-    domain_side, domain_state, events_malformed, stream_error, transform_error, warn_failed_events,
+    SCRATCH_LEN, TracingQuirks, TransformKind, absent_verdict, domain_colors, domain_list_entry,
+    domain_record, domain_side, events_malformed, stream_error, transform_error,
+    warn_failed_events,
 };
 use crate::espn::league::{BasketballLeague, EspnLeague};
 use crate::shared::game::{GameListEntry, LastPlay, LivePhase};
@@ -40,14 +42,9 @@ pub(crate) fn list_entries(
     url: &str,
 ) -> Result<Vec<GameListEntry>, AppError> {
     let mut entries: Vec<GameListEntry> = Vec::new();
-    let mut on_game = |id: &str, state: wire::GameState| {
-        entries.push(GameListEntry {
-            id: id.to_string(),
-            state: domain_state(state),
-        });
-    };
+    let mut on_game = |game: &ListGame| entries.push(domain_list_entry(league.espn_league(), game));
     let mut quirks = TracingQuirks::new(league.espn_league());
-    let extractor = basketball::Extractor::games_list(&mut on_game, &mut quirks);
+    let extractor = basketball::Extractor::games_list(league.rules(), &mut on_game, &mut quirks);
     let mut scratch = vec![0u8; SCRATCH_LEN];
     let mut matcher = StreamMatcher::new(basketball::PATHS, extractor, &mut scratch)
         .map_err(|e| stream_error(url, e))?;

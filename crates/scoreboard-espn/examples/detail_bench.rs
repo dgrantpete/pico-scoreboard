@@ -6,12 +6,12 @@
 
 use scoreboard_espn::common::IgnoreQuirks;
 use scoreboard_espn::football;
-use scoreboard_wire::GameState;
+use scoreboard_espn::row::ListGame;
 use std::time::Instant;
 
 struct NoopEntries;
 impl football::ListEntries for NoopEntries {
-    fn entry(&mut self, _id: &str, _state: GameState) {}
+    fn entry(&mut self, _game: &ListGame) {}
 }
 
 fn feed<F: FnMut(&[u8])>(body: &[u8], mut write: F) {

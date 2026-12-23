@@ -18,6 +18,7 @@ use scoreboard_espn::basketball::{
     SummaryReport,
 };
 use scoreboard_espn::common::{Quirk, Quirks};
+use scoreboard_espn::row::ListGame;
 use scoreboard_espn::StreamMatcher;
 use scoreboard_wire::basketball::{self as wire, Game, Make, Run};
 use scoreboard_wire::{GameState, LivePhase, Record, Side, SliceSink};
@@ -828,10 +829,10 @@ fn a_colourless_team_keeps_its_game() {
     });
     for body in [wrap(&event), wrap(&nulled)] {
         let mut listed = Vec::new();
-        let mut on_game = |id: &str, state: GameState| listed.push((id.to_string(), state));
+        let mut on_game = |game: &ListGame| listed.push((game.id.to_string(), game.state));
         let mut quirks = RecQuirks::default();
         let stats = {
-            let extractor = Extractor::games_list(&mut on_game, &mut quirks);
+            let extractor = Extractor::games_list(COLLEGE, &mut on_game, &mut quirks);
             let mut scratch = vec![0u8; 64 * 1024];
             let mut matcher =
                 StreamMatcher::new(basketball::PATHS, extractor, &mut scratch).unwrap();

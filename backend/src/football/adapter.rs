@@ -7,12 +7,13 @@
 use scoreboard_espn::football::{
     self, DetailOutcome, ExtractError, FootballError, GameExtract, ListEntries,
 };
+use scoreboard_espn::row::ListGame;
 use scoreboard_wire as wire;
 
 use crate::error::AppError;
 use crate::espn::adapt::{
-    SCRATCH_LEN, TracingQuirks, TransformKind, absent_verdict, domain_colors, domain_record,
-    domain_state, events_malformed, stream_error, transform_error, warn_failed_events,
+    SCRATCH_LEN, TracingQuirks, TransformKind, absent_verdict, domain_colors, domain_list_entry,
+    domain_record, events_malformed, stream_error, transform_error, warn_failed_events,
 };
 use crate::shared::game::{GameListEntry, LastPlay, LivePhase, Side};
 use crate::shared::team::TeamState;
@@ -26,11 +27,8 @@ use super::types::{
 struct Entries(Vec<GameListEntry>);
 
 impl ListEntries for Entries {
-    fn entry(&mut self, game_id: &str, state: wire::GameState) {
-        self.0.push(GameListEntry {
-            id: game_id.to_string(),
-            state: domain_state(state),
-        });
+    fn entry(&mut self, game: &ListGame) {
+        self.0.push(domain_list_entry("football", game));
     }
 }
 

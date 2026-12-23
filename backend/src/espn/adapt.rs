@@ -5,10 +5,12 @@
 //! wire-vocabulary → domain-DTO conversions every sport adapter shares.
 
 use scoreboard_espn::common::{Quirk, Quirks};
+use scoreboard_espn::row::{ListGame, RowTeam};
+use scoreboard_wire::games::MAX_ABBREVIATION_BYTES;
 
 use crate::error::AppError;
-use crate::shared::game::{GameState, Record, Side};
-use crate::shared::team::TeamColors;
+use crate::shared::game::{GameListEntry, GameRow, GameState, InningArrow, Record, Side};
+use crate::shared::team::{TeamColors, TeamState};
 
 /// picojson token scratch for one streaming pass: must hold the longest
 /// contiguous string/number token in the body. ESPN link URLs run a few
@@ -196,6 +198,54 @@ pub(crate) fn domain_state(state: scoreboard_wire::GameState) -> GameState {
         scoreboard_wire::GameState::Live => GameState::Live,
         scoreboard_wire::GameState::Final => GameState::Final,
     }
+}
+
+/// One listed game as the games list serves it. `sport` names the league in
+/// the log lines.
+pub(crate) fn domain_list_entry(sport: &'static str, game: &ListGame) -> GameListEntry {
+    if game.row.is_none() {
+        tracing::warn!(
+            sport,
+            event = %game.id,
+            "no usable pair of teams or scores — listing the game without a row"
+        );
+    }
+    let team = |team: &RowTeam| TeamState {
+        abbreviation: row_abbreviation(sport, &game.id, &team.abbreviation).to_owned(),
+        score: u32::from(team.score),
+        colors: domain_colors(team.colors),
+    };
+    GameListEntry {
+        id: game.id.as_str().to_owned(),
+        state: domain_state(game.state),
+        stopped: game.stopped,
+        arrow: game.arrow.map(|arrow| match arrow {
+            scoreboard_wire::games::InningArrow::Up => InningArrow::Up,
+            scoreboard_wire::games::InningArrow::Down => InningArrow::Down,
+        }),
+        called_off: game.called_off,
+        row: game.row.as_ref().map(|row| GameRow {
+            away: team(&row.away),
+            home: team(&row.home),
+            start_time: row.start,
+            status: row.status.as_str().to_owned(),
+        }),
+    }
+}
+
+/// Cut to what a row carries, which is also what the device keeps. No team in
+/// any capture comes near the bound, so crossing it is worth a log line.
+fn row_abbreviation<'a>(sport: &'static str, event: &str, text: &'a str) -> &'a str {
+    let cut = scoreboard_wire::truncate_utf8(text, MAX_ABBREVIATION_BYTES);
+    if cut.len() < text.len() {
+        tracing::warn!(
+            sport,
+            event,
+            abbreviation = text,
+            "abbreviation cut to {cut:?}"
+        );
+    }
+    cut
 }
 
 pub(crate) fn domain_colors(colors: scoreboard_wire::TeamColors) -> TeamColors {

@@ -10,7 +10,7 @@ use scoreboard_wire as wire;
 
 use crate::error::AppError;
 use crate::espn::adapt::{
-    SCRATCH_LEN, TracingQuirks, TransformKind, absent_verdict, domain_colors, domain_state,
+    SCRATCH_LEN, TracingQuirks, TransformKind, absent_verdict, domain_colors, domain_list_entry,
     events_malformed, stream_error, transform_error, warn_failed_events,
 };
 use crate::shared::game::{GameListEntry, Side};
@@ -40,10 +40,7 @@ pub(crate) fn list_entries(bytes: &[u8], url: &str) -> Result<Vec<GameListEntry>
     Ok(list
         .games
         .iter()
-        .map(|entry| GameListEntry {
-            id: entry.id.as_str().to_owned(),
-            state: domain_state(entry.state),
-        })
+        .map(|game| domain_list_entry("soccer", game))
         .collect())
 }
 

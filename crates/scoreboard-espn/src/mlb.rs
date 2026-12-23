@@ -7,7 +7,7 @@
 //!
 //! - [`ListExtractor`] — the games list: every event is validated against the
 //!   backend's per-state required-field rules (the same lenient
-//!   `parse_events` pass) and yields `(id, state)` through a caller
+//!   `parse_events` pass) and yields a [`ListGame`] through a caller
 //!   [`ListSink`], plus ok/failed counts (DESIGN.md ruling 13).
 //! - [`DetailExtractor`] — one game: every event is validated until the
 //!   target is found (ruling 14 — the failure counts are exact precisely
@@ -72,6 +72,8 @@ use crate::common::{
     parse_hex_rgb, parse_record, parse_start_time, saturate_score, set_text, stable_sort_by_key,
 };
 use crate::path::{ContainerKind, Directive, Error, Pattern, Seg, Sink, StreamMatcher, Value};
+use crate::row::{self, ListGame, Play, inning_word, innings_final_word};
+use scoreboard_wire::games::InningArrow;
 use scoreboard_wire::mlb::{AtBat as WireAtBat, Bases, Count, Inning, InningHalf, Weather as WireWeather};
 use scoreboard_wire::{
     GameState, LastPlay as WireLastPlay, MAX_LINE_SCORE, Record, TeamColors, TeamState,
@@ -353,6 +355,9 @@ const P_LINESCORES: usize = 38;
 const P_LINESCORE_ENTRY: usize = 39;
 const P_LINESCORE_VALUE: usize = 40;
 const P_LINESCORE_PERIOD: usize = 41;
+/// Read for the games list alone, to tell a called-off game: a wrong type
+/// reads as absent and never fails the event.
+const P_DESCRIPTION: usize = 42;
 
 /// Everything the backend reads, relative to the scoreboard root. The bare
 /// container patterns (`weather`, `competitions`, `venue`, `situation`,
@@ -435,6 +440,8 @@ static PATHS: &[Pattern] = &[
     &[Key("events"), AnyIndex, Key("competitions"), Index(0), Key("competitors"), AnyIndex, Key("linescores"), AnyIndex, Key("value")],
     /* P_LINESCORE_PERIOD */
     &[Key("events"), AnyIndex, Key("competitions"), Index(0), Key("competitors"), AnyIndex, Key("linescores"), AnyIndex, Key("period")],
+    /* P_DESCRIPTION     */
+    &[Key("events"), AnyIndex, Key("competitions"), Index(0), Key("status"), Key("type"), Key("description")],
 ];
 
 // -------------------------------------------------------------- entry uses
@@ -443,7 +450,7 @@ static PATHS: &[Pattern] = &[
 /// Rain-delayed live games never arrive (the veto), and an event with an
 /// empty `competitions` array parses but yields nothing — both as today.
 pub trait ListSink {
-    fn entry(&mut self, id: &str, state: GameState);
+    fn entry(&mut self, game: &ListGame);
 }
 
 /// `parse_events`' tallies: `ok` counts events that deserialize (including
@@ -537,7 +544,7 @@ impl<'c, 's, Q: Quirks> DetailExtractor<'c, 's, Q> {
 struct NoEntries;
 
 impl ListSink for NoEntries {
-    fn entry(&mut self, _id: &str, _state: GameState) {}
+    fn entry(&mut self, _game: &ListGame) {}
 }
 
 // ------------------------------------------------------------- event sink
@@ -626,6 +633,7 @@ struct EventScratch {
     state: Option<State>,
     short_detail_present: bool,
     half: Option<InningHalf>,
+    description: Option<EText>,
     period: Option<u8>,
     venue_entered: bool,
     venue: Option<EText>,
@@ -770,18 +778,10 @@ impl<'c, L: ListSink, Q: Quirks> MlbSink<'c, L, Q> {
                 if !scratch.competition0_seen {
                     return;
                 }
-                let id = scratch.id.as_deref().unwrap_or_default();
-                match scratch.state.expect("state was validated by parses()") {
-                    State::Pre => entries.entry(id, GameState::Pregame),
-                    State::Post => entries.entry(id, GameState::Final),
-                    State::In => {
-                        if scratch.half.is_some() {
-                            entries.entry(id, GameState::Live);
-                        } else {
-                            // The veto: dropped from the list entirely.
-                            self.quirks.quirk(Quirk::UnknownInningHalf);
-                        }
-                    }
+                match list_game(&scratch) {
+                    Some(game) => entries.entry(&game),
+                    // The veto: dropped from the list entirely.
+                    None => self.quirks.quirk(Quirk::UnknownInningHalf),
                 }
             }
             Mode::Detail { done, .. } => {
@@ -976,6 +976,11 @@ impl<L: ListSink, Q: Quirks> Sink for MlbSink<'_, L, Q> {
                 }
                 _ => event.veto(),
             },
+            P_DESCRIPTION => {
+                if let Value::Str(text) = value {
+                    event.description = Some(etext(text));
+                }
+            }
             P_PERIOD => match value {
                 Value::Num(raw) => match num_u8(raw) {
                     Some(period) => event.period = Some(period),
@@ -1112,6 +1117,46 @@ impl<L: ListSink, Q: Quirks> Sink for MlbSink<'_, L, Q> {
         }
         Directive::Continue
     }
+}
+
+// ------------------------------------------------------- finalize (the list)
+
+/// The games list's view of a validated event with a competition; `None` is
+/// the veto, a live game outside any half of an inning.
+fn list_game(s: &EventScratch) -> Option<ListGame> {
+    let period = s.period.unwrap_or(0); // required by parses()
+    let (state, play) = match s.state? {
+        State::Pre => (GameState::Pregame, Play::default()),
+        State::In => (
+            GameState::Live,
+            Play {
+                status: inning_word(period),
+                stopped: false,
+                arrow: match s.half? {
+                    InningHalf::Top => Some(InningArrow::Up),
+                    InningHalf::Bottom => Some(InningArrow::Down),
+                    InningHalf::Middle | InningHalf::End => None,
+                },
+            },
+        ),
+        State::Post => (GameState::Final, Play::result(innings_final_word(period))),
+    };
+    Some(row::list_game(row::Event {
+        id: s.id.as_deref().unwrap_or_default(),
+        state,
+        description: s.description.as_deref(),
+        start: s.start_time,
+        teams: s.comps.each_ref().map(|competitor| row::Team {
+            home_away: competitor.home_away,
+            abbreviation: competitor.abbreviation.as_deref().unwrap_or_default(),
+            score: competitor.score,
+            colors: TeamColors {
+                primary: competitor.color.unwrap_or(0),
+                alternate: competitor.alt_color.unwrap_or(0),
+            },
+        }),
+        play,
+    }))
 }
 
 // --------------------------------------------------- finalize (transform)

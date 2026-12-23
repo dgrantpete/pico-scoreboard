@@ -37,6 +37,7 @@ use crate::common::{
     order_home_away, parse_hex_rgb, parse_start_time, push_trunc, saturate_score, set_text,
 };
 use crate::path::{ContainerKind, Directive, Error, Pattern, Seg, Sink, StreamMatcher, Value};
+use crate::row::{self, ListGame, Play, soccer_phase_word, word};
 
 use Seg::{AnyIndex, Index, Key};
 
@@ -313,6 +314,47 @@ fn final_flavor(desc: &Exact<DESC_BYTES>, quirks: &mut impl Quirks) -> FinalFlav
             FinalFlavor::FullTime
         }
     }
+}
+
+/// The games list's view of a clean event with a competition. A postponed
+/// match keeps its pregame state and is marked called off here; its detail
+/// stays the plain pregame card.
+fn list_game(s: &EventScratch, state: GameState, quirks: &mut impl Quirks) -> ListGame {
+    let play = match state {
+        GameState::Pregame => Play::default(),
+        GameState::Live => Play {
+            // Only the interval has a word of its own; at any other break the
+            // phase stays up and the stopped flag says the rest.
+            status: match s.desc.valid() {
+                Some("Halftime") => word("HT"),
+                _ => soccer_phase_word(s.period.unwrap_or(0)),
+            },
+            stopped: is_break(&s.desc, quirks),
+            arrow: None,
+        },
+        GameState::Final => Play::result(word(match final_flavor(&s.desc, quirks) {
+            FinalFlavor::FullTime => "FT",
+            FinalFlavor::AfterExtraTime => "AET",
+            FinalFlavor::AfterPenalties => "PENS",
+        })),
+    };
+    let color = |text: &Exact<COLOR_BYTES>| text.valid().and_then(parse_hex_rgb).unwrap_or(0);
+    row::list_game(row::Event {
+        id: s.id.as_str(),
+        state,
+        description: s.desc.valid(),
+        start: s.date.valid().and_then(parse_start_time),
+        teams: s.competitors.each_ref().map(|competitor| row::Team {
+            home_away: competitor.home_away,
+            abbreviation: competitor.abbreviation.as_str(),
+            score: team_score(competitor).ok(),
+            colors: TeamColors {
+                primary: color(&competitor.color),
+                alternate: color(&competitor.alternate),
+            },
+        }),
+        play,
+    })
 }
 
 // ------------------------------------------------------------ text plumbing
@@ -795,7 +837,7 @@ enum DetailResult {
 #[allow(clippy::large_enum_variant)]
 enum Mode {
     List {
-        games: heapless::Vec<ListEntry, LIST_MAX>,
+        games: heapless::Vec<ListGame, LIST_MAX>,
         overflowed: bool,
     },
     Detail {
@@ -911,11 +953,8 @@ impl<Q: Quirks> SoccerSink<Q> {
             Mode::List { games, overflowed } => {
                 if scratch.comp0_present {
                     if let Some(state) = scratch.state {
-                        let entry = ListEntry {
-                            state,
-                            id: owned(scratch.id.as_str()),
-                        };
-                        if games.push(entry).is_err() {
+                        let game = list_game(scratch, state, &mut self.quirks);
+                        if games.push(game).is_err() {
                             *overflowed = true;
                             self.quirks.quirk(Quirk::BoundedOverflow);
                         }
@@ -1275,18 +1314,11 @@ impl<'scratch, Q: Quirks> GameExtractor<'scratch, Q> {
     }
 }
 
-/// One games-list entry: the cross-sport `(state, id)` pair.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ListEntry {
-    pub state: GameState,
-    pub id: EText,
-}
-
 /// The games list plus the counts `find_event` semantics need (ruling 13).
 #[derive(Debug)]
 pub struct GamesList {
     /// DU-clean events with a competition, in body order.
-    pub games: heapless::Vec<ListEntry, LIST_MAX>,
+    pub games: heapless::Vec<ListGame, LIST_MAX>,
     /// Events that parsed clean (including competition-less ones).
     pub ok: u16,
     /// Events the backend's per-event parse would have dropped.
