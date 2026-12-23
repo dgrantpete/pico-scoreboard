@@ -70,7 +70,7 @@ pub async fn list_games(
         ("game_id" = String, Path, description = "ESPN event ID"),
     ),
     responses(
-        (status = 200, description = "Game state (pregame/live/final). Live games carry the per-event summary's facts — the run, the newest scorer and the court's makes, and for the NBA team fouls, bonus and timeouts (college has no ledger) — when it could be fetched; finals and pregames come from the scoreboard alone. Binary encoding available via `Accept: application/x-scoreboard-struct`; the `ext=N` parameter selects the extension level: `; ext=1` adds the pregame team lines (a college rank, else the betting lines), `; ext=2` adds the live ledger, run, newest score and makes, the pregame's second info line and the final's leaders, series and records (see crates/scoreboard-wire)", body = BasketballGame),
+        (status = 200, description = "Game state (pregame/live/final). Live games carry the per-event summary's facts — the run, the newest scorer and the court's makes, and for the NBA team fouls, bonus and timeouts (college has no ledger) — when it could be fetched; finals and pregames come from the scoreboard alone. Binary encoding available via `Accept: application/x-scoreboard-struct` (see crates/scoreboard-wire)", body = BasketballGame),
         (status = 404, description = "Unknown league, or game not on today's scoreboard", body = ErrorResponse),
         (status = 502, description = "ESPN upstream error", body = ErrorResponse),
     ),
@@ -93,5 +93,5 @@ pub async fn get_game(
     };
 
     let game = adapter::game_from_extract(&extract, summary.as_ref());
-    Ok(handler::game_response_ext(headers, &game, encode_game))
+    Ok(handler::game_response(headers, &game, encode_game))
 }

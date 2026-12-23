@@ -1,6 +1,6 @@
 //! Basketball extraction tables — the S1 sport lane over the shared path
 //! engine, grown for the court screens (`firmware-rs/NBA.md` §3 is the
-//! normative semantics of everything the `ext=2` groups carry) and for a
+//! normative semantics of everything the wire's groups carry) and for a
 //! second league (`firmware-rs/NCAAB.md` §3: NCAA men's basketball).
 //!
 //! # Leagues
@@ -277,8 +277,7 @@ const P_LINESCORE_VALUE: usize = 34;
 const P_LINESCORE_PERIOD: usize = 35;
 /// The first sportsbook's closing lines (`common::OddsScratch`), appended
 /// rather than filed by subject so the indices above keep matching the
-/// inventory they were derived from: the pregame team lines, served as the
-/// wire's `ext=1`.
+/// inventory they were derived from: the pregame team lines.
 const P_ODDS_SPREAD_AWAY: usize = 36;
 const P_ODDS_SPREAD_HOME: usize = 37;
 const P_ODDS_MONEYLINE_AWAY: usize = 38;
@@ -419,8 +418,7 @@ pub struct PregameTeam {
     pub record: Option<Record>,
     /// The team line (§3.8, `common::team_lines`): where the league ranks,
     /// "#5 ARIZONA" and the unranked opponent's "CAL POLY"; otherwise the
-    /// betting line, "+3.5  +140", both teams or neither. Carried by the
-    /// wire's `ext=1` only.
+    /// betting line, "+3.5  +140", both teams or neither.
     pub line: Option<EText>,
 }
 

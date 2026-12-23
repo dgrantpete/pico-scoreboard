@@ -246,7 +246,7 @@ pub(crate) fn read_final_parts<'a>(reader: &mut Reader<'a>) -> Result<FinalParts
 
 /// A flags byte must not set a bit its layout leaves undefined — a decoder
 /// that ignored one would silently drop whatever a newer encoder meant by it.
-/// `at` is the byte's own offset, which the extension blocks only know at
+/// `at` is the byte's own offset, which basketball's blocks only know at
 /// run time.
 pub(crate) fn check_flags(
     at: usize,
@@ -280,8 +280,8 @@ pub(crate) fn out_of_range(
 }
 
 /// The three-way side code a byte, or a 2-bit field, carries where a side can
-/// be unknown or not apply: hockey's next shooter and star sides, the NBA
-/// extension's run, newest-score and leader sides. A flag bit (football's
+/// be unknown or not apply: hockey's next shooter and star sides,
+/// basketball's run, newest-score and leader sides. A flag bit (football's
 /// possession, a goal or make record's side) is the two-way form.
 pub(crate) const SIDE_NONE: u8 = 0;
 pub(crate) const SIDE_AWAY: u8 = 1;

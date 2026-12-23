@@ -1,7 +1,5 @@
-//! NBA domain model → [`scoreboard_wire::basketball`] view. Layout lives in the
-//! crate; how much of it a payload carries is the extension level the client
-//! asked for (crate docs): 0 the frozen v2 bytes, 1 plus the pregame team
-//! lines, 2 plus the live, pregame and final blocks.
+//! Basketball domain model → [`scoreboard_wire::basketball`] view. Layout
+//! lives in the crate.
 //!
 //! The live view borrows its makes as a slice of the crate's own `Make`
 //! records, which the DTO does not hold, so [`encode_game`] builds that slice
@@ -17,23 +15,21 @@ use super::types::{
 };
 use crate::shared::wire::{encoded, line_score};
 
-pub(crate) fn encode_game(game: &BasketballGame, level: u8) -> Vec<u8> {
+pub(crate) fn encode_game(game: &BasketballGame) -> Vec<u8> {
     match game {
-        BasketballGame::Pregame(game) => {
-            encode(&wire::basketball::Game::Pregame(game.into()), level)
-        }
+        BasketballGame::Pregame(game) => encode(&wire::basketball::Game::Pregame(game.into())),
         BasketballGame::Live(game) => {
             let makes: Vec<wire::basketball::Make> = game.makes.iter().map(Into::into).collect();
-            encode(&wire::basketball::Game::Live(live(game, &makes)), level)
+            encode(&wire::basketball::Game::Live(live(game, &makes)))
         }
-        BasketballGame::Final(game) => encode(&wire::basketball::Game::Final(game.into()), level),
+        BasketballGame::Final(game) => encode(&wire::basketball::Game::Final(game.into())),
     }
 }
 
-/// A 4th-quarter live game at `ext=2` runs about 400 bytes (NBA.md §5); the
-/// capacity is a hint, the `Vec` grows past it.
-fn encode(game: &wire::basketball::Game<'_>, level: u8) -> Vec<u8> {
-    encoded(512, |out| wire::basketball::encode_at(game, level, out))
+/// A 4th-quarter live game runs about 400 bytes (NBA.md §5); the capacity is a
+/// hint, the `Vec` grows past it.
+fn encode(game: &wire::basketball::Game<'_>) -> Vec<u8> {
+    encoded(512, |out| wire::basketball::encode(game, out))
 }
 
 fn live<'a>(

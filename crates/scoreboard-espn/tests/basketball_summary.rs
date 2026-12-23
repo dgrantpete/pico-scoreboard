@@ -4,8 +4,8 @@
 //! wrapped here as `{"events":[…]}` scoreboard bodies, each paired with the
 //! raw summary body of the same moment (`*.summary.json`; pregame has none).
 //! The expected values are `PROVENANCE.md`'s evidence plus a reference walk
-//! of §3 over the pairs; every wire value the lane produces is encoded at
-//! `ext=2` and decoded back through `scoreboard_wire::basketball`. The scoreboard
+//! of §3 over the pairs; every wire value the lane produces is encoded
+//! and decoded back through `scoreboard_wire::basketball`. The scoreboard
 //! half's parity gate is `basketball_extract.rs`; this file is the summary half and
 //! the fields the court screens added to the scoreboard.
 
@@ -174,17 +174,17 @@ fn summary_report(name: &str) -> (Extract, SummaryReport<RecQuirks>) {
     (extract, report)
 }
 
-fn encode_at(game: &Game<'_>, level: u8) -> Vec<u8> {
+fn encode(game: &Game<'_>) -> Vec<u8> {
     let mut buf = [0u8; 4096];
     let mut sink = SliceSink::new(&mut buf);
-    wire::encode_at(game, level, &mut sink).expect("encode fits");
+    wire::encode(game, &mut sink).expect("encode fits");
     sink.written().to_vec()
 }
 
-/// Every value the lane emits must survive the wire at `ext=2`: encode,
+/// Every value the lane emits must survive the wire: encode,
 /// decode, equal.
 fn round_trip(game: &Game<'_>) -> Vec<u8> {
-    let bytes = encode_at(game, 2);
+    let bytes = encode(game);
     let decoded = wire::decode(&bytes).expect("decodes");
     assert_eq!(&decoded, game, "round trip");
     bytes
@@ -515,43 +515,18 @@ fn every_pair_extracts_and_round_trips_with_and_without_its_summary() {
     }
 }
 
-/// The scoreboard alone is today's view: the ext=2 groups absent and, below
-/// `ext=2`, exactly the bytes of the `ext=1` encoding.
+/// Without a summary a live view is the scoreboard alone: its groups absent.
 #[test]
-fn without_a_summary_the_view_is_the_scoreboard_alone_at_every_level() {
+fn without_a_summary_the_live_groups_are_absent() {
     for name in FIXTURES {
         let (extract, _) = pair(name);
-        let game = extract.as_game(None);
-        let plain = encode_at(&game, 1);
-        let extended = encode_at(&game, 2);
-        assert!(
-            extended.starts_with(&plain),
-            "{name}: ext=2 appends to ext=1"
-        );
-        let decoded = wire::decode(&plain).expect("ext=1 decodes");
-        match (&decoded, &game) {
-            (Game::Live(short), Game::Live(full)) => {
-                assert_eq!(short.last_play, full.last_play);
-                assert_eq!(
-                    (short.ledger, short.run, short.newest_score),
-                    (None, None, None)
-                );
-                assert!(full.makes.is_empty());
-            }
-            (Game::Pregame(short), Game::Pregame(full)) => {
-                assert_eq!(short.info_secondary, "");
-                assert_eq!(
-                    (short.away.line, short.home.line),
-                    (full.away.line, full.home.line)
-                );
-            }
-            (Game::Final(short), Game::Final(_)) => {
-                assert_eq!(
-                    (short.leaders, short.series, short.records),
-                    (None, None, None)
-                );
-            }
-            other => panic!("{name}: states differ: {other:?}"),
+        if let Game::Live(live) = extract.as_game(None) {
+            assert_eq!(
+                (live.ledger, live.run, live.newest_score),
+                (None, None, None),
+                "{name}"
+            );
+            assert!(live.makes.is_empty(), "{name}");
         }
     }
 }

@@ -723,7 +723,10 @@ fn a_row_too_long_even_without_its_trailing_space_still_scrolls() {
     view.home_row = text(" 3  0  0  0  4  0  0  0  X ");
     let rest = harness.draw();
     harness.view = FrameElapsed(7_000);
-    assert!(harness.draw().0 != rest.0, "a nine-inning row stopped scrolling");
+    assert!(
+        harness.draw().0 != rest.0,
+        "a nine-inning row stopped scrolling"
+    );
 }
 
 #[test]
@@ -904,8 +907,7 @@ fn the_period_chip_sits_in_the_identity_column_and_leaves_during_a_break() {
 
 // -- Basketball --------------------------------------------------------------
 //
-// Hand-built wire games committed through the real model — the corpus's
-// level-0 goldens carry no `ext=2` groups — each naming the ESPN moment it
+// Hand-built wire games committed through the real model, each naming the ESPN moment it
 // stands for (NBA.md §3, §6.5).
 
 use scoreboard_render::court::{Camera, End, IRON, LINES, ORIGIN, RIM, WOOD};

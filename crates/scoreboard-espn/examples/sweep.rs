@@ -22,12 +22,12 @@
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use scoreboard_espn::basketball::{Extract, Rules};
 use scoreboard_espn::common::{Quirk, Quirks};
 use scoreboard_espn::{basketball, football, mlb, soccer};
-use scoreboard_wire::{GameState, EXT_LEVEL_MAX};
+use scoreboard_wire::GameState;
 
 #[derive(Default)]
 struct QuirkCount(BTreeMap<String, u64>);
@@ -280,7 +280,10 @@ fn process(
                 }
             }
         } else {
-            *stats.list_errors.entry("summary_stream".into()).or_insert(0) += 1;
+            *stats
+                .list_errors
+                .entry("summary_stream".into())
+                .or_insert(0) += 1;
         }
         return;
     }
@@ -321,7 +324,10 @@ fn list_pass(sport: &str, body: &[u8], stats: &mut Stats) -> (u64, u64) {
                     }
                 },
                 Err(e) => {
-                    *stats.list_errors.entry(format!("mlb-stream:{e:?}")).or_insert(0) += 1;
+                    *stats
+                        .list_errors
+                        .entry(format!("mlb-stream:{e:?}"))
+                        .or_insert(0) += 1;
                     None
                 }
             }
@@ -337,17 +343,26 @@ fn list_pass(sport: &str, body: &[u8], stats: &mut Stats) -> (u64, u64) {
                     Ok(ex) => {
                         let s = ex.stats();
                         if s.events_malformed {
-                            *stats.list_errors.entry("basketball:events_malformed".into()).or_insert(0) += 1;
+                            *stats
+                                .list_errors
+                                .entry("basketball:events_malformed".into())
+                                .or_insert(0) += 1;
                         }
                         Some((u64::from(s.ok), u64::from(s.failed)))
                     }
                     Err(e) => {
-                        *stats.list_errors.entry(format!("basketball-stream:{e:?}")).or_insert(0) += 1;
+                        *stats
+                            .list_errors
+                            .entry(format!("basketball-stream:{e:?}"))
+                            .or_insert(0) += 1;
                         None
                     }
                 },
                 Err(e) => {
-                    *stats.list_errors.entry(format!("basketball-stream:{e:?}")).or_insert(0) += 1;
+                    *stats
+                        .list_errors
+                        .entry(format!("basketball-stream:{e:?}"))
+                        .or_insert(0) += 1;
                     None
                 }
             }
@@ -357,28 +372,37 @@ fn list_pass(sport: &str, body: &[u8], stats: &mut Stats) -> (u64, u64) {
             impl football::ListEntries for NoopEntries {
                 fn entry(&mut self, _id: &str, _state: GameState) {}
             }
-            let mut ex = football::ListExtractor::new(NoopEntries, quirks, &mut scratch)
-                .expect("table");
+            let mut ex =
+                football::ListExtractor::new(NoopEntries, quirks, &mut scratch).expect("table");
             quirks = QuirkCount::default();
             match ex.write(body) {
                 Ok(()) => match ex.finish() {
                     Ok(report) => {
-                        merge_quirks(stats, report.quirks.0.into_iter().fold(
-                            QuirkCount::default(),
-                            |mut acc, (k, v)| {
-                                acc.0.insert(k, v);
-                                acc
-                            },
-                        ));
+                        merge_quirks(
+                            stats,
+                            report.quirks.0.into_iter().fold(
+                                QuirkCount::default(),
+                                |mut acc, (k, v)| {
+                                    acc.0.insert(k, v);
+                                    acc
+                                },
+                            ),
+                        );
                         Some((report.counts.ok as u64, report.counts.failed as u64))
                     }
                     Err(e) => {
-                        *stats.list_errors.entry(format!("football:{e:?}")).or_insert(0) += 1;
+                        *stats
+                            .list_errors
+                            .entry(format!("football:{e:?}"))
+                            .or_insert(0) += 1;
                         None
                     }
                 },
                 Err(e) => {
-                    *stats.list_errors.entry(format!("football-stream:{e:?}")).or_insert(0) += 1;
+                    *stats
+                        .list_errors
+                        .entry(format!("football-stream:{e:?}"))
+                        .or_insert(0) += 1;
                     None
                 }
             }
@@ -389,12 +413,18 @@ fn list_pass(sport: &str, body: &[u8], stats: &mut Stats) -> (u64, u64) {
                 Ok(()) => match ex.finish() {
                     Ok(list) => Some((u64::from(list.ok), u64::from(list.failed))),
                     Err(e) => {
-                        *stats.list_errors.entry(format!("soccer:{e:?}")).or_insert(0) += 1;
+                        *stats
+                            .list_errors
+                            .entry(format!("soccer:{e:?}"))
+                            .or_insert(0) += 1;
                         None
                     }
                 },
                 Err(e) => {
-                    *stats.list_errors.entry(format!("soccer-stream:{e:?}")).or_insert(0) += 1;
+                    *stats
+                        .list_errors
+                        .entry(format!("soccer-stream:{e:?}"))
+                        .or_insert(0) += 1;
                     None
                 }
             }
@@ -413,7 +443,11 @@ fn detail_pass(sport: &str, league: &str, body: &[u8], id: &str, stats: &mut Sta
     let outcome_key: String = match sport {
         "mlb" => {
             let mut ex = mlb::DetailExtractor::new(id, &mut quirks, &mut scratch).expect("table");
-            match ex.write(body).map_err(|e| format!("{e:?}")).and_then(|()| ex.finish().map_err(|e| format!("{e:?}"))) {
+            match ex
+                .write(body)
+                .map_err(|e| format!("{e:?}"))
+                .and_then(|()| ex.finish().map_err(|e| format!("{e:?}")))
+            {
                 Ok((extract, _counts)) => {
                     scoreboard_wire::mlb::encode(&extract.as_game(), &mut wire).expect("encode");
                     "Found".into()
@@ -427,14 +461,15 @@ fn detail_pass(sport: &str, league: &str, body: &[u8], id: &str, stats: &mut Sta
             let mut matcher =
                 scoreboard_espn::StreamMatcher::new(basketball::PATHS, extractor, &mut scratch)
                     .expect("table");
-            match matcher.write(body).map_err(|e| format!("{e:?}")).and_then(|()| {
-                matcher.finish().map_err(|e| format!("{e:?}"))
-            }) {
+            match matcher
+                .write(body)
+                .map_err(|e| format!("{e:?}"))
+                .and_then(|()| matcher.finish().map_err(|e| format!("{e:?}")))
+            {
                 Ok(ex) => match ex.into_detail() {
                     Some(basketball::DetailOutcome::Found(extract)) => {
                         let game = extract.as_game(None);
-                        scoreboard_wire::basketball::encode_at(&game, EXT_LEVEL_MAX, &mut wire)
-                            .expect("encode");
+                        scoreboard_wire::basketball::encode(&game, &mut wire).expect("encode");
                         hoops_scoreboard_event(&game, body, id, stats);
                         "Found".into()
                     }
@@ -455,9 +490,11 @@ fn detail_pass(sport: &str, league: &str, body: &[u8], id: &str, stats: &mut Sta
             let mut ex =
                 football::DetailExtractor::new(id, is_college, QuirkCount::default(), &mut scratch)
                     .expect("table");
-            match ex.write(body).map_err(|e| format!("{e:?}")).and_then(|()| {
-                ex.finish().map_err(|e| format!("{e:?}"))
-            }) {
+            match ex
+                .write(body)
+                .map_err(|e| format!("{e:?}"))
+                .and_then(|()| ex.finish().map_err(|e| format!("{e:?}")))
+            {
                 Ok(report) => {
                     merge_quirks(stats, report.quirks);
                     match report.outcome {
@@ -475,9 +512,11 @@ fn detail_pass(sport: &str, league: &str, body: &[u8], id: &str, stats: &mut Sta
         "soccer" => {
             let mut ex =
                 soccer::GameExtractor::new(id, QuirkCount::default(), &mut scratch).expect("table");
-            match ex.write(body).map_err(|e| format!("{e:?}")).and_then(|()| {
-                ex.finish().map_err(|e| format!("{e:?}"))
-            }) {
+            match ex
+                .write(body)
+                .map_err(|e| format!("{e:?}"))
+                .and_then(|()| ex.finish().map_err(|e| format!("{e:?}")))
+            {
                 Ok(report) => {
                     merge_quirks(stats, report.quirks);
                     match report.outcome {
@@ -506,20 +545,14 @@ fn detail_pass(sport: &str, league: &str, body: &[u8], id: &str, stats: &mut Sta
     stats.detail_runs += 0;
 }
 
-/// Every level's bytes decode back to the view (the top level exactly).
+/// The bytes decode back to the view exactly.
 fn round_trips(game: &scoreboard_wire::basketball::Game<'_>) -> bool {
-    (0..=EXT_LEVEL_MAX).all(|level| {
-        let mut buf = [0u8; 4096];
-        let mut sink = scoreboard_wire::SliceSink::new(&mut buf);
-        if scoreboard_wire::basketball::encode_at(game, level, &mut sink).is_err() {
-            return false;
-        }
-        let bytes = sink.written();
-        match scoreboard_wire::basketball::decode(bytes) {
-            Ok(decoded) => level < EXT_LEVEL_MAX || &decoded == game,
-            Err(_) => false,
-        }
-    })
+    let mut buf = [0u8; 4096];
+    let mut sink = scoreboard_wire::SliceSink::new(&mut buf);
+    if scoreboard_wire::basketball::encode(game, &mut sink).is_err() {
+        return false;
+    }
+    matches!(scoreboard_wire::basketball::decode(sink.written()), Ok(decoded) if &decoded == game)
 }
 
 /// One found scoreboard event: the wire round trip, the pregame's team

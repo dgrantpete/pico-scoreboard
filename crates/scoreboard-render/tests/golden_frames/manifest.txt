@@ -13,22 +13,21 @@ color clock_normal 0 255 0
 color clock_warning 255 10 10
 scroll_px_per_sec 20
 logo_slots 33
-# College basketball rows read the level-2 goldens, as the NBA's do: two
-# halves, no ledger (the band's scores centred), the NCAA court.
+# College basketball: two halves, no ledger (the band's scores centred), the NCAA court.
 # College crests: one slot per team, alphabetical (ALA 0 ... WCBC 15).
-game basketball__mens-college-basketball__end_of_regulation basketball mens-college-basketball backend/testdata/wire/basketball/mens-college-basketball/end_of_regulation.ext2.bin 6 13
-game basketball__mens-college-basketball__final basketball mens-college-basketball backend/testdata/wire/basketball/mens-college-basketball/final.ext2.bin 11 12
-game basketball__mens-college-basketball__final_ot basketball mens-college-basketball backend/testdata/wire/basketball/mens-college-basketball/final_ot.ext2.bin 9 2
-game basketball__mens-college-basketball__final_tournament basketball mens-college-basketball backend/testdata/wire/basketball/mens-college-basketball/final_tournament.ext2.bin 4 8
-game basketball__mens-college-basketball__halftime basketball mens-college-basketball backend/testdata/wire/basketball/mens-college-basketball/halftime.ext2.bin 11 12
-game basketball__mens-college-basketball__in_progress basketball mens-college-basketball backend/testdata/wire/basketball/mens-college-basketball/in_progress.ext2.bin 6 13
-game basketball__mens-college-basketball__placeholder_play basketball mens-college-basketball backend/testdata/wire/basketball/mens-college-basketball/placeholder_play.ext2.bin 6 13
-game basketball__mens-college-basketball__pregame_colourless basketball mens-college-basketball backend/testdata/wire/basketball/mens-college-basketball/pregame_colourless.ext2.bin 15 3
-game basketball__mens-college-basketball__pregame_ranked basketball mens-college-basketball backend/testdata/wire/basketball/mens-college-basketball/pregame_ranked.ext2.bin 5 1
-game basketball__mens-college-basketball__run basketball mens-college-basketball backend/testdata/wire/basketball/mens-college-basketball/run.ext2.bin 14 7
-game basketball__mens-college-basketball__team_timeout basketball mens-college-basketball backend/testdata/wire/basketball/mens-college-basketball/team_timeout.ext2.bin 11 12
-game basketball__mens-college-basketball__tip basketball mens-college-basketball backend/testdata/wire/basketball/mens-college-basketball/tip.ext2.bin 10 0
-game basketball__mens-college-basketball__tv_timeout basketball mens-college-basketball backend/testdata/wire/basketball/mens-college-basketball/tv_timeout.ext2.bin 11 12
+game basketball__mens-college-basketball__end_of_regulation basketball mens-college-basketball backend/testdata/wire/basketball/mens-college-basketball/end_of_regulation.bin 6 13
+game basketball__mens-college-basketball__final basketball mens-college-basketball backend/testdata/wire/basketball/mens-college-basketball/final.bin 11 12
+game basketball__mens-college-basketball__final_ot basketball mens-college-basketball backend/testdata/wire/basketball/mens-college-basketball/final_ot.bin 9 2
+game basketball__mens-college-basketball__final_tournament basketball mens-college-basketball backend/testdata/wire/basketball/mens-college-basketball/final_tournament.bin 4 8
+game basketball__mens-college-basketball__halftime basketball mens-college-basketball backend/testdata/wire/basketball/mens-college-basketball/halftime.bin 11 12
+game basketball__mens-college-basketball__in_progress basketball mens-college-basketball backend/testdata/wire/basketball/mens-college-basketball/in_progress.bin 6 13
+game basketball__mens-college-basketball__placeholder_play basketball mens-college-basketball backend/testdata/wire/basketball/mens-college-basketball/placeholder_play.bin 6 13
+game basketball__mens-college-basketball__pregame_colourless basketball mens-college-basketball backend/testdata/wire/basketball/mens-college-basketball/pregame_colourless.bin 15 3
+game basketball__mens-college-basketball__pregame_ranked basketball mens-college-basketball backend/testdata/wire/basketball/mens-college-basketball/pregame_ranked.bin 5 1
+game basketball__mens-college-basketball__run basketball mens-college-basketball backend/testdata/wire/basketball/mens-college-basketball/run.bin 14 7
+game basketball__mens-college-basketball__team_timeout basketball mens-college-basketball backend/testdata/wire/basketball/mens-college-basketball/team_timeout.bin 11 12
+game basketball__mens-college-basketball__tip basketball mens-college-basketball backend/testdata/wire/basketball/mens-college-basketball/tip.bin 10 0
+game basketball__mens-college-basketball__tv_timeout basketball mens-college-basketball backend/testdata/wire/basketball/mens-college-basketball/tv_timeout.bin 11 12
 game football__college-football__pregame_ranked football college-football backend/testdata/wire/football/college-football/pregame_ranked.bin 0 1
 game football__nfl__end_of_period football nfl backend/testdata/wire/football/nfl/end_of_period.bin 2 3
 game football__nfl__final football nfl backend/testdata/wire/football/nfl/final.bin 2 3
@@ -65,30 +64,29 @@ game mlb__final mlb mlb backend/testdata/wire/mlb/final.bin 4 5
 game mlb__live_inning mlb mlb backend/testdata/wire/mlb/live_inning.bin 6 7
 game mlb__pregame mlb mlb backend/testdata/wire/mlb/pregame.bin 8 9
 game mlb__pregame_weather_normal mlb mlb backend/testdata/wire/mlb/pregame_weather_normal.bin 10 11
-# NBA rows read the level-2 goldens (the court's data rides ext=2); one
-# row reads the scoreboard-only form a failed summary fetch serves.
+# NBA: one row reads the scoreboard-only form a failed summary fetch serves.
 # NBA crests: one slot per team, alphabetical (ATL 12 ... WSH 23).
-game nba__bonus basketball nba backend/testdata/wire/basketball/nba/bonus.ext2.bin 15 17
-game nba__bonus_both basketball nba backend/testdata/wire/basketball/nba/bonus_both.ext2.bin 18 14
-game nba__end_of_fourth basketball nba backend/testdata/wire/basketball/nba/end_of_fourth.ext2.bin 20 16
-game nba__end_of_period basketball nba backend/testdata/wire/basketball/nba/end_of_period.ext2.bin 15 17
-game nba__final basketball nba backend/testdata/wire/basketball/nba/final.ext2.bin 15 17
-game nba__final_2ot basketball nba backend/testdata/wire/basketball/nba/final_2ot.ext2.bin 22 19
-game nba__final_ot basketball nba backend/testdata/wire/basketball/nba/final_ot.ext2.bin 20 16
-game nba__final_playoff basketball nba backend/testdata/wire/basketball/nba/final_playoff.ext2.bin 22 18
-game nba__frozen_clock basketball nba backend/testdata/wire/basketball/nba/frozen_clock.ext2.bin 15 17
-game nba__halftime basketball nba backend/testdata/wire/basketball/nba/halftime.ext2.bin 13 12
-game nba__in_progress basketball nba backend/testdata/wire/basketball/nba/in_progress.ext2.bin 18 14
-game nba__in_progress_no_summary basketball nba backend/testdata/wire/basketball/nba/in_progress.no_summary.ext2.bin 18 14
-game nba__in_progress_no_last_play basketball nba backend/testdata/wire/basketball/nba/in_progress_no_last_play.ext2.bin 23 19
-game nba__in_progress_subminute basketball nba backend/testdata/wire/basketball/nba/in_progress_subminute.ext2.bin 15 17
-game nba__ledger_glitch basketball nba backend/testdata/wire/basketball/nba/ledger_glitch.ext2.bin 15 17
-game nba__overtime basketball nba backend/testdata/wire/basketball/nba/overtime.ext2.bin 20 16
-game nba__placeholder_play basketball nba backend/testdata/wire/basketball/nba/placeholder_play.ext2.bin 18 14
-game nba__pregame basketball nba backend/testdata/wire/basketball/nba/pregame.ext2.bin 22 21
-game nba__run basketball nba backend/testdata/wire/basketball/nba/run.ext2.bin 23 19
-game nba__timeout basketball nba backend/testdata/wire/basketball/nba/timeout.ext2.bin 18 14
-game nba__tip basketball nba backend/testdata/wire/basketball/nba/tip.ext2.bin 18 14
+game nba__bonus basketball nba backend/testdata/wire/basketball/nba/bonus.bin 15 17
+game nba__bonus_both basketball nba backend/testdata/wire/basketball/nba/bonus_both.bin 18 14
+game nba__end_of_fourth basketball nba backend/testdata/wire/basketball/nba/end_of_fourth.bin 20 16
+game nba__end_of_period basketball nba backend/testdata/wire/basketball/nba/end_of_period.bin 15 17
+game nba__final basketball nba backend/testdata/wire/basketball/nba/final.bin 15 17
+game nba__final_2ot basketball nba backend/testdata/wire/basketball/nba/final_2ot.bin 22 19
+game nba__final_ot basketball nba backend/testdata/wire/basketball/nba/final_ot.bin 20 16
+game nba__final_playoff basketball nba backend/testdata/wire/basketball/nba/final_playoff.bin 22 18
+game nba__frozen_clock basketball nba backend/testdata/wire/basketball/nba/frozen_clock.bin 15 17
+game nba__halftime basketball nba backend/testdata/wire/basketball/nba/halftime.bin 13 12
+game nba__in_progress basketball nba backend/testdata/wire/basketball/nba/in_progress.bin 18 14
+game nba__in_progress_no_summary basketball nba backend/testdata/wire/basketball/nba/in_progress.no_summary.bin 18 14
+game nba__in_progress_no_last_play basketball nba backend/testdata/wire/basketball/nba/in_progress_no_last_play.bin 23 19
+game nba__in_progress_subminute basketball nba backend/testdata/wire/basketball/nba/in_progress_subminute.bin 15 17
+game nba__ledger_glitch basketball nba backend/testdata/wire/basketball/nba/ledger_glitch.bin 15 17
+game nba__overtime basketball nba backend/testdata/wire/basketball/nba/overtime.bin 20 16
+game nba__placeholder_play basketball nba backend/testdata/wire/basketball/nba/placeholder_play.bin 18 14
+game nba__pregame basketball nba backend/testdata/wire/basketball/nba/pregame.bin 22 21
+game nba__run basketball nba backend/testdata/wire/basketball/nba/run.bin 23 19
+game nba__timeout basketball nba backend/testdata/wire/basketball/nba/timeout.bin 18 14
+game nba__tip basketball nba backend/testdata/wire/basketball/nba/tip.bin 18 14
 game soccer__fifa.world__end_of_regulation soccer fifa.world backend/testdata/wire/soccer/fifa.world/end_of_regulation.bin 24 25
 game soccer__fifa.world__extra_time_halftime soccer fifa.world backend/testdata/wire/soccer/fifa.world/extra_time_halftime.bin 24 25
 game soccer__fifa.world__final_after_extra_time soccer fifa.world backend/testdata/wire/soccer/fifa.world/final_after_extra_time.bin 26 27

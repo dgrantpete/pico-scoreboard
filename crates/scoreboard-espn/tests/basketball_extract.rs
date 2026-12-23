@@ -2,9 +2,8 @@
 //! through the path table must encode byte-identically to the committed
 //! golden in `backend/testdata/wire/basketball/nba/` (DESIGN.md ruling 9), whatever
 //! the chunking. This lane reads the scoreboard alone, so its golden is the
-//! scoreboard-only `ext=2` form: `<stem>.no_summary.ext2.bin` where the
-//! backend would have fetched a summary (a live game), `<stem>.ext2.bin`
-//! otherwise. Plus the rejection-parity and two-tier-error pins the
+//! scoreboard-only form: `<stem>.no_summary.bin` where the backend would have
+//! fetched a summary (a live game), `<stem>.bin` otherwise. Plus the rejection-parity and two-tier-error pins the
 //! backend's serde + transform split implies (ruling 1).
 
 use scoreboard_espn::basketball::{
@@ -43,7 +42,11 @@ const STEMS: [&str; 20] = [
 ];
 
 fn testdata(rel: &str) -> PathBuf {
-    PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../backend/testdata")).join(rel)
+    PathBuf::from(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../backend/testdata"
+    ))
+    .join(rel)
 }
 
 /// Raw fixture text — one EVENT object, exactly as captured (key order
@@ -52,29 +55,17 @@ fn fixture(stem: &str) -> String {
     fs::read_to_string(testdata(&format!("basketball/nba/{stem}.json"))).expect("fixture readable")
 }
 
-/// The committed golden at an extension level: 0 the frozen v2 bytes, 1 the
-/// pregame's team lines, 2 the scoreboard-only `ext=2` form (the backend's
-/// `.no_summary` golden for a live fixture, whose summary this lane never
-/// reads; the plain `.ext2` for a pregame or final, which has none).
-fn golden_at(stem: &str, level: u8) -> Vec<u8> {
-    let path = match level {
-        0 => testdata(&format!("wire/basketball/nba/{stem}.bin")),
-        1 => testdata(&format!("wire/basketball/nba/{stem}.ext1.bin")),
-        _ => {
-            let degraded = testdata(&format!("wire/basketball/nba/{stem}.no_summary.ext2.bin"));
-            if degraded.exists() {
-                degraded
-            } else {
-                testdata(&format!("wire/basketball/nba/{stem}.ext2.bin"))
-            }
-        }
+/// The committed golden [`encode`] is compared against: the backend's
+/// `.no_summary` one for a live fixture, whose summary this lane never reads,
+/// the plain one for a pregame or final, which has none.
+fn golden(stem: &str) -> Vec<u8> {
+    let degraded = testdata(&format!("wire/basketball/nba/{stem}.no_summary.bin"));
+    let path = if degraded.exists() {
+        degraded
+    } else {
+        testdata(&format!("wire/basketball/nba/{stem}.bin"))
     };
     fs::read(&path).unwrap_or_else(|e| panic!("golden {path:?}: {e}"))
-}
-
-/// The golden [`encode`] is compared against.
-fn golden(stem: &str) -> Vec<u8> {
-    golden_at(stem, 2)
 }
 
 /// The scoreboard body shape the table matches: `{"events":[...]}`.
@@ -84,7 +75,10 @@ fn wrap(events: &[&str]) -> String {
 
 fn event_id(event_json: &str) -> String {
     let value: serde_json::Value = serde_json::from_str(event_json).expect("fixture is JSON");
-    value["id"].as_str().expect("event has a string id").to_string()
+    value["id"]
+        .as_str()
+        .expect("event has a string id")
+        .to_string()
 }
 
 fn feed<'c, Q: Quirks>(
@@ -135,18 +129,12 @@ fn run_list(body: &str, sizes: &[usize]) -> (Vec<(String, GameState)>, ScanStats
     (entries, stats)
 }
 
-/// The scoreboard-only view at an extension level, byte for byte.
-fn encode_at(extract: &basketball::Extract, level: u8) -> Vec<u8> {
+/// The scoreboard-only view, byte for byte.
+fn encode(extract: &basketball::Extract) -> Vec<u8> {
     let mut buf = [0u8; 4096];
     let mut sink = SliceSink::new(&mut buf);
-    scoreboard_wire::basketball::encode_at(&extract.as_game(None), level, &mut sink)
-        .expect("payload fits");
+    scoreboard_wire::basketball::encode(&extract.as_game(None), &mut sink).expect("payload fits");
     sink.written().to_vec()
-}
-
-/// The richest scoreboard-only form, what [`golden`] holds.
-fn encode(extract: &basketball::Extract) -> Vec<u8> {
-    encode_at(extract, 2)
 }
 
 fn found(outcome: DetailOutcome) -> basketball::Extract {
@@ -265,7 +253,10 @@ fn pregame_missing_display_clock_is_rejected_even_though_nothing_reads_it() {
     // validated on the way (ruling 14) — the exact counts of the
     // backend's 502 shape, never a 404.
     let (outcome, stats) = run_detail(&body, &event_id(&mutated), &[body.len()]);
-    assert!(matches!(outcome, DetailOutcome::NotFound), "got {outcome:?}");
+    assert!(
+        matches!(outcome, DetailOutcome::NotFound),
+        "got {outcome:?}"
+    );
     assert_eq!((stats.ok, stats.failed), (1, 1));
 }
 
@@ -317,7 +308,10 @@ fn empty_competitions_event_lists_nothing_and_details_no_competition() {
     assert_eq!((stats.ok, stats.failed), (1, 0));
 
     let (outcome, stats) = run_detail(body, "7777", &[body.len()]);
-    assert!(matches!(outcome, DetailOutcome::NoCompetition), "got {outcome:?}");
+    assert!(
+        matches!(outcome, DetailOutcome::NoCompetition),
+        "got {outcome:?}"
+    );
     assert_eq!(stats.failed, 0);
 }
 
@@ -469,18 +463,29 @@ fn detail_validates_until_its_target_then_skips_the_rest() {
 
     let (outcome, stats) = run_detail(&body, &event_id(&pregame_event), &[body.len()]);
     assert_eq!(encode(&found(outcome)), golden("pregame"));
-    assert_eq!((stats.ok, stats.failed), (3, 0), "everything preceded the target");
+    assert_eq!(
+        (stats.ok, stats.failed),
+        (3, 0),
+        "everything preceded the target"
+    );
 
     // Absent id over a clean scoreboard: NotFound with exact counts —
     // nothing was skipped, so failed == 0 really is the 404 case.
     let (outcome, stats) = run_detail(&body, "000000000", &[body.len()]);
-    assert!(matches!(outcome, DetailOutcome::NotFound), "got {outcome:?}");
+    assert!(
+        matches!(outcome, DetailOutcome::NotFound),
+        "got {outcome:?}"
+    );
     assert_eq!((stats.ok, stats.failed), (3, 0));
 
     // And the post-target skip must survive a 1-byte feed.
     let (outcome, stats) = run_detail(&body, &event_id(&final_event), &[1]);
     assert_eq!(encode(&found(outcome)), golden("final"));
-    assert_eq!((stats.ok, stats.failed), (1, 0), "the two later events skipped");
+    assert_eq!(
+        (stats.ok, stats.failed),
+        (1, 0),
+        "the two later events skipped"
+    );
 }
 
 /// Ruling 14's pin, mirroring football's `events_after_found_target_are_skipped`:
@@ -523,18 +528,27 @@ fn events_after_found_target_are_skipped() {
 
     let after = wrap(&[&event, garbage]);
     let (outcome, stats) = run_detail(&after, &id, &[after.len()]);
-    assert!(matches!(outcome, DetailOutcome::Found(_)), "got {outcome:?}");
+    assert!(
+        matches!(outcome, DetailOutcome::Found(_)),
+        "got {outcome:?}"
+    );
     assert_eq!((stats.ok, stats.failed), (1, 0), "post-target skipped");
 
     let before = wrap(&[garbage, &event]);
     let (outcome, stats) = run_detail(&before, &id, &[before.len()]);
-    assert!(matches!(outcome, DetailOutcome::Found(_)), "got {outcome:?}");
+    assert!(
+        matches!(outcome, DetailOutcome::Found(_)),
+        "got {outcome:?}"
+    );
     assert_eq!((stats.ok, stats.failed), (1, 1), "pre-target validated");
 
     // Absent target with a glitched sibling: the backend's 502 shape —
     // NotFound plus a nonzero, exact failure count.
     let (outcome, stats) = run_detail(&before, "000000000", &[before.len()]);
-    assert!(matches!(outcome, DetailOutcome::NotFound), "got {outcome:?}");
+    assert!(
+        matches!(outcome, DetailOutcome::NotFound),
+        "got {outcome:?}"
+    );
     assert_eq!((stats.ok, stats.failed), (1, 1));
 }
 
@@ -562,8 +576,15 @@ fn long_ids_never_match_on_a_truncated_prefix() {
     // The bare 255-byte prefix — exactly what a truncated compare would
     // see — matches neither event.
     let (outcome, stats) = run_detail(&body, &prefix, &[body.len()]);
-    assert!(matches!(outcome, DetailOutcome::NotFound), "got {outcome:?}");
-    assert_eq!((stats.ok, stats.failed), (2, 0), "clean scoreboard: a real 404");
+    assert!(
+        matches!(outcome, DetailOutcome::NotFound),
+        "got {outcome:?}"
+    );
+    assert_eq!(
+        (stats.ok, stats.failed),
+        (2, 0),
+        "clean scoreboard: a real 404"
+    );
 }
 
 // --------------------------------------------------------- field semantics
@@ -575,7 +596,11 @@ fn clock_passes_through_verbatim_including_the_colonless_shape() {
     let (outcome, _) = run_detail(&body, &event_id(&event), &[body.len()]);
     match &found(outcome).kind {
         Kind::Live(live) => {
-            assert_eq!(live.clock.as_str(), "39.0", "colonless crunch signal intact");
+            assert_eq!(
+                live.clock.as_str(),
+                "39.0",
+                "colonless crunch signal intact"
+            );
         }
         other => panic!("expected live, got {other:?}"),
     }
@@ -714,32 +739,18 @@ fn the_pregame_fixture_carries_its_closing_lines_at_every_chunk_size() {
 }
 
 #[test]
-fn the_lines_ride_only_the_ext_encoding() {
+fn the_lines_survive_the_wire() {
     let event = fixture("pregame");
     let body = wrap(&[&event]);
     let extract = found(run_detail(&body, &event_id(&event), &[body.len()]).0);
-    let lines = |level: u8| {
-        let bytes = encode_at(&extract, level);
-        assert_eq!(
-            hex(&bytes),
-            hex(&golden_at("pregame", level)),
-            "level {level} golden"
-        );
-        let scoreboard_wire::basketball::Game::Pregame(pregame) =
-            scoreboard_wire::basketball::decode(&bytes).expect("payload decodes")
-        else {
-            panic!("pregame payload");
-        };
-        (
-            pregame.away.line.map(str::to_string),
-            pregame.home.line.map(str::to_string),
-        )
+    let bytes = encode(&extract);
+    let scoreboard_wire::basketball::Game::Pregame(pregame) =
+        scoreboard_wire::basketball::decode(&bytes).expect("payload decodes")
+    else {
+        panic!("pregame payload");
     };
-    // Plain v2 is the frozen golden: the lines are dropped. From `ext=1` on
-    // they ride.
-    assert_eq!(lines(0), (None, None));
-    assert_eq!(lines(1), some("-5.5  -205", "+5.5  +171"));
-    assert_eq!(lines(2), some("-5.5  -205", "+5.5  +171"));
+    assert_eq!(pregame.away.line, Some("-5.5  -205"));
+    assert_eq!(pregame.home.line, Some("+5.5  +171"));
 }
 
 #[test]

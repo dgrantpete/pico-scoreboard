@@ -11,9 +11,9 @@ use std::{format, vec, vec::Vec};
 
 use crate::error::{DecodeError, DecodeErrorKind};
 use crate::{
-    BufferFull, EXT_LEVEL_MAX, FinalTeam, GameState, LastPlay, LivePhase, Record, Side, SliceSink,
-    TeamColors, TeamState, basketball, clamp_temperature, football, games, hockey, list, mlb,
-    saturate_score, soccer,
+    BufferFull, FinalTeam, GameState, LastPlay, LivePhase, Record, Side, SliceSink, TeamColors,
+    TeamState, basketball, clamp_temperature, football, games, hockey, list, mlb, saturate_score,
+    soccer,
 };
 
 /// Every corpus payload fits comfortably; the largest is a soccer live game
@@ -785,11 +785,14 @@ fn soccer_final_flavor_byte_is_the_only_difference() {
 }
 
 // --- Basketball ---
+//
+// A golden is a HEAD — the bytes up to where the state's blocks start — and
+// its blocks, each derived by hand beside its constant.
 
-const GOLDEN_BASKETBALL_LIVE: &str = "02010103004b004d00c17a0000243bef0040220e0024c5fe0009343031383131303337034f4b430344454e04343a33370c3430313831313033373431312a5a656b65204e6e616a69206f7574206f6620626f756e6473206261642070617373207475726e6f766572";
+const BASKETBALL_LIVE_HEAD: &str = "02010103004b004d00c17a0000243bef0040220e0024c5fe0009343031383131303337034f4b430344454e04343a33370c3430313831313033373431312a5a656b65204e6e616a69206f7574206f6620626f756e6473206261642070617373207475726e6f766572";
 
-/// OKC @ DEN in the third with a last play: the frozen live golden's game.
-/// Its `ext=2` groups are empty — what a v2 payload decodes to.
+/// OKC @ DEN in the third with a last play: the live golden's game.
+/// Its groups are empty, as without a summary.
 fn basketball_live() -> basketball::Game<'static> {
     basketball::Game::Live(basketball::Live {
         game_id: "401811037",
@@ -811,17 +814,18 @@ fn basketball_live() -> basketball::Game<'static> {
 
 #[test]
 fn basketball_live_with_last_play() {
+    let golden = format!("{BASKETBALL_LIVE_HEAD}{BASKETBALL_LIVE_EMPTY_BLOCK}");
     assert_eq!(
         encoded(|out| basketball::encode(&basketball_live(), out)),
-        GOLDEN_BASKETBALL_LIVE
+        golden
     );
     assert_eq!(
-        basketball::decode(&unhex(GOLDEN_BASKETBALL_LIVE)).unwrap(),
+        basketball::decode(&unhex(&golden)).unwrap(),
         basketball_live()
     );
 }
 
-const GOLDEN_BASKETBALL_HALFTIME: &str = "020100020134004a00a9765d0012b1f5008e004e001ba0f90009343031383131303336034d454d045554414803302e30";
+const BASKETBALL_HALFTIME_HEAD: &str = "020100020134004a00a9765d0012b1f5008e004e001ba0f90009343031383131303336034d454d045554414803302e30";
 
 /// Break state: flags 0 (no last play), phase 1, clock reads "0.0".
 fn basketball_halftime() -> basketball::Game<'static> {
@@ -842,12 +846,13 @@ fn basketball_halftime() -> basketball::Game<'static> {
 
 #[test]
 fn basketball_halftime_without_last_play() {
+    let golden = format!("{BASKETBALL_HALFTIME_HEAD}{BASKETBALL_LIVE_EMPTY_BLOCK}");
     assert_eq!(
         encoded(|out| basketball::encode(&basketball_halftime(), out)),
-        GOLDEN_BASKETBALL_HALFTIME
+        golden
     );
     assert_eq!(
-        basketball::decode(&unhex(GOLDEN_BASKETBALL_HALFTIME)).unwrap(),
+        basketball::decode(&unhex(&golden)).unwrap(),
         basketball_halftime()
     );
 }
@@ -885,21 +890,23 @@ fn basketball_pregame() -> basketball::Game<'static> {
     })
 }
 
-const GOLDEN_BASKETBALL_PRE: &str = "02000328002a003200200028b2d9697a1229002060e5008325550027b9fd000934303138313130343003504858034c414c1063727970746f2e636f6d204172656e61";
+const BASKETBALL_PRE_HEAD: &str = "02000328002a003200200028b2d9697a1229002060e5008325550027b9fd000934303138313130343003504858034c414c1063727970746f2e636f6d204172656e61";
 
 #[test]
-fn basketball_pregame_all_flags() {
+fn basketball_pregame_without_lines_or_a_note_ends_in_two_zero_bytes() {
+    // `00` lines flags, `00` an empty info line.
+    let golden = format!("{BASKETBALL_PRE_HEAD}0000");
     assert_eq!(
         encoded(|out| basketball::encode(&basketball_pregame(), out)),
-        GOLDEN_BASKETBALL_PRE
+        golden
     );
     assert_eq!(
-        basketball::decode(&unhex(GOLDEN_BASKETBALL_PRE)).unwrap(),
+        basketball::decode(&unhex(&golden)).unwrap(),
         basketball_pregame()
     );
 }
 
-const GOLDEN_BASKETBALL_PRE_NO_RECORDS: &str = "020000000000000000000028b2d9697a1229002060e5008325550027b9fd000934303138313130343003504858034c414c1063727970746f2e636f6d204172656e61";
+const BASKETBALL_PRE_NO_RECORDS_HEAD: &str = "020000000000000000000028b2d9697a1229002060e5008325550027b9fd000934303138313130343003504858034c414c1063727970746f2e636f6d204172656e61";
 
 #[test]
 fn basketball_pregame_without_records() {
@@ -909,14 +916,9 @@ fn basketball_pregame_without_records() {
     pregame.away.record = None;
     pregame.home.record = None;
     let game = basketball::Game::Pregame(pregame);
-    assert_eq!(
-        encoded(|out| basketball::encode(&game, out)),
-        GOLDEN_BASKETBALL_PRE_NO_RECORDS
-    );
-    assert_eq!(
-        basketball::decode(&unhex(GOLDEN_BASKETBALL_PRE_NO_RECORDS)).unwrap(),
-        game
-    );
+    let golden = format!("{BASKETBALL_PRE_NO_RECORDS_HEAD}0000");
+    assert_eq!(encoded(|out| basketball::encode(&game, out)), golden);
+    assert_eq!(basketball::decode(&unhex(&golden)).unwrap(), game);
 }
 
 fn basketball_pregame_with_lines() -> basketball::Game<'static> {
@@ -928,112 +930,39 @@ fn basketball_pregame_with_lines() -> basketball::Game<'static> {
     basketball::Game::Pregame(pregame)
 }
 
-/// The v2 pregame, then the `ext=1` block: flags 0x03 and both lines.
-const GOLDEN_BASKETBALL_PRE_EXT: &str = "02000328002a003200200028b2d9697a1229002060e5008325550027b9fd000934303138313130343003504858034c414c1063727970746f2e636f6d204172656e61030a2b312e3520202d3130320a2d312e3520202d313138";
+/// The pregame head, then the team-lines block: flags 0x03 and both lines.
+const BASKETBALL_PRE_LINES_HEAD: &str = "02000328002a003200200028b2d9697a1229002060e5008325550027b9fd000934303138313130343003504858034c414c1063727970746f2e636f6d204172656e61030a2b312e3520202d3130320a2d312e3520202d313138";
 
 #[test]
-fn basketball_plain_encode_never_carries_the_team_lines() {
-    // A device that did not ask for extensions decodes the frozen bytes.
-    assert_eq!(
-        encoded(|out| basketball::encode(&basketball_pregame_with_lines(), out)),
-        GOLDEN_BASKETBALL_PRE
-    );
-}
-
-#[test]
-fn basketball_ext_pregame_appends_the_team_lines() {
-    assert_eq!(
-        encoded(|out| basketball::encode_at(&basketball_pregame_with_lines(), 1, out)),
-        GOLDEN_BASKETBALL_PRE_EXT
-    );
-    assert_eq!(
-        basketball::decode(&unhex(GOLDEN_BASKETBALL_PRE_EXT)).unwrap(),
-        basketball_pregame_with_lines()
-    );
-}
-
-#[test]
-fn basketball_ext_pregame_without_lines_is_one_zero_flags_byte() {
-    let golden = format!("{GOLDEN_BASKETBALL_PRE}00");
-    assert_eq!(
-        encoded(|out| basketball::encode_at(&basketball_pregame(), 1, out)),
-        golden
-    );
-    assert_eq!(
-        basketball::decode(&unhex(&golden)).unwrap(),
-        basketball_pregame()
-    );
-}
-
-#[test]
-fn basketball_ext_pregame_carries_one_side_alone() {
+fn basketball_pregame_carries_one_line_alone() {
     let basketball::Game::Pregame(mut pregame) = basketball_pregame() else {
         unreachable!()
     };
     pregame.away.line = Some("+1.5  -102");
     let game = basketball::Game::Pregame(pregame);
-    let golden = format!("{GOLDEN_BASKETBALL_PRE}010a2b312e3520202d313032");
-    assert_eq!(encoded(|out| basketball::encode_at(&game, 1, out)), golden);
+    let golden = format!("{BASKETBALL_PRE_HEAD}010a2b312e3520202d31303200");
+    assert_eq!(encoded(|out| basketball::encode(&game, out)), golden);
     assert_eq!(basketball::decode(&unhex(&golden)).unwrap(), game);
 }
 
 #[test]
-fn basketball_plain_v2_pregame_still_decodes_without_lines() {
-    // What an `ext=1` device receives from a backend that predates extensions.
-    assert_eq!(
-        basketball::decode(&unhex(GOLDEN_BASKETBALL_PRE)).unwrap(),
-        basketball_pregame()
-    );
-}
-
-#[test]
-fn basketball_ext_has_nothing_for_live_or_final() {
-    let (live_bytes, final_bytes) = (
-        unhex(GOLDEN_BASKETBALL_LIVE),
-        unhex(GOLDEN_BASKETBALL_FINAL),
-    );
-    let live = basketball::decode(&live_bytes).unwrap();
-    assert_eq!(
-        encoded(|out| basketball::encode_at(&live, 1, out)),
-        GOLDEN_BASKETBALL_LIVE
-    );
-    let final_game = basketball::decode(&final_bytes).unwrap();
-    assert_eq!(
-        encoded(|out| basketball::encode_at(&final_game, 1, out)),
-        GOLDEN_BASKETBALL_FINAL
-    );
-}
-
-#[test]
 fn basketball_lines_block_rejects_unknown_flag_bits() {
-    let unknown = unhex(&format!("{GOLDEN_BASKETBALL_PRE}04"));
+    let unknown = unhex(&format!("{BASKETBALL_PRE_HEAD}0400"));
     assert_eq!(
         basketball::decode(&unknown).unwrap_err(),
         DecodeError {
-            offset: unknown.len() - 1,
+            offset: unknown.len() - 2,
             kind: DecodeErrorKind::InvalidCode {
                 field: "team lines flags",
                 code: 4,
             },
         }
     );
-    // A byte after the lines opens the `ext=2` info line, so a lone one is a
-    // truncated string, not a trailing byte (the trailing check sits after
-    // the last block the decoder knows: see the `ext=2` tests).
-    let cut = unhex(&format!("{GOLDEN_BASKETBALL_PRE_EXT}01"));
-    assert_eq!(
-        basketball::decode(&cut).unwrap_err().kind,
-        DecodeErrorKind::TruncatedString {
-            field: "info secondary",
-            need: 1,
-            have: 0,
-        }
-    );
 }
 
-const GOLDEN_BASKETBALL_FINAL: &str = "0202040404760064008a421d002e10c800a88c000060111d001e1c1e1e19191919093430313831313032360344455403434841";
+const BASKETBALL_FINAL_HEAD: &str = "0202040404760064008a421d002e10c800a88c000060111d001e1c1e1e19191919093430313831313032360344455403434841";
 
-/// DET 118, CHA 100 in regulation: the frozen final golden's game.
+/// DET 118, CHA 100 in regulation: the final golden's game.
 fn basketball_final() -> basketball::Game<'static> {
     basketball::Game::Final(basketball::Final {
         game_id: "401811026",
@@ -1048,23 +977,21 @@ fn basketball_final() -> basketball::Game<'static> {
 
 #[test]
 fn basketball_final_regulation() {
+    let golden = format!("{BASKETBALL_FINAL_HEAD}{BASKETBALL_FINAL_EMPTY_BLOCK}");
     assert_eq!(
         encoded(|out| basketball::encode(&basketball_final(), out)),
-        GOLDEN_BASKETBALL_FINAL
+        golden
     );
     assert_eq!(
-        basketball::decode(&unhex(GOLDEN_BASKETBALL_FINAL)).unwrap(),
+        basketball::decode(&unhex(&golden)).unwrap(),
         basketball_final()
     );
 }
 
-// --- Basketball, `ext=2` ---
-//
-// No deployed encoder writes these blocks yet; the goldens were worked out by
-// hand from the layout tables in `basketball.rs` (NBA.md §4), byte by byte, before
-// the encoder ran — which is what makes them a contract rather than a
-// snapshot. Each is a frozen v2 golden above with its block appended; the
-// derivation is spelled out beside each block constant.
+// The blocks with something in them. They were worked out by hand from the
+// layout tables in `basketball.rs` (NBA.md §4), byte by byte, before the
+// encoder ran — which is what makes them a contract rather than a snapshot.
+// Each golden is a head above with its block appended.
 
 static BASKETBALL_MAKES: [basketball::Make; 2] = [
     basketball::Make {
@@ -1083,7 +1010,7 @@ static BASKETBALL_MAKES: [basketball::Make; 2] = [
 
 /// The live golden's game with a ledger (OKC in the bonus), DEN on an 8-0 run
 /// and two makes on the court; no newest score.
-fn basketball_live_ext() -> basketball::Game<'static> {
+fn basketball_live_full() -> basketball::Game<'static> {
     let basketball::Game::Live(live) = basketball_live() else {
         unreachable!()
     };
@@ -1110,23 +1037,23 @@ fn basketball_live_ext() -> basketball::Game<'static> {
     })
 }
 
-/// The `ext=2` live block of [`basketball_live_ext`], by hand: `03` flags (ledger,
+/// The groups block of [`basketball_live_full`], by hand: `03` flags (ledger,
 /// run) · `03 05` fouls · `01` bonus (away) · `04 02` timeouts · `02 08` run
 /// (home, 8) · `00 00 00000000` newest-score placeholder · `02` N; then
 /// `00 fb 0c` (away two at −5, 12) and `03 16 03` (home three at 22, 3). No
 /// scorer: bit2 is clear.
-const BASKETBALL_LIVE_EXT2_BLOCK: &str = "03030501040202080000000000000200fb0c031603";
+const BASKETBALL_LIVE_BLOCK: &str = "03030501040202080000000000000200fb0c031603";
 
 #[test]
-fn basketball_live_ext2_carries_the_ledger_the_run_and_the_makes() {
-    let golden = format!("{GOLDEN_BASKETBALL_LIVE}{BASKETBALL_LIVE_EXT2_BLOCK}");
+fn basketball_live_carries_the_ledger_the_run_and_the_makes() {
+    let golden = format!("{BASKETBALL_LIVE_HEAD}{BASKETBALL_LIVE_BLOCK}");
     assert_eq!(
-        encoded(|out| basketball::encode_at(&basketball_live_ext(), 2, out)),
+        encoded(|out| basketball::encode(&basketball_live_full(), out)),
         golden
     );
     let bytes = unhex(&golden);
     let decoded = basketball::decode(&bytes).unwrap();
-    assert_eq!(decoded, basketball_live_ext());
+    assert_eq!(decoded, basketball_live_full());
     let basketball::Game::Live(live) = decoded else {
         unreachable!()
     };
@@ -1171,10 +1098,10 @@ const BASKETBALL_LIVE_NEWEST_BLOCK: &str =
     "0c00000000000000012440e201000102e81b1247494c47454f55532d414c4558414e444552";
 
 #[test]
-fn basketball_live_ext2_carries_the_newest_score_and_its_scorer() {
-    let golden = format!("{GOLDEN_BASKETBALL_LIVE}{BASKETBALL_LIVE_NEWEST_BLOCK}");
+fn basketball_live_carries_the_newest_score_and_its_scorer() {
+    let golden = format!("{BASKETBALL_LIVE_HEAD}{BASKETBALL_LIVE_NEWEST_BLOCK}");
     assert_eq!(
-        encoded(|out| basketball::encode_at(&basketball_live_newest_score(), 2, out)),
+        encoded(|out| basketball::encode(&basketball_live_newest_score(), out)),
         golden
     );
     assert_eq!(
@@ -1184,24 +1111,11 @@ fn basketball_live_ext2_carries_the_newest_score_and_its_scorer() {
 }
 
 /// Fifteen zero bytes: every group absent and no makes — a game the summary
-/// has nothing for yet, at level 2.
+/// has nothing for yet, or whose summary was not fetched.
 const BASKETBALL_LIVE_EMPTY_BLOCK: &str = "000000000000000000000000000000";
 
-#[test]
-fn basketball_live_ext2_with_nothing_is_fifteen_zero_bytes() {
-    let golden = format!("{GOLDEN_BASKETBALL_HALFTIME}{BASKETBALL_LIVE_EMPTY_BLOCK}");
-    assert_eq!(
-        encoded(|out| basketball::encode_at(&basketball_halftime(), 2, out)),
-        golden
-    );
-    assert_eq!(
-        basketball::decode(&unhex(&golden)).unwrap(),
-        basketball_halftime()
-    );
-}
-
 /// The pregame golden with both lines and a Cup note.
-fn basketball_pregame_ext() -> basketball::Game<'static> {
+fn basketball_pregame_full() -> basketball::Game<'static> {
     let basketball::Game::Pregame(mut pregame) = basketball_pregame_with_lines() else {
         unreachable!()
     };
@@ -1209,41 +1123,27 @@ fn basketball_pregame_ext() -> basketball::Game<'static> {
     basketball::Game::Pregame(pregame)
 }
 
-/// By hand: after the `ext=1` lines block (its golden above), one string —
+/// By hand: after the team-lines block (its golden above), one string —
 /// `14` and the 20 bytes of "NBA CUP - GROUP PLAY".
-const BASKETBALL_PRE_EXT2_BLOCK: &str = "144e424120435550202d2047524f555020504c4159";
+const BASKETBALL_PRE_INFO_LINE: &str = "144e424120435550202d2047524f555020504c4159";
 
 #[test]
-fn basketball_pregame_ext2_carries_the_second_info_line() {
-    let golden = format!("{GOLDEN_BASKETBALL_PRE_EXT}{BASKETBALL_PRE_EXT2_BLOCK}");
+fn basketball_pregame_carries_the_second_info_line() {
+    let golden = format!("{BASKETBALL_PRE_LINES_HEAD}{BASKETBALL_PRE_INFO_LINE}");
     assert_eq!(
-        encoded(|out| basketball::encode_at(&basketball_pregame_ext(), 2, out)),
+        encoded(|out| basketball::encode(&basketball_pregame_full(), out)),
         golden
     );
     assert_eq!(
         basketball::decode(&unhex(&golden)).unwrap(),
-        basketball_pregame_ext()
-    );
-}
-
-#[test]
-fn basketball_pregame_ext2_with_nothing_is_two_zero_bytes() {
-    // `00` lines flags, `00` an empty info line.
-    let golden = format!("{GOLDEN_BASKETBALL_PRE}0000");
-    assert_eq!(
-        encoded(|out| basketball::encode_at(&basketball_pregame(), 2, out)),
-        golden
-    );
-    assert_eq!(
-        basketball::decode(&unhex(&golden)).unwrap(),
-        basketball_pregame()
+        basketball_pregame_full()
     );
 }
 
 /// The final golden's game as a playoff game: Cunningham led the points and
 /// Ivey the assists for DET, Williams the rebounds for CHA; both records; the
 /// series.
-fn basketball_final_ext() -> basketball::Game<'static> {
+fn basketball_final_full() -> basketball::Game<'static> {
     let basketball::Game::Final(game) = basketball_final() else {
         unreachable!()
     };
@@ -1284,184 +1184,54 @@ fn basketball_final_ext() -> basketball::Game<'static> {
 /// = 1, rebounds home = 2 << 2, assists away = 1 << 4) · `22 0c 09` values ·
 /// `2c00 2600 1300 3f00` records (44-38, 19-63); then the three names (13,
 /// 11 and 7 bytes, each behind its length) and the 20-byte series.
-const BASKETBALL_FINAL_EXT2_BLOCK: &str = "0719220c092c00260013003f000d432e2043756e6e696e6768616d0b4d2e2057696c6c69616d73074a2e204976657914444554206c656164732073657269657320322d31";
+const BASKETBALL_FINAL_BLOCK: &str = "0719220c092c00260013003f000d432e2043756e6e696e6768616d0b4d2e2057696c6c69616d73074a2e204976657914444554206c656164732073657269657320322d31";
 
 #[test]
-fn basketball_final_ext2_carries_the_leaders_the_series_and_the_records() {
-    let golden = format!("{GOLDEN_BASKETBALL_FINAL}{BASKETBALL_FINAL_EXT2_BLOCK}");
+fn basketball_final_carries_the_leaders_the_series_and_the_records() {
+    let golden = format!("{BASKETBALL_FINAL_HEAD}{BASKETBALL_FINAL_BLOCK}");
     assert_eq!(
-        encoded(|out| basketball::encode_at(&basketball_final_ext(), 2, out)),
+        encoded(|out| basketball::encode(&basketball_final_full(), out)),
         golden
     );
     assert_eq!(
         basketball::decode(&unhex(&golden)).unwrap(),
-        basketball_final_ext()
+        basketball_final_full()
     );
 }
 
 /// Thirteen zero bytes: no leaders, series or records.
 const BASKETBALL_FINAL_EMPTY_BLOCK: &str = "00000000000000000000000000";
 
-#[test]
-fn basketball_final_ext2_with_nothing_is_thirteen_zero_bytes() {
-    let golden = format!("{GOLDEN_BASKETBALL_FINAL}{BASKETBALL_FINAL_EMPTY_BLOCK}");
-    assert_eq!(
-        encoded(|out| basketball::encode_at(&basketball_final(), 2, out)),
-        golden
-    );
-    assert_eq!(
-        basketball::decode(&unhex(&golden)).unwrap(),
-        basketball_final()
-    );
-}
-
-// The level mechanism: what each level writes, and what a payload ending at
-// each level decodes to.
-
-#[test]
-fn basketball_level_zero_is_encode_and_level_one_adds_only_the_lines() {
-    // Byte for byte, on every fixture: level 0 is the frozen `encode`, level
-    // 1 the frozen bytes plus the pregame lines block. The `ext=2` fixtures
-    // drop their groups below level 2.
-    let pre_without_lines = format!("{GOLDEN_BASKETBALL_PRE}00");
-    let fixtures = [
-        (
-            basketball_live(),
-            GOLDEN_BASKETBALL_LIVE,
-            GOLDEN_BASKETBALL_LIVE,
-        ),
-        (
-            basketball_halftime(),
-            GOLDEN_BASKETBALL_HALFTIME,
-            GOLDEN_BASKETBALL_HALFTIME,
-        ),
-        (
-            basketball_pregame(),
-            GOLDEN_BASKETBALL_PRE,
-            pre_without_lines.as_str(),
-        ),
-        (
-            basketball_pregame_with_lines(),
-            GOLDEN_BASKETBALL_PRE,
-            GOLDEN_BASKETBALL_PRE_EXT,
-        ),
-        (
-            basketball_final(),
-            GOLDEN_BASKETBALL_FINAL,
-            GOLDEN_BASKETBALL_FINAL,
-        ),
-        (
-            basketball_live_ext(),
-            GOLDEN_BASKETBALL_LIVE,
-            GOLDEN_BASKETBALL_LIVE,
-        ),
-        (
-            basketball_live_newest_score(),
-            GOLDEN_BASKETBALL_LIVE,
-            GOLDEN_BASKETBALL_LIVE,
-        ),
-        (
-            basketball_pregame_ext(),
-            GOLDEN_BASKETBALL_PRE,
-            GOLDEN_BASKETBALL_PRE_EXT,
-        ),
-        (
-            basketball_final_ext(),
-            GOLDEN_BASKETBALL_FINAL,
-            GOLDEN_BASKETBALL_FINAL,
-        ),
-    ];
-    for (game, v2, ext1) in fixtures {
-        assert_eq!(encoded(|out| basketball::encode_at(&game, 0, out)), v2);
-        assert_eq!(encoded(|out| basketball::encode(&game, out)), v2);
-        assert_eq!(encoded(|out| basketball::encode_at(&game, 1, out)), ext1);
-    }
-}
-
-#[test]
-fn basketball_levels_above_the_maximum_write_the_maximum() {
-    for game in [
-        basketball_live_ext(),
-        basketball_pregame_ext(),
-        basketball_final_ext(),
-    ] {
-        let at_max = encoded(|out| basketball::encode_at(&game, EXT_LEVEL_MAX, out));
-        for level in [EXT_LEVEL_MAX + 1, u8::MAX] {
-            assert_eq!(
-                encoded(|out| basketball::encode_at(&game, level, out)),
-                at_max
-            );
-        }
-    }
-}
-
-/// `game` as a payload written at `level` decodes: the groups the level does
-/// not carry are gone, the rest intact.
-fn basketball_at_level(game: &basketball::Game<'static>, level: u8) -> basketball::Game<'static> {
-    match *game {
-        basketball::Game::Live(live) if level < 2 => basketball::Game::Live(basketball::Live {
-            ledger: None,
-            run: None,
-            newest_score: None,
-            makes: basketball::Makes::new(&[]),
-            ..live
-        }),
-        basketball::Game::Pregame(mut pregame) => {
-            if level < 1 {
-                pregame.away.line = None;
-                pregame.home.line = None;
-            }
-            if level < 2 {
-                pregame.info_secondary = "";
-            }
-            basketball::Game::Pregame(pregame)
-        }
-        basketball::Game::Final(game) if level < 2 => basketball::Game::Final(basketball::Final {
-            leaders: None,
-            series: None,
-            records: None,
-            ..game
-        }),
-        game => game,
-    }
-}
-
-/// Every state with its `ext=2` groups present and absent.
+/// Every state with its groups present and absent.
 fn basketball_fixtures() -> [basketball::Game<'static>; 8] {
     [
-        basketball_live_ext(),
+        basketball_live_full(),
         basketball_live_newest_score(),
         basketball_live(),
         basketball_halftime(),
-        basketball_pregame_ext(),
+        basketball_pregame_full(),
         basketball_pregame(),
-        basketball_final_ext(),
+        basketball_final_full(),
         basketball_final(),
     ]
 }
 
 #[test]
-fn basketball_every_state_round_trips_at_every_level() {
+fn basketball_every_state_round_trips() {
     for game in basketball_fixtures() {
-        for level in 0..=EXT_LEVEL_MAX {
-            let bytes = unhex(&encoded(|out| basketball::encode_at(&game, level, out)));
-            assert_eq!(
-                basketball::decode(&bytes).unwrap(),
-                basketball_at_level(&game, level),
-                "level {level} of {game:?}"
-            );
-        }
+        let bytes = unhex(&encoded(|out| basketball::encode(&game, out)));
+        assert_eq!(basketball::decode(&bytes).unwrap(), game);
     }
 }
 
 #[test]
-fn basketball_each_ext2_group_travels_alone() {
+fn basketball_each_group_travels_alone() {
     let (
         basketball::Game::Live(full),
         basketball::Game::Live(newest),
         basketball::Game::Live(bare),
     ) = (
-        basketball_live_ext(),
+        basketball_live_full(),
         basketball_live_newest_score(),
         basketball_live(),
     )
@@ -1493,12 +1263,12 @@ fn basketball_each_ext2_group_travels_alone() {
     ];
     for live in lives {
         let game = basketball::Game::Live(live);
-        let bytes = unhex(&encoded(|out| basketball::encode_at(&game, 2, out)));
+        let bytes = unhex(&encoded(|out| basketball::encode(&game, out)));
         assert_eq!(basketball::decode(&bytes).unwrap(), game);
     }
 
     let (basketball::Game::Final(full), basketball::Game::Final(bare)) =
-        (basketball_final_ext(), basketball_final())
+        (basketball_final_full(), basketball_final())
     else {
         unreachable!()
     };
@@ -1518,126 +1288,42 @@ fn basketball_each_ext2_group_travels_alone() {
     ];
     for game in finals {
         let game = basketball::Game::Final(game);
-        let bytes = unhex(&encoded(|out| basketball::encode_at(&game, 2, out)));
+        let bytes = unhex(&encoded(|out| basketball::encode(&game, out)));
         assert_eq!(basketball::decode(&bytes).unwrap(), game);
     }
 }
 
-/// A fixture's level-2 payload and the lengths at which it is a complete
-/// shorter payload: the end of the v2 bytes (level 0) and, for a pregame, the
-/// end of the lines block (level 1). Live and final have no `ext=1` block, so
-/// their one boundary is both levels.
-struct Level2Payload {
-    game: basketball::Game<'static>,
-    bytes: Vec<u8>,
-    /// Each length with the level a prefix of that length decodes as.
-    boundaries: Vec<(usize, u8)>,
-}
-
-fn basketball_level2_payloads() -> Vec<Level2Payload> {
-    basketball_fixtures()
-        .into_iter()
-        .map(|game| {
-            let at = |level| unhex(&encoded(|out| basketball::encode_at(&game, level, out)));
-            let (v2, ext1, ext2) = (at(0), at(1), at(2));
-            let mut boundaries = vec![(v2.len(), 0)];
-            if ext1.len() != v2.len() {
-                boundaries.push((ext1.len(), 1));
-            }
-            Level2Payload {
-                game,
-                bytes: ext2,
-                boundaries,
-            }
-        })
-        .collect()
-}
-
 #[test]
-fn basketball_truncation_at_every_offset_is_a_clean_error_except_at_a_block_boundary() {
-    for Level2Payload {
-        game,
-        bytes,
-        boundaries,
-    } in basketball_level2_payloads()
-    {
+fn basketball_truncation_at_every_offset_is_a_clean_error() {
+    // Every offset, the block boundaries included: a payload that stops where
+    // a block would start is as truncated as one that stops inside it.
+    for game in basketball_fixtures() {
+        let bytes = unhex(&encoded(|out| basketball::encode(&game, out)));
         for len in 0..bytes.len() {
-            match boundaries.iter().find(|(at, _)| *at == len) {
-                Some(&(_, level)) => assert_eq!(
-                    basketball::decode(&bytes[..len]).unwrap(),
-                    basketball_at_level(&game, level),
-                    "prefix {len} of {game:?} is its level-{level} payload"
+            let error =
+                basketball::decode(&bytes[..len]).expect_err("a strict prefix is never a payload");
+            assert!(
+                matches!(
+                    error.kind,
+                    DecodeErrorKind::Empty
+                        | DecodeErrorKind::Truncated(_)
+                        | DecodeErrorKind::TruncatedFixed { .. }
+                        | DecodeErrorKind::TruncatedLength(_)
+                        | DecodeErrorKind::TruncatedString { .. }
+                        | DecodeErrorKind::TruncatedLineScores { .. }
+                        | DecodeErrorKind::TruncatedRecords { .. }
                 ),
-                None => {
-                    let error = basketball::decode(&bytes[..len])
-                        .expect_err("a prefix inside a block is never a payload");
-                    assert!(
-                        matches!(
-                            error.kind,
-                            DecodeErrorKind::Empty
-                                | DecodeErrorKind::Truncated(_)
-                                | DecodeErrorKind::TruncatedFixed { .. }
-                                | DecodeErrorKind::TruncatedLength(_)
-                                | DecodeErrorKind::TruncatedString { .. }
-                                | DecodeErrorKind::TruncatedLineScores { .. }
-                                | DecodeErrorKind::TruncatedRecords { .. }
-                        ),
-                        "prefix {len} of {} reported {error}",
-                        bytes.len()
-                    );
-                }
-            }
+                "prefix {len} of {} reported {error}",
+                bytes.len()
+            );
         }
     }
 }
 
 #[test]
-fn basketball_a_payload_ending_after_any_block_decodes_as_that_level() {
-    // The pregame has three ends: after `venue`, after the lines, after the
-    // info line. Each shorter one is an older backend's answer.
-    let bytes = unhex(&format!(
-        "{GOLDEN_BASKETBALL_PRE_EXT}{BASKETBALL_PRE_EXT2_BLOCK}"
-    ));
-    let (v2, ext1) = (
-        GOLDEN_BASKETBALL_PRE.len() / 2,
-        GOLDEN_BASKETBALL_PRE_EXT.len() / 2,
-    );
-    assert_eq!(
-        basketball::decode(&bytes[..v2]).unwrap(),
-        basketball_pregame()
-    );
-    assert_eq!(
-        basketball::decode(&bytes[..ext1]).unwrap(),
-        basketball_pregame_with_lines()
-    );
-    assert_eq!(
-        basketball::decode(&bytes).unwrap(),
-        basketball_pregame_ext()
-    );
-
-    // Live and final have two: after the v2 strings and after the block.
-    let bytes = unhex(&format!(
-        "{GOLDEN_BASKETBALL_LIVE}{BASKETBALL_LIVE_EXT2_BLOCK}"
-    ));
-    assert_eq!(
-        basketball::decode(&bytes[..GOLDEN_BASKETBALL_LIVE.len() / 2]).unwrap(),
-        basketball_live()
-    );
-    assert_eq!(basketball::decode(&bytes).unwrap(), basketball_live_ext());
-
-    let bytes = unhex(&format!(
-        "{GOLDEN_BASKETBALL_FINAL}{BASKETBALL_FINAL_EXT2_BLOCK}"
-    ));
-    assert_eq!(
-        basketball::decode(&bytes[..GOLDEN_BASKETBALL_FINAL.len() / 2]).unwrap(),
-        basketball_final()
-    );
-    assert_eq!(basketball::decode(&bytes).unwrap(), basketball_final_ext());
-}
-
-#[test]
-fn basketball_trailing_bytes_after_the_last_block_are_rejected() {
-    for Level2Payload { mut bytes, .. } in basketball_level2_payloads() {
+fn basketball_trailing_bytes_are_rejected() {
+    for game in basketball_fixtures() {
+        let mut bytes = unhex(&encoded(|out| basketball::encode(&game, out)));
         let end = bytes.len();
         bytes.push(0);
         assert_eq!(
@@ -1648,27 +1334,16 @@ fn basketball_trailing_bytes_after_the_last_block_are_rejected() {
             }
         );
     }
-    // One byte past the v2 live or final bytes opens a block: a truncated
-    // fixed section, not a trailing byte.
-    for golden in [GOLDEN_BASKETBALL_LIVE, GOLDEN_BASKETBALL_FINAL] {
-        let bytes = unhex(&format!("{golden}00"));
-        assert!(matches!(
-            basketball::decode(&bytes).unwrap_err().kind,
-            DecodeErrorKind::TruncatedFixed { .. }
-        ));
-    }
 }
 
-/// Where the live `ext=2` block starts in the live golden.
+/// Where the groups block starts in the live golden.
 fn basketball_live_block_at() -> usize {
-    GOLDEN_BASKETBALL_LIVE.len() / 2
+    BASKETBALL_LIVE_HEAD.len() / 2
 }
 
 #[test]
 fn basketball_truncated_make_records_report_the_shortfall() {
-    let bytes = unhex(&format!(
-        "{GOLDEN_BASKETBALL_LIVE}{BASKETBALL_LIVE_EXT2_BLOCK}"
-    ));
+    let bytes = unhex(&format!("{BASKETBALL_LIVE_HEAD}{BASKETBALL_LIVE_BLOCK}"));
     let records_at = basketball_live_block_at() + 15;
     assert_eq!(
         basketball::decode(&bytes[..records_at + 3]).unwrap_err(),
@@ -1683,116 +1358,112 @@ fn basketball_truncated_make_records_report_the_shortfall() {
     );
 }
 
-fn basketball_live_ext_err(block: &str, edit: impl FnOnce(&mut Vec<u8>)) -> DecodeError {
-    let mut bytes = unhex(&format!("{GOLDEN_BASKETBALL_LIVE}{block}"));
+fn basketball_live_err(block: &str, edit: impl FnOnce(&mut Vec<u8>)) -> DecodeError {
+    let mut bytes = unhex(&format!("{BASKETBALL_LIVE_HEAD}{block}"));
     edit(&mut bytes);
     basketball::decode(&bytes).expect_err("payload must be rejected")
 }
 
-fn basketball_final_ext_err(edit: impl FnOnce(&mut Vec<u8>)) -> DecodeError {
-    let mut bytes = unhex(&format!(
-        "{GOLDEN_BASKETBALL_FINAL}{BASKETBALL_FINAL_EXT2_BLOCK}"
-    ));
+fn basketball_final_err(edit: impl FnOnce(&mut Vec<u8>)) -> DecodeError {
+    let mut bytes = unhex(&format!("{BASKETBALL_FINAL_HEAD}{BASKETBALL_FINAL_BLOCK}"));
     edit(&mut bytes);
     basketball::decode(&bytes).expect_err("payload must be rejected")
 }
 
 #[test]
-fn basketball_ext2_undefined_flag_bits_are_rejected() {
+fn basketball_undefined_flag_bits_are_rejected() {
     let at = basketball_live_block_at();
     for bit in [0x10, 0x20, 0x40, 0x80] {
         assert_eq!(
-            basketball_live_ext_err(BASKETBALL_LIVE_EXT2_BLOCK, |bytes| bytes[at] |= bit),
-            invalid(at, "live extension flags", 0x03 | bit)
+            basketball_live_err(BASKETBALL_LIVE_BLOCK, |bytes| bytes[at] |= bit),
+            invalid(at, "live group flags", 0x03 | bit)
         );
     }
     // The mark without a newest score to mark.
     assert_eq!(
-        basketball_live_ext_err(BASKETBALL_LIVE_EXT2_BLOCK, |bytes| bytes[at] = 0x08),
-        invalid(at, "live extension flags", 0x08)
+        basketball_live_err(BASKETBALL_LIVE_BLOCK, |bytes| bytes[at] = 0x08),
+        invalid(at, "live group flags", 0x08)
     );
 
-    let at = GOLDEN_BASKETBALL_FINAL.len() / 2;
+    let at = BASKETBALL_FINAL_HEAD.len() / 2;
     for bit in [0x08, 0x10, 0x20, 0x40, 0x80] {
         assert_eq!(
-            basketball_final_ext_err(|bytes| bytes[at] |= bit),
-            invalid(at, "final extension flags", 0x07 | bit)
+            basketball_final_err(|bytes| bytes[at] |= bit),
+            invalid(at, "final group flags", 0x07 | bit)
         );
     }
 }
 
 #[test]
-fn basketball_ext2_side_codes_outside_away_and_home_are_rejected() {
+fn basketball_side_codes_outside_away_and_home_are_rejected() {
     let at = basketball_live_block_at();
     for code in [0, 3, 0xFF] {
         assert_eq!(
-            basketball_live_ext_err(BASKETBALL_LIVE_EXT2_BLOCK, |bytes| bytes[at + 6] = code),
+            basketball_live_err(BASKETBALL_LIVE_BLOCK, |bytes| bytes[at + 6] = code),
             invalid(at + 6, "run side", code)
         );
         assert_eq!(
-            basketball_live_ext_err(BASKETBALL_LIVE_NEWEST_BLOCK, |bytes| bytes[at + 8] = code),
+            basketball_live_err(BASKETBALL_LIVE_NEWEST_BLOCK, |bytes| bytes[at + 8] = code),
             invalid(at + 8, "newest score side", code)
         );
     }
 
     // A zero for each leader in turn, a 3 for each, and the two spare bits.
-    let at = GOLDEN_BASKETBALL_FINAL.len() / 2;
+    let at = BASKETBALL_FINAL_HEAD.len() / 2;
     for sides in [0x18, 0x11, 0x09, 0x1B, 0x2D, 0x39, 0x59, 0x99] {
         assert_eq!(
-            basketball_final_ext_err(|bytes| bytes[at + 1] = sides),
+            basketball_final_err(|bytes| bytes[at + 1] = sides),
             invalid(at + 1, "leader sides", sides)
         );
     }
 }
 
 #[test]
-fn basketball_ext2_values_outside_their_ranges_are_rejected() {
+fn basketball_values_outside_their_ranges_are_rejected() {
     let at = basketball_live_block_at();
     for points in [0u8, 5] {
         assert_eq!(
-            basketball_live_ext_err(BASKETBALL_LIVE_EXT2_BLOCK, |bytes| bytes[at + 7] = points),
+            basketball_live_err(BASKETBALL_LIVE_BLOCK, |bytes| bytes[at + 7] = points),
             out_of_range(at + 7, "run points", points as i32)
         );
     }
     for bonus in [0x04, 0xFF] {
         assert_eq!(
-            basketball_live_ext_err(BASKETBALL_LIVE_EXT2_BLOCK, |bytes| bytes[at + 3] = bonus),
+            basketball_live_err(BASKETBALL_LIVE_BLOCK, |bytes| bytes[at + 3] = bonus),
             invalid(at + 3, "bonus", bonus)
         );
     }
     assert_eq!(
-        basketball_live_ext_err(BASKETBALL_LIVE_EXT2_BLOCK, |bytes| bytes[at + 14] = 129),
+        basketball_live_err(BASKETBALL_LIVE_BLOCK, |bytes| bytes[at + 14] = 129),
         out_of_range(at + 14, "make count", 129)
     );
     // The first make record sits at +15 with a zero head byte.
     for bits in [0x04, 0x80] {
         assert_eq!(
-            basketball_live_ext_err(BASKETBALL_LIVE_EXT2_BLOCK, |bytes| bytes[at + 15] |= bits),
+            basketball_live_err(BASKETBALL_LIVE_BLOCK, |bytes| bytes[at + 15] |= bits),
             invalid(at + 15, "make side/three", bits)
         );
     }
     for x in [26i8, -26] {
         assert_eq!(
-            basketball_live_ext_err(BASKETBALL_LIVE_EXT2_BLOCK, |bytes| bytes[at + 16] = x as u8),
+            basketball_live_err(BASKETBALL_LIVE_BLOCK, |bytes| bytes[at + 16] = x as u8),
             out_of_range(at + 16, "make x", x as i32)
         );
     }
     for y in [48i8, -9] {
         assert_eq!(
-            basketball_live_ext_err(BASKETBALL_LIVE_EXT2_BLOCK, |bytes| bytes[at + 17] = y as u8),
+            basketball_live_err(BASKETBALL_LIVE_BLOCK, |bytes| bytes[at + 17] = y as u8),
             out_of_range(at + 17, "make y", y as i32)
         );
     }
 }
 
 #[test]
-fn basketball_ext2_absent_groups_are_placeholders_decode_never_reads() {
+fn basketball_absent_groups_are_placeholders_decode_never_reads() {
     // Football's rule: clear every flag, then poison the thirteen group bytes
     // with values each check would reject if it ran.
     let at = basketball_live_block_at();
-    let mut bytes = unhex(&format!(
-        "{GOLDEN_BASKETBALL_LIVE}{BASKETBALL_LIVE_EXT2_BLOCK}"
-    ));
+    let mut bytes = unhex(&format!("{BASKETBALL_LIVE_HEAD}{BASKETBALL_LIVE_BLOCK}"));
     bytes[at] = 0;
     bytes[at + 1..at + 14]
         .copy_from_slice(&[9, 9, 0xFF, 9, 9, 7, 1, 7, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
@@ -1805,9 +1476,9 @@ fn basketball_ext2_absent_groups_are_placeholders_decode_never_reads() {
     );
     assert_eq!(live.makes.len(), 2);
 
-    let at = GOLDEN_BASKETBALL_FINAL.len() / 2;
+    let at = BASKETBALL_FINAL_HEAD.len() / 2;
     let mut bytes = unhex(&format!(
-        "{GOLDEN_BASKETBALL_FINAL}{BASKETBALL_FINAL_EMPTY_BLOCK}"
+        "{BASKETBALL_FINAL_HEAD}{BASKETBALL_FINAL_EMPTY_BLOCK}"
     ));
     bytes[at + 1..at + 13].fill(0xFF);
     let basketball::Game::Final(game) = basketball::decode(&bytes).unwrap() else {
@@ -1842,7 +1513,7 @@ fn basketball_makes_keep_the_newest_128() {
         makes: view,
         ..live
     });
-    let bytes = unhex(&encoded(|out| basketball::encode_at(&game, 2, out)));
+    let bytes = unhex(&encoded(|out| basketball::encode(&game, out)));
     let basketball::Game::Live(decoded) = basketball::decode(&bytes).unwrap() else {
         unreachable!()
     };
@@ -1872,7 +1543,7 @@ fn basketball_coordinates_clamp_to_the_court() {
         makes: basketball::Makes::new(&wild),
         ..live
     });
-    let bytes = unhex(&encoded(|out| basketball::encode_at(&game, 2, out)));
+    let bytes = unhex(&encoded(|out| basketball::encode(&game, out)));
     let basketball::Game::Live(decoded) = basketball::decode(&bytes).unwrap() else {
         unreachable!()
     };
@@ -1895,7 +1566,7 @@ fn basketball_coordinates_clamp_to_the_court() {
     );
     // The clamped game is its own round trip.
     assert_eq!(
-        encoded(|out| basketball::encode_at(&basketball::Game::Live(decoded), 2, out)),
+        encoded(|out| basketball::encode(&basketball::Game::Live(decoded), out)),
         hex(&bytes)
     );
 }
@@ -1912,8 +1583,8 @@ fn basketball_a_run_under_six_is_not_a_run_on_the_wire() {
         }),
         ..live
     });
-    let golden = format!("{GOLDEN_BASKETBALL_LIVE}{BASKETBALL_LIVE_EMPTY_BLOCK}");
-    assert_eq!(encoded(|out| basketball::encode_at(&game, 2, out)), golden);
+    let golden = format!("{BASKETBALL_LIVE_HEAD}{BASKETBALL_LIVE_EMPTY_BLOCK}");
+    assert_eq!(encoded(|out| basketball::encode(&game, out)), golden);
     assert_eq!(
         basketball::decode(&unhex(&golden)).unwrap(),
         basketball_live()
@@ -1928,8 +1599,8 @@ const DETAIL_BYTES: usize = 2048;
 fn basketball_worst_case_live_payload_fits_the_detail_buffer() {
     // 128 makes, a 255-byte play text, a 40-byte scorer, every group present:
     // 2 header + 23 fixed + 10 game_id + 4 + 4 abbreviations + 6 clock +
-    // 13 play id + 256 play text = 318 of v2, then 15 + 384 make records +
-    // 41 scorer = 440 of `ext=2`: 758 bytes.
+    // 13 play id + 256 play text = 318 of head, then 15 + 384 make records +
+    // 41 scorer = 440 of groups: 758 bytes.
     let makes = vec![
         basketball::Make {
             side: Side::Home,
@@ -1941,7 +1612,7 @@ fn basketball_worst_case_live_payload_fits_the_detail_buffer() {
     ];
     let text = "x".repeat(255);
     let scorer = "G".repeat(40);
-    let basketball::Game::Live(live) = basketball_live_ext() else {
+    let basketball::Game::Live(live) = basketball_live_full() else {
         unreachable!()
     };
     let game = basketball::Game::Live(basketball::Live {
@@ -1962,7 +1633,7 @@ fn basketball_worst_case_live_payload_fits_the_detail_buffer() {
     });
     let mut buf = [0u8; DETAIL_BYTES];
     let mut sink = SliceSink::new(&mut buf);
-    basketball::encode_at(&game, 2, &mut sink).expect("fits the detail half");
+    basketball::encode(&game, &mut sink).expect("fits the detail half");
     assert_eq!(sink.len(), 758);
     assert!(sink.len() < DETAIL_BYTES);
     assert_eq!(basketball::decode(sink.written()).unwrap(), game);
@@ -2741,7 +2412,9 @@ fn hockey_final_embeds_the_shared_final_whole() {
         hockey::encode(&hockey::Game::Final(game), out)
     }));
     let basketball_bytes = unhex(&encoded(|out| basketball::encode(&basketball_game, out)));
-    assert_eq!(hockey_bytes[6..], basketball_bytes[2..]);
+    // Basketball's own groups follow the shared final.
+    let shared = basketball_bytes.len() - BASKETBALL_FINAL_EMPTY_BLOCK.len() / 2;
+    assert_eq!(hockey_bytes[6..], basketball_bytes[2..shared]);
 }
 
 // Encode-side bounds: encode clamps rather than fail, and what it writes
@@ -3300,7 +2973,7 @@ fn out_of_range_enum_codes_are_rejected() {
         }
     );
 
-    let mut basketball_bytes = unhex(GOLDEN_BASKETBALL_LIVE);
+    let mut basketball_bytes = unhex(BASKETBALL_LIVE_HEAD);
     basketball_bytes[4] = 3;
     assert_eq!(
         basketball::decode(&basketball_bytes).unwrap_err().kind,

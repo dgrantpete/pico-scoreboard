@@ -604,8 +604,8 @@ impl SoccerFinalView {
 /// until the next poll.
 ///
 /// Everything from the summary — the ledger, the run, the newest score and
-/// the makes — rides the wire's `ext=2` block and is absent below it, so a
-/// payload from an older backend draws the band and a bare court.
+/// the makes — is absent when the backend could not fetch one, and the
+/// screen draws the band and a bare court.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BasketballLiveView {
     pub away_score: u16,
@@ -629,8 +629,7 @@ pub struct BasketballLiveView {
     /// Without them the scores centre on the crests.
     pub ledger_tracks: bool,
     /// Team fouls, bonus and timeouts (§3.3). `None` draws no dots and no
-    /// blocks: a first look without a summary, a payload below `ext=2`, or a
-    /// league without tracks. A later poll of the same game without one keeps
+    /// blocks: a first look without a summary, or a league without tracks. A later poll of the same game without one keeps
     /// this one.
     pub ledger: Option<Ledger>,
     /// Unanswered points by one side, from six (§3.5). State, not news: a

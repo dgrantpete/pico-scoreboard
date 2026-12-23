@@ -225,7 +225,7 @@ Added as the sport lanes landed:
     lines out and the event whole (`common::OddsScratch`). Only
     `odds[0]`'s `close` numbers are read; a second sportsbook never stands
     in for the first. Football shows them only when neither team is ranked
-    (ranks or lines, never one of each); the NBA's ride the wire's `ext=1`.
+    (ranks or lines, never one of each).
 18. **Team colours are optional** (2026-11-09, `firmware-rs/NCAAB.md` D13).
     ESPN's college teams can come without `color` or `alternateColor` (1 of
     56 college football games on 2026-11-07/08; 19 of 74 ranked college
@@ -359,7 +359,7 @@ relitigates it:
   `basketball::SummaryExtractor`, for **live games only** (NBA.md D3: finals and
   pregames come from the scoreboard alone). Both produce owned extracts and
   `Extract::as_game(&self, Option<&Summary>)` borrows the wire view from
-  them; without a summary the view is the scoreboard alone, the `ext=2`
+  them; without a summary the view is the scoreboard alone, the summary's
   groups absent.
 - **The summary extractor takes a `SummaryContext`** built by
   `Extract::summary_context()` — the scoreboard's state, nothing else. A
@@ -380,8 +380,7 @@ relitigates it:
   filter is applied where the scoreboard play is built, so `Live::last_play`
   is already the filtered play and no unfiltered copy exists for the wire
   view or the backend's JSON DTO to disagree over (phase 6.3
-  re-blessed every golden under it; the gift fleet's level-0 payload flashes
-  timeouts-and-news too, NBA.md §3.7). Trailing whitespace is trimmed at the
+  re-blessed every golden under it; NBA.md §3.7). Trailing whitespace is trimmed at the
   wire view (the defensive three-seconds technical's text ends in a
   newline).
 - **The summary table** reads `header.competitions[0].competitors[*]`

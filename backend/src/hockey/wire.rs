@@ -1,6 +1,5 @@
 //! NHL domain model → [`scoreboard_wire::hockey`] view. Layout lives in the
-//! crate; hockey defines no `ext=1` extension (its endpoint postdates the
-//! frozen format, so every field rides plain v2).
+//! crate.
 //!
 //! The live view borrows its goals as a slice of the crate's own `Goal`
 //! records, which the DTO does not hold, so [`encode_game`] builds that slice

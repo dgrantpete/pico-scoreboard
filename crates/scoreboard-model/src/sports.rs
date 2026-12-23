@@ -116,11 +116,10 @@ impl<'a> PregameInput<'a> {
     }
 
     /// NBA: real stadium and records; no weather. The second info phase is
-    /// the scoreboard's note, plus the series in the playoffs, as the wire's
-    /// `ext=2` joined it ("NBA CUP - GROUP PLAY", "NBA FINALS - GAME 4 - NY
-    /// LEADS SERIES 2-1"; NBA.md §3.8), empty on most nights and below
-    /// `ext=2`. The per-team line is the betting line ("+3.5  +140"), which
-    /// only `ext=1` carries; an absent line is an empty slot, which the screen
+    /// the scoreboard's note, plus the series in the playoffs, as the
+    /// backend joined it ("NBA CUP - GROUP PLAY", "NBA FINALS - GAME 4 - NY
+    /// LEADS SERIES 2-1"; NBA.md §3.8), empty on most nights. The
+    /// per-team line is the betting line ("+3.5  +140"); an absent line is an empty slot, which the screen
     /// already handles.
     pub fn basketball(game: &basketball::Pregame<'a>) -> Self {
         Self {
@@ -291,12 +290,7 @@ impl Store {
                 }
             }
             GameDetail::Football(football::Game::Pregame(game)) => {
-                self.commit_pregame(
-                    &PregameInput::football(game),
-                    logos,
-                    now_ms,
-                    clock,
-                );
+                self.commit_pregame(&PregameInput::football(game), logos, now_ms, clock);
             }
             GameDetail::Football(football::Game::Final(game)) => {
                 self.commit_football_final(game, logos, now_ms);
@@ -308,12 +302,7 @@ impl Store {
                 }
             }
             GameDetail::Soccer(soccer::Game::Pregame(game)) => {
-                self.commit_pregame(
-                    &PregameInput::soccer(game),
-                    logos,
-                    now_ms,
-                    clock,
-                );
+                self.commit_pregame(&PregameInput::soccer(game), logos, now_ms, clock);
             }
             GameDetail::Soccer(soccer::Game::Final(game)) => {
                 self.commit_soccer_final(game, logos, now_ms);
@@ -863,7 +852,12 @@ impl Store {
         view.home_won = home.score > away.score;
         view.away_color = away_color;
         view.home_color = home_color;
-        set_final_text(&mut view.final_text, game.sport, game.periods, game.regulation);
+        set_final_text(
+            &mut view.final_text,
+            game.sport,
+            game.periods,
+            game.regulation,
+        );
         // Baseball numbers every inning it plays; the others number regulation
         // and gather every overtime into one "OT" column, hockey's rule
         // (BACKLOG 104) — a second overtime is the banner's "F/2OT".

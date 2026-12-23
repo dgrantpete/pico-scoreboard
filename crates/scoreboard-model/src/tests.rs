@@ -208,7 +208,10 @@ fn every_brightened_color_reaches_both_floors() {
                 let input = Rgb888(red << 16 | green << 8 | blue);
                 let out = input.brightened();
                 assert!(out.luma() >= TEAM_COLOR_MIN_LUMA, "{input:?} -> {out:?}");
-                assert!(brightest(out) as u32 >= TEAM_COLOR_MIN_CHANNEL, "{input:?} -> {out:?}");
+                assert!(
+                    brightest(out) as u32 >= TEAM_COLOR_MIN_CHANNEL,
+                    "{input:?} -> {out:?}"
+                );
                 // Never darker, channel by channel.
                 assert!(out.red() >= input.red(), "{input:?} -> {out:?}");
                 assert!(out.green() >= input.green(), "{input:?} -> {out:?}");
@@ -230,7 +233,10 @@ fn colors_above_both_floors_are_untouched() {
     let edge = Rgb888::new(128, 70, 0);
     assert_eq!(edge.luma(), TEAM_COLOR_MIN_LUMA);
     assert_eq!(edge.brightened(), edge);
-    assert_ne!(Rgb888::new(128, 69, 0).brightened(), Rgb888::new(128, 69, 0));
+    assert_ne!(
+        Rgb888::new(128, 69, 0).brightened(),
+        Rgb888::new(128, 69, 0)
+    );
 }
 
 /// Real primaries, pinned, one per path through the two steps.
@@ -249,7 +255,11 @@ fn real_team_colors_lift_to_readable_shades() {
     ];
     for (input, (red, green, blue)) in cases {
         let out = Rgb888(input).brightened();
-        assert_eq!((out.red(), out.green(), out.blue()), (red, green, blue), "{input:06x}");
+        assert_eq!(
+            (out.red(), out.green(), out.blue()),
+            (red, green, blue),
+            "{input:06x}"
+        );
     }
 }
 
@@ -273,18 +283,39 @@ fn brightening_turns_pure_black_into_gray() {
 fn a_dark_gray_primary_yields_to_the_alternate() {
     let colors = |primary, alternate| scoreboard_wire::TeamColors { primary, alternate };
     // San Antonio: black over silver.
-    assert_eq!(Rgb888::from(colors(0x00_0000, 0xC4_CED4)), Rgb888(0xC4_CED4).brightened());
+    assert_eq!(
+        Rgb888::from(colors(0x00_0000, 0xC4_CED4)),
+        Rgb888(0xC4_CED4).brightened()
+    );
     // Brooklyn: black over white.
-    assert_eq!(Rgb888::from(colors(0x00_0000, 0xFF_FFFF)), Rgb888(0xFF_FFFF));
+    assert_eq!(
+        Rgb888::from(colors(0x00_0000, 0xFF_FFFF)),
+        Rgb888(0xFF_FFFF)
+    );
     // The Kings' near-black counts as gray too.
-    assert_eq!(Rgb888::from(colors(0x12_1212, 0xA2_AAAD)), Rgb888(0xA2_AAAD).brightened());
+    assert_eq!(
+        Rgb888::from(colors(0x12_1212, 0xA2_AAAD)),
+        Rgb888(0xA2_AAAD).brightened()
+    );
     // Two dark grays, or no alternate at all: the floor's gray stands.
-    assert_eq!(Rgb888::from(colors(0x00_0000, 0x00_0000)), Rgb888::new(128, 128, 128));
-    assert_eq!(Rgb888::from(colors(0x00_0000, 0x10_1010)), Rgb888::new(128, 128, 128));
+    assert_eq!(
+        Rgb888::from(colors(0x00_0000, 0x00_0000)),
+        Rgb888::new(128, 128, 128)
+    );
+    assert_eq!(
+        Rgb888::from(colors(0x00_0000, 0x10_1010)),
+        Rgb888::new(128, 128, 128)
+    );
     // A navy keeps its own lift however bright the alternate.
-    assert_eq!(Rgb888::from(colors(0x0C_2340, 0xFF_FFFF)), Rgb888(0x0C_2340).brightened());
+    assert_eq!(
+        Rgb888::from(colors(0x0C_2340, 0xFF_FFFF)),
+        Rgb888(0x0C_2340).brightened()
+    );
     // Vegas steel has a hue and keeps it.
-    assert_eq!(Rgb888::from(colors(0x34_4043, 0xB4_975A)), Rgb888(0x34_4043).brightened());
+    assert_eq!(
+        Rgb888::from(colors(0x34_4043, 0xB4_975A)),
+        Rgb888(0x34_4043).brightened()
+    );
     assert!(!Rgb888(0x34_4043).is_dark_gray());
 }
 
@@ -294,7 +325,10 @@ fn a_team_color_reaches_the_view_already_brightened() {
     let view = &store.snapshot().mlb_live;
     for color in [view.bat_color, view.pitch_color].into_iter().flatten() {
         assert!(brightest(color) >= 128, "{color:?} is too dark to read");
-        assert!(color.luma() >= TEAM_COLOR_MIN_LUMA, "{color:?} is too dark to read");
+        assert!(
+            color.luma() >= TEAM_COLOR_MIN_LUMA,
+            "{color:?} is too dark to read"
+        );
     }
 }
 
@@ -488,7 +522,10 @@ fn extra_innings_and_overtime_get_their_own_final_text() {
         "FINAL/OT"
     );
     let store = committed("basketball/nba/final_2ot");
-    assert_eq!(store.snapshot().linescore_final.final_text.as_str(), "F/2OT");
+    assert_eq!(
+        store.snapshot().linescore_final.final_text.as_str(),
+        "F/2OT"
+    );
 }
 
 // =========================================================================
@@ -698,8 +735,7 @@ fn a_colonless_basketball_clock_is_crunch_time() {
 // Basketball (NBA.md §3)
 // =========================================================================
 //
-// Hand-built wire games — the corpus's level-0 goldens carry no `ext=2`
-// groups — each naming the ESPN moment it stands for.
+// Hand-built wire games, each naming the ESPN moment it stands for.
 
 use crate::snapshot::{BasketballLiveView, CourtMark, Record};
 
@@ -803,7 +839,7 @@ fn a_basketball_payload_decodes_through_the_wire_feed_at_level_two() {
     };
     let mut bytes = [0u8; 512];
     let mut sink = scoreboard_wire::SliceSink::new(&mut bytes);
-    basketball::encode_at(&basketball::Game::Live(live), 2, &mut sink).unwrap();
+    basketball::encode(&basketball::Game::Live(live), &mut sink).unwrap();
     let len = sink.len();
     let detail = WireFeed.detail(Sport::Basketball, &bytes[..len]).unwrap();
 
@@ -835,10 +871,10 @@ fn a_basketball_payload_decodes_through_the_wire_feed_at_level_two() {
     assert_eq!(view.away_color, Rgb888(0x1D_428A).brightened());
 }
 
-/// A payload from an older backend: the band and a bare court.
+/// The backend could not fetch the summary: the band and a bare court.
 #[test]
-fn a_level_zero_basketball_payload_draws_the_band_and_a_bare_court() {
-    let store = committed("basketball/nba/in_progress");
+fn a_basketball_payload_without_a_summary_draws_the_band_and_a_bare_court() {
+    let store = committed("basketball/nba/in_progress.no_summary");
     let view = basketball_view(&store);
     assert_eq!(view.ledger, None);
     assert_eq!(view.run, None);
@@ -1061,8 +1097,8 @@ fn store_after(period: u8, phase: LivePhase, clock: &str) -> Store {
     store
 }
 
-/// SA at NY, Finals Game 4 (the corpus's `final_playoff` moment, by hand at
-/// level 2): Brunson's 36, Wembanyama's 14 boards, the series and both
+/// SA at NY, Finals Game 4 (the corpus's `final_playoff` moment, by
+/// hand): Brunson's 36, Wembanyama's 14 boards, the series and both
 /// records.
 fn basketball_final(leaders: bool, series: bool, records: bool) -> basketball::Final<'static> {
     basketball::Final {
@@ -1158,8 +1194,7 @@ fn a_basketball_final_commits_the_shared_rows_and_the_leaders() {
     );
 }
 
-/// The handful of final bodies without leaders, and every final below
-/// `ext=2`: the shared rows stand in and the NBA view is empty.
+/// The handful of final bodies without leaders: the shared rows stand in and the NBA view is empty.
 #[test]
 fn a_basketball_final_without_its_groups_leaves_the_leaders_view_empty() {
     let mut store = Store::new();
@@ -1171,21 +1206,6 @@ fn a_basketball_final_without_its_groups_leaves_the_leaders_view_empty() {
     assert_eq!(view.leaders, None);
     assert!(view.series.is_empty());
     assert_eq!(view.records, None);
-
-    // DEN at IND in Mexico City, and ORL at GS's double overtime, from the
-    // corpus at level 0.
-    let store = committed("basketball/nba/final");
-    assert_eq!(store.snapshot().mode, Mode::BasketballFinal);
-    assert_eq!(
-        store.snapshot().linescore_final.final_text.as_str(),
-        "FINAL"
-    );
-    assert_eq!(store.snapshot().basketball_final.leaders, None);
-    let store = committed("basketball/nba/final_2ot");
-    assert_eq!(
-        store.snapshot().linescore_final.final_text.as_str(),
-        "F/2OT"
-    );
 }
 
 // =========================================================================
@@ -1378,9 +1398,9 @@ fn each_sport_fills_the_pregame_slots_with_what_it_has() {
     assert_eq!(
         view.info_secondary.as_str(),
         "",
-        "a plain v2 pregame carries no second line"
+        "a regular-season night has no note"
     );
-    assert_eq!(view.away.line.as_str(), "", "nor a betting line");
+    assert_eq!(view.away.line.as_str(), "-5.5  -205", "the betting line");
     assert!(view.away.record.is_some());
 
     // No game screen names its league (NCAAB.md D9): the stadium leads, and
@@ -4030,7 +4050,10 @@ fn the_error_screen_appears_on_the_fifth_failure_and_not_before() {
     for expected in 1..MAX_FAILURES {
         let failure = tracker.record_failure(1_000, &PollError::Timeout);
         assert_eq!(failure.streak, expected);
-        assert!(failure.screen.is_none(), "streak {expected} showed a screen");
+        assert!(
+            failure.screen.is_none(),
+            "streak {expected} showed a screen"
+        );
     }
     let failure = tracker.record_failure(1_000, &PollError::Timeout);
     assert_eq!(failure.streak, MAX_FAILURES);
@@ -7325,7 +7348,12 @@ mod setup_retry {
     #[test]
     fn a_rejected_password_retries_too() {
         assert_eq!(
-            setup_retry(SetupReason::BadAuth, ENTERED, None, ENTERED + SETUP_RETRY_IDLE_S),
+            setup_retry(
+                SetupReason::BadAuth,
+                ENTERED,
+                None,
+                ENTERED + SETUP_RETRY_IDLE_S
+            ),
             Some(SETUP_RETRY_IDLE_S)
         );
     }
@@ -7735,7 +7763,12 @@ fn a_final_counts_overtime_from_its_regulation() {
             Logos::default(),
             0,
         );
-        store.snapshot().linescore_final.final_text.as_str().to_string()
+        store
+            .snapshot()
+            .linescore_final
+            .final_text
+            .as_str()
+            .to_string()
     };
     // Halves: overtime is period 3 (NCAAB.md D6).
     assert_eq!(banner(Sport::Basketball, 2, 2), "FINAL");
@@ -7763,7 +7796,12 @@ fn the_crunch_clock_is_under_a_minute_in_either_shape_and_never_all_zeros() {
 fn a_line_score_gathers_every_overtime_into_one_column() {
     // Football's overtime: four quarters numbered, then "OT".
     let store = committed("football/nfl/final_ot");
-    let header = store.snapshot().linescore_final.header_row.as_str().to_string();
+    let header = store
+        .snapshot()
+        .linescore_final
+        .header_row
+        .as_str()
+        .to_string();
     assert!(header.ends_with("OT "), "{header:?}");
     assert!(header.starts_with(" 1  2  3  4 "), "{header:?}");
 
@@ -7820,7 +7858,7 @@ fn ncaa_mens_basketball_plays_halves_on_the_ncaa_court_with_no_ledger() {
 fn a_league_without_a_ledger_draws_none_whatever_the_payload_carries() {
     // The NBA's bonus moment, committed as if a college endpoint had served
     // it: the league's rules decide, not the poll (NCAAB.md D3).
-    let (_, bytes) = fixture("basketball/nba/bonus.ext2");
+    let (_, bytes) = fixture("basketball/nba/bonus");
     let detail = WireFeed.detail(Sport::Basketball, &bytes).unwrap();
     let college = LeagueId::from_slug(Sport::Basketball, "mens-college-basketball");
     let mut store = Store::new();
@@ -7833,7 +7871,7 @@ fn a_league_without_a_ledger_draws_none_whatever_the_payload_carries() {
     assert_eq!(view.phase_text.as_str(), "2OT");
 
     // The same payload under the NBA keeps its tracks and its ledger.
-    let store = committed("basketball/nba/bonus.ext2");
+    let store = committed("basketball/nba/bonus");
     let view = &store.snapshot().basketball_live;
     assert!(view.ledger_tracks);
     assert!(view.ledger.is_some());

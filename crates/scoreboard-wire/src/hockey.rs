@@ -3,12 +3,6 @@
 //! shootout from ESPN — is `firmware-rs/NHL.md` §3; this module is that
 //! spec's §4, frozen.
 //!
-//! Hockey arrived after the format froze, on an endpoint no deployed decoder
-//! has ever requested, so its layouts carry everything the screens need in
-//! plain v2 bytes and there is no `encode_ext`. The extension mechanism (crate
-//! docs) exists to keep bytes the field already decodes identical; nothing in
-//! the field decodes these.
-//!
 //! The live and pregame fixed sections are NBA's byte for byte with hockey's
 //! fields appended after the colors; the final is the shared final
 //! ([`crate::common`]) whole, behind a 4-byte prefix. Flag bit 4 is "playoffs"
@@ -145,7 +139,7 @@
 //!
 //! Decode rejects what no encoder writes. Beyond the truncation, UTF-8 and
 //! trailing-byte checks every payload gets, it rejects: a flags byte with a bit
-//! its layout leaves undefined (the [`crate::basketball`] extension flags' rule — the
+//! its layout leaves undefined (the [`crate::basketball`] group flags' rule — the
 //! newest and strictest in the crate; the older live flags ignore spare bits);
 //! a code outside its set (phase, strength, a goal record's spare bits, next
 //! shooter, a star's side); a goal count, or a side's shootout attempts, over

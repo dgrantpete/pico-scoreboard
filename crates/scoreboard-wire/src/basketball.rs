@@ -1,14 +1,12 @@
-//! NBA game detail (`GET /basketball/nba/games/{game_id}`). What the `ext=2`
-//! fields *mean* — how the backend derives the ledger, the makes, the runs
+//! Basketball game detail (`GET /basketball/{league}/games/{game_id}`). What
+//! the groups *mean* — how the backend derives the ledger, the makes, the runs
 //! and the newest score from ESPN's summary — is `firmware-rs/NBA.md` §3;
 //! this module is that spec's §4.
 //!
-//! The NBA shipped before the format froze, so its v2 layouts are what the
-//! gift fleet decodes and **do not change**; everything since rides the
-//! extension levels (crate docs): `ext=1` the pregame team lines, `ext=2` the
-//! live, pregame and final blocks below. A payload may end after the v2
-//! bytes, after the `ext=1` block or after the `ext=2` block, and [`decode`]
-//! accepts all three; what a level does not carry decodes as absent.
+//! There is one layout per state. Each ends in blocks every payload carries:
+//! what the backend did not have — a failed summary fetch, a pregame without
+//! a line — is a clear flag bit or an empty string inside the block, never a
+//! missing block.
 //!
 //! # Live (state = 1)
 //!
@@ -30,12 +28,11 @@
 //! `home.abbreviation`, `clock` (display-shaped: "10:08"; "53.0" under a
 //! minute; meaningless during breaks — render by `phase`; never extrapolated,
 //! the firmware re-renders it each poll), then **iff** bit0: `last_play.id`
-//! (change-detection key for the flash) and `last_play.text`. Plain v2 and
-//! `ext=1` end here: the live game has no `ext=1` block.
+//! (change-detection key for the flash) and `last_play.text`.
 //!
-//! ## The `ext=2` block
+//! ## The groups block
 //!
-//! A fixed 15-byte section (`<BBBBBBBBBBIB`) where the v2 strings end:
+//! A fixed 15-byte section (`<BBBBBBBBBBIB`) where those strings end:
 //!
 //! | off | type | field                                            |
 //! |-----|------|--------------------------------------------------|
@@ -66,8 +63,8 @@
 //! | +2  | i8   | y, feet from the backboard plane toward half court, −8..=47 |
 //!
 //! Then, **iff** bit2, the scorer's family name (NBA.md §3.6; empty when the
-//! scoring play named no one). The play id and text for the flash stay in the
-//! v2 fields (NBA.md §3.7).
+//! scoring play named no one). The play to flash is `last_play` above (NBA.md
+//! §3.7).
 //!
 //! # Pregame (state = 0)
 //!
@@ -87,9 +84,9 @@
 //! | 27  | u32  | home_colors.alternate                            |
 //!
 //! Strings from offset 31, in order: `game_id`, `away.abbreviation`,
-//! `home.abbreviation`, `venue`. Plain v2 ends here.
+//! `home.abbreviation`, `venue`.
 //!
-//! ## The team-lines block (`ext=1`)
+//! ## The team-lines block
 //!
 //! After `venue`: `u8 flags` (bit0 = away line present, bit1 = home line
 //! present; every other bit zero), then `away.line` **iff** bit0 and
@@ -97,9 +94,9 @@
 //! "+3.5  +140" (spread, then moneyline) — the slot football's pregame fills
 //! with the same text.
 //!
-//! ## The `ext=2` block
+//! ## The second info line
 //!
-//! After the `ext=1` block: one string, `info_secondary` — the info cycle's
+//! After the team lines: one string, `info_secondary` — the info cycle's
 //! second line (NBA.md §3.8: the scoreboard note, plus the series in the
 //! playoffs, "NBA FINALS - GAME 4 - NY LEADS SERIES 2-1"), empty when there is
 //! none.
@@ -107,10 +104,9 @@
 //! # Final (state = 2)
 //!
 //! The shared final layout (see [`crate::common`]) with per-quarter points in
-//! the line scores; overtime extends both past 4. Plain v2 and `ext=1` end
-//! with `home.abbreviation`: the final has no `ext=1` block.
+//! the line scores; overtime extends both past 4.
 //!
-//! ## The `ext=2` block
+//! ## The groups block
 //!
 //! A fixed 13-byte section (`<BBBBBHHHH`) after `home.abbreviation`:
 //!
@@ -132,12 +128,6 @@
 //!
 //! # Encoding
 //!
-//! [`encode_at`] writes a level: 0 is exactly the frozen v2 bytes, 1 adds the
-//! `ext=1` block, 2 adds the `ext=2` blocks, and a level above
-//! [`crate::EXT_LEVEL_MAX`] writes the highest this crate defines (the server
-//! serves what it knows, capped by the request). [`encode`] is level 0 by
-//! name, so every device that did not ask keeps decoding the frozen bytes.
-//!
 //! Encode never fails on a field's value, as everywhere in this format
 //! (strings truncate, scores saturate). [`Makes::new`] keeps the newest
 //! [`MAX_MAKES`]; a coordinate past the lines is pulled back to them; a run
@@ -146,17 +136,15 @@
 //!
 //! # Decoding
 //!
-//! [`decode`] accepts a payload that ends after any complete block; the groups
-//! a shorter payload does not carry are absent, the makes empty and
-//! `info_secondary` empty. Beyond the truncation, UTF-8 and trailing-byte
-//! checks every payload gets, it rejects, in a block that is present: a flags
-//! byte with a bit its layout leaves undefined, or the live block's bit3
+//! [`decode`] requires every block of its state's layout: a payload that ends
+//! before the last one is truncated, wherever it ends. Beyond the truncation,
+//! UTF-8 and trailing-byte checks every payload gets, it rejects: a flags byte
+//! in the blocks with a bit its layout leaves undefined, or the live block's bit3
 //! without bit2; a run or newest-score side outside 1–2 when its group is
 //! present; a run of fewer than [`RUN_SHOW`] points; a bonus byte with bits
 //! 2–7 set; a make record with bits 2–7 set; N > 128; a coordinate outside
 //! [`MAX_COORDINATE_X`] / [`MIN_COORDINATE_Y`]..=[`MAX_COORDINATE_Y`]; a
-//! leader-sides byte with a 0 or 3 code or bits 6–7 set; truncation inside a
-//! block. A group whose flag is unset is a placeholder: decode reports it
+//! leader-sides byte with a 0 or 3 code or bits 6–7 set. A group whose flag is unset is a placeholder: decode reports it
 //! absent without reading it, as football's situation and every module's
 //! record flags do, so only groups that are present are checked.
 
@@ -169,8 +157,7 @@ use crate::common::{
 };
 use crate::error::{BufferFull, DecodeError};
 use crate::{
-    EXT_LEVEL_MAX, FinalTeam, GameState, HEADER_LEN, LastPlay, LivePhase, Record, Side, TeamColors,
-    TeamState,
+    FinalTeam, GameState, HEADER_LEN, LastPlay, LivePhase, Record, Side, TeamColors, TeamState,
 };
 
 /// The makes a live payload carries: the newest 128 (NBA.md §3.4) — the
@@ -191,16 +178,10 @@ pub const MIN_COORDINATE_Y: i8 = -8;
 /// …to the half-court line, 47 ft out: a made heave from farther sits on it.
 pub const MAX_COORDINATE_Y: i8 = 47;
 
-/// The level that adds the pregame team lines, and the one that adds the
-/// `ext=2` blocks: the crate's maximum, pinned so the two cannot drift.
-const LEVEL_LINES: u8 = 1;
-const LEVEL_BLOCKS: u8 = 2;
-const _: () = assert!(LEVEL_BLOCKS == EXT_LEVEL_MAX);
-
 const LIVE_LEN: usize = 23;
 const PRE_LEN: usize = 29;
-const LIVE_EXT_LEN: usize = 15;
-const FINAL_EXT_LEN: usize = 13;
+const LIVE_GROUPS_LEN: usize = 15;
+const FINAL_GROUPS_LEN: usize = 13;
 const MAKE_LEN: usize = 3;
 
 const FLAG_LAST_PLAY: u8 = 0x01;
@@ -208,18 +189,20 @@ const FLAG_LAST_PLAY: u8 = 0x01;
 const PRE_FLAG_AWAY_RECORD: u8 = 0x01;
 const PRE_FLAG_HOME_RECORD: u8 = 0x02;
 
-/// The `ext=1` pregame block's flags.
+/// The pregame team-lines block's flags.
 const LINES_FLAG_AWAY: u8 = 0x01;
 const LINES_FLAG_HOME: u8 = 0x02;
 const LINES_FLAGS: u8 = LINES_FLAG_AWAY | LINES_FLAG_HOME;
 
-/// The `ext=2` live block's flags.
-const LIVE_EXT_FLAG_LEDGER: u8 = 0x01;
-const LIVE_EXT_FLAG_RUN: u8 = 0x02;
-const LIVE_EXT_FLAG_NEWEST_SCORE: u8 = 0x04;
-const LIVE_EXT_FLAG_MARKED: u8 = 0x08;
-const LIVE_EXT_FLAGS: u8 =
-    LIVE_EXT_FLAG_LEDGER | LIVE_EXT_FLAG_RUN | LIVE_EXT_FLAG_NEWEST_SCORE | LIVE_EXT_FLAG_MARKED;
+/// The live groups block's flags.
+const LIVE_GROUPS_FLAG_LEDGER: u8 = 0x01;
+const LIVE_GROUPS_FLAG_RUN: u8 = 0x02;
+const LIVE_GROUPS_FLAG_NEWEST_SCORE: u8 = 0x04;
+const LIVE_GROUPS_FLAG_MARKED: u8 = 0x08;
+const LIVE_GROUPS_FLAGS: u8 = LIVE_GROUPS_FLAG_LEDGER
+    | LIVE_GROUPS_FLAG_RUN
+    | LIVE_GROUPS_FLAG_NEWEST_SCORE
+    | LIVE_GROUPS_FLAG_MARKED;
 
 /// The ledger's bonus byte: one bit per side.
 const BONUS_AWAY: u8 = 0x01;
@@ -231,11 +214,12 @@ const MAKE_HOME: u8 = 0x01;
 const MAKE_THREE: u8 = 0x02;
 const MAKE_BITS: u8 = MAKE_HOME | MAKE_THREE;
 
-/// The `ext=2` final block's flags.
-const FINAL_EXT_FLAG_LEADERS: u8 = 0x01;
-const FINAL_EXT_FLAG_SERIES: u8 = 0x02;
-const FINAL_EXT_FLAG_RECORDS: u8 = 0x04;
-const FINAL_EXT_FLAGS: u8 = FINAL_EXT_FLAG_LEADERS | FINAL_EXT_FLAG_SERIES | FINAL_EXT_FLAG_RECORDS;
+/// The final groups block's flags.
+const FINAL_GROUPS_FLAG_LEADERS: u8 = 0x01;
+const FINAL_GROUPS_FLAG_SERIES: u8 = 0x02;
+const FINAL_GROUPS_FLAG_RECORDS: u8 = 0x04;
+const FINAL_GROUPS_FLAGS: u8 =
+    FINAL_GROUPS_FLAG_LEADERS | FINAL_GROUPS_FLAG_SERIES | FINAL_GROUPS_FLAG_RECORDS;
 
 /// Two bits per leader, three leaders; bits 6–7 must stay clear.
 const LEADER_SIDE_BITS: u32 = 2;
@@ -270,17 +254,16 @@ pub struct Live<'a> {
     pub home: TeamState<'a>,
     /// Absent before the opening tip.
     pub last_play: Option<LastPlay<'a>>,
-    /// Team fouls, bonus and timeouts (NBA.md §3.3). `ext=2` only: absent on a
-    /// shorter payload, when the summary lacked a field on either side, and on
-    /// the glitch body the model holds the previous ledger through.
+    /// Team fouls, bonus and timeouts (NBA.md §3.3). Absent without a summary,
+    /// when the summary lacked a field on either side, and on the glitch body
+    /// the model holds the previous ledger through.
     pub ledger: Option<Ledger>,
     /// The current run of unanswered points, from [`RUN_SHOW`] (NBA.md §3.5).
-    /// `ext=2` only.
     pub run: Option<Run>,
-    /// The newest scoring play (NBA.md §3.6). `ext=2` only.
+    /// The newest scoring play (NBA.md §3.6).
     pub newest_score: Option<NewestScore<'a>>,
     /// Every made field goal with a mark, oldest first — the newest
-    /// [`MAX_MAKES`] of them (NBA.md §3.4). Empty below `ext=2`.
+    /// [`MAX_MAKES`] of them (NBA.md §3.4). Empty without a summary.
     pub makes: Makes<'a>,
 }
 
@@ -471,8 +454,7 @@ pub struct Pregame<'a> {
     pub venue: &'a str,
     /// The info cycle's second line: the scoreboard note, plus the series in
     /// the playoffs ("NBA FINALS - GAME 4 - NY LEADS SERIES 2-1"); empty when
-    /// there is none (NBA.md §3.8). Carried only by `ext=2`: a shorter payload
-    /// decodes it as empty.
+    /// there is none (NBA.md §3.8).
     pub info_secondary: &'a str,
     pub away: PregameTeam<'a>,
     pub home: PregameTeam<'a>,
@@ -483,8 +465,7 @@ pub struct PregameTeam<'a> {
     pub abbreviation: &'a str,
     pub colors: TeamColors,
     pub record: Option<Record>,
-    /// The betting line, "+3.5  +140". Carried only by the `ext=1` block:
-    /// [`encode`] drops it, and a plain v2 payload decodes it as `None`.
+    /// The betting line, "+3.5  +140", or a college team's rank line.
     pub line: Option<&'a str>,
 }
 
@@ -495,13 +476,12 @@ pub struct Final<'a> {
     pub periods_played: u8,
     pub away: FinalTeam<'a>,
     pub home: FinalTeam<'a>,
-    /// The game's leaders (NBA.md §3.9). `ext=2` only; absent on the handful
-    /// of final bodies ESPN posts without them, when the line-score rows stand
-    /// in.
+    /// The game's leaders (NBA.md §3.9). Absent on the handful of final
+    /// bodies ESPN posts without them, when the line-score rows stand in.
     pub leaders: Option<Leaders<'a>>,
-    /// e.g. "NY leads series 2-1"; playoffs only. `ext=2` only.
+    /// e.g. "NY leads series 2-1"; playoffs only.
     pub series: Option<&'a str>,
-    /// Both sides' season records, together or not at all. `ext=2` only.
+    /// Both sides' season records, together or not at all.
     pub records: Option<Records>,
 }
 
@@ -537,37 +517,17 @@ impl Records {
     };
 }
 
-/// Level 0: exactly the frozen v2 bytes, what every device that did not ask
-/// for extensions decodes.
 pub fn encode<S: Sink + ?Sized>(game: &Game<'_>, out: &mut S) -> Result<(), BufferFull> {
-    encode_at(game, 0, out)
-}
-
-/// `game` at an extension level (crate docs): 0 is the frozen v2 bytes, 1
-/// adds the `ext=1` block, 2 adds the `ext=2` blocks. A level above
-/// [`crate::EXT_LEVEL_MAX`] writes `EXT_LEVEL_MAX`: the server serves the
-/// highest level it knows, capped by the request.
-pub fn encode_at<S: Sink + ?Sized>(
-    game: &Game<'_>,
-    level: u8,
-    out: &mut S,
-) -> Result<(), BufferFull> {
     write_header(out, game.state())?;
     match game {
         Game::Pregame(pregame) => {
             write_pregame(out, pregame)?;
-            if level >= LEVEL_LINES {
-                write_pregame_lines(out, pregame)?;
-            }
-            if level >= LEVEL_BLOCKS {
-                out.string(pregame.info_secondary)?;
-            }
+            write_pregame_lines(out, pregame)?;
+            out.string(pregame.info_secondary)
         }
         Game::Live(live) => {
             write_live(out, live)?;
-            if level >= LEVEL_BLOCKS {
-                write_live_ext(out, live)?;
-            }
+            write_live_groups(out, live)
         }
         Game::Final(game) => {
             write_final(
@@ -577,12 +537,9 @@ pub fn encode_at<S: Sink + ?Sized>(
                 &game.away,
                 &game.home,
             )?;
-            if level >= LEVEL_BLOCKS {
-                write_final_ext(out, game)?;
-            }
+            write_final_groups(out, game)
         }
     }
-    Ok(())
 }
 
 pub fn decode(buf: &[u8]) -> Result<Game<'_>, DecodeError> {
@@ -616,22 +573,22 @@ fn write_live<S: Sink + ?Sized>(out: &mut S, game: &Live<'_>) -> Result<(), Buff
     Ok(())
 }
 
-fn write_live_ext<S: Sink + ?Sized>(out: &mut S, game: &Live<'_>) -> Result<(), BufferFull> {
+fn write_live_groups<S: Sink + ?Sized>(out: &mut S, game: &Live<'_>) -> Result<(), BufferFull> {
     // A run under RUN_SHOW is not a run (NBA.md §3.5): its flag stays clear
     // and its bytes are the placeholder's, so the payload decodes.
     let run = game.run.filter(|run| run.points >= RUN_SHOW);
     let score = game.newest_score;
     let mut flags = 0u8;
     if game.ledger.is_some() {
-        flags |= LIVE_EXT_FLAG_LEDGER;
+        flags |= LIVE_GROUPS_FLAG_LEDGER;
     }
     if run.is_some() {
-        flags |= LIVE_EXT_FLAG_RUN;
+        flags |= LIVE_GROUPS_FLAG_RUN;
     }
     if let Some(score) = score {
-        flags |= LIVE_EXT_FLAG_NEWEST_SCORE;
+        flags |= LIVE_GROUPS_FLAG_NEWEST_SCORE;
         if score.marked {
-            flags |= LIVE_EXT_FLAG_MARKED;
+            flags |= LIVE_GROUPS_FLAG_MARKED;
         }
     }
     let ledger = game.ledger.unwrap_or(Ledger::NONE);
@@ -685,11 +642,7 @@ fn read_live(buf: &[u8]) -> Result<Live<'_>, DecodeError> {
     } else {
         None
     };
-    let ext = if reader.remaining() > 0 {
-        read_live_ext(&mut reader)?
-    } else {
-        LiveExt::NONE
-    };
+    let groups = read_live_groups(&mut reader)?;
     reader.finish()?;
 
     Ok(Live {
@@ -708,39 +661,30 @@ fn read_live(buf: &[u8]) -> Result<Live<'_>, DecodeError> {
             colors: home_colors,
         },
         last_play,
-        ledger: ext.ledger,
-        run: ext.run,
-        newest_score: ext.newest_score,
-        makes: ext.makes,
+        ledger: groups.ledger,
+        run: groups.run,
+        newest_score: groups.newest_score,
+        makes: groups.makes,
     })
 }
 
-/// What the `ext=2` live block decodes to; all absent on a shorter payload.
-struct LiveExt<'a> {
+/// What the live groups block decodes to.
+struct LiveGroups<'a> {
     ledger: Option<Ledger>,
     run: Option<Run>,
     newest_score: Option<NewestScore<'a>>,
     makes: Makes<'a>,
 }
 
-impl LiveExt<'_> {
-    const NONE: Self = Self {
-        ledger: None,
-        run: None,
-        newest_score: None,
-        makes: Makes(MakeRun::Values(&[])),
-    };
-}
-
-fn read_live_ext<'a>(reader: &mut Reader<'a>) -> Result<LiveExt<'a>, DecodeError> {
+fn read_live_groups<'a>(reader: &mut Reader<'a>) -> Result<LiveGroups<'a>, DecodeError> {
     let at = reader.offset();
-    let fixed = reader.fixed::<LIVE_EXT_LEN>()?;
-    let flags = check_flags(at, fixed[0], LIVE_EXT_FLAGS, "live extension flags")?;
+    let fixed = reader.fixed::<LIVE_GROUPS_LEN>()?;
+    let flags = check_flags(at, fixed[0], LIVE_GROUPS_FLAGS, "live group flags")?;
     // The mark belongs to the newest score; no encoder sets it alone.
-    if flags & LIVE_EXT_FLAG_MARKED != 0 && flags & LIVE_EXT_FLAG_NEWEST_SCORE == 0 {
-        return Err(invalid_code(at, "live extension flags", flags));
+    if flags & LIVE_GROUPS_FLAG_MARKED != 0 && flags & LIVE_GROUPS_FLAG_NEWEST_SCORE == 0 {
+        return Err(invalid_code(at, "live group flags", flags));
     }
-    let ledger = if flags & LIVE_EXT_FLAG_LEDGER != 0 {
+    let ledger = if flags & LIVE_GROUPS_FLAG_LEDGER != 0 {
         let bonus = fixed[3];
         if bonus & !BONUS_BITS != 0 {
             return Err(invalid_code(at + 3, "bonus", bonus));
@@ -760,7 +704,7 @@ fn read_live_ext<'a>(reader: &mut Reader<'a>) -> Result<LiveExt<'a>, DecodeError
     } else {
         None
     };
-    let run = if flags & LIVE_EXT_FLAG_RUN != 0 {
+    let run = if flags & LIVE_GROUPS_FLAG_RUN != 0 {
         let side = present_side(fixed[6], at + 6, "run side")?;
         let points = fixed[7];
         if points < RUN_SHOW {
@@ -770,7 +714,7 @@ fn read_live_ext<'a>(reader: &mut Reader<'a>) -> Result<LiveExt<'a>, DecodeError
     } else {
         None
     };
-    let newest_side = if flags & LIVE_EXT_FLAG_NEWEST_SCORE != 0 {
+    let newest_side = if flags & LIVE_GROUPS_FLAG_NEWEST_SCORE != 0 {
         Some(present_side(fixed[8], at + 8, "newest score side")?)
     } else {
         None
@@ -790,13 +734,13 @@ fn read_live_ext<'a>(reader: &mut Reader<'a>) -> Result<LiveExt<'a>, DecodeError
             side,
             scorer_points: fixed[9],
             seq: le_u32(fixed, 10),
-            marked: flags & LIVE_EXT_FLAG_MARKED != 0,
+            marked: flags & LIVE_GROUPS_FLAG_MARKED != 0,
             scorer: reader.string("scorer")?,
         }),
         None => None,
     };
 
-    Ok(LiveExt {
+    Ok(LiveGroups {
         ledger,
         run,
         newest_score,
@@ -884,29 +828,24 @@ fn read_pregame(buf: &[u8]) -> Result<Pregame<'_>, DecodeError> {
     let away_abbreviation = reader.string("away abbreviation")?;
     let home_abbreviation = reader.string("home abbreviation")?;
     let venue = reader.string("venue")?;
-    // The `ext=1` team lines, when the server appended them…
-    let (mut away_line, mut home_line) = (None, None);
-    if reader.remaining() > 0 {
-        let at = reader.offset();
-        let lines = check_flags(
-            at,
-            reader.u8("team lines flags")?,
-            LINES_FLAGS,
-            "team lines flags",
-        )?;
-        if lines & LINES_FLAG_AWAY != 0 {
-            away_line = Some(reader.string("away line")?);
-        }
-        if lines & LINES_FLAG_HOME != 0 {
-            home_line = Some(reader.string("home line")?);
-        }
-    }
-    // …and the `ext=2` second info line after them.
-    let info_secondary = if reader.remaining() > 0 {
-        reader.string("info secondary")?
+    let at = reader.offset();
+    let lines = check_flags(
+        at,
+        reader.u8("team lines flags")?,
+        LINES_FLAGS,
+        "team lines flags",
+    )?;
+    let away_line = if lines & LINES_FLAG_AWAY != 0 {
+        Some(reader.string("away line")?)
     } else {
-        ""
+        None
     };
+    let home_line = if lines & LINES_FLAG_HOME != 0 {
+        Some(reader.string("home line")?)
+    } else {
+        None
+    };
+    let info_secondary = reader.string("info secondary")?;
     reader.finish()?;
 
     Ok(Pregame {
@@ -935,16 +874,16 @@ fn read_pregame(buf: &[u8]) -> Result<Pregame<'_>, DecodeError> {
     })
 }
 
-fn write_final_ext<S: Sink + ?Sized>(out: &mut S, game: &Final<'_>) -> Result<(), BufferFull> {
+fn write_final_groups<S: Sink + ?Sized>(out: &mut S, game: &Final<'_>) -> Result<(), BufferFull> {
     let mut flags = 0u8;
     if game.leaders.is_some() {
-        flags |= FINAL_EXT_FLAG_LEADERS;
+        flags |= FINAL_GROUPS_FLAG_LEADERS;
     }
     if game.series.is_some() {
-        flags |= FINAL_EXT_FLAG_SERIES;
+        flags |= FINAL_GROUPS_FLAG_SERIES;
     }
     if game.records.is_some() {
-        flags |= FINAL_EXT_FLAG_RECORDS;
+        flags |= FINAL_GROUPS_FLAG_RECORDS;
     }
     let sides = game.leaders.map_or(0, |leaders| {
         [leaders.points, leaders.rebounds, leaders.assists]
@@ -989,11 +928,7 @@ fn read_final(buf: &[u8]) -> Result<Final<'_>, DecodeError> {
         away,
         home,
     } = read_final_parts(&mut reader)?;
-    let ext = if reader.remaining() > 0 {
-        read_final_ext(&mut reader)?
-    } else {
-        FinalExt::NONE
-    };
+    let groups = read_final_groups(&mut reader)?;
     reader.finish()?;
 
     Ok(Final {
@@ -1001,32 +936,24 @@ fn read_final(buf: &[u8]) -> Result<Final<'_>, DecodeError> {
         periods_played: periods,
         away,
         home,
-        leaders: ext.leaders,
-        series: ext.series,
-        records: ext.records,
+        leaders: groups.leaders,
+        series: groups.series,
+        records: groups.records,
     })
 }
 
-/// What the `ext=2` final block decodes to; all absent on a shorter payload.
-struct FinalExt<'a> {
+/// What the final groups block decodes to.
+struct FinalGroups<'a> {
     leaders: Option<Leaders<'a>>,
     series: Option<&'a str>,
     records: Option<Records>,
 }
 
-impl FinalExt<'_> {
-    const NONE: Self = Self {
-        leaders: None,
-        series: None,
-        records: None,
-    };
-}
-
-fn read_final_ext<'a>(reader: &mut Reader<'a>) -> Result<FinalExt<'a>, DecodeError> {
+fn read_final_groups<'a>(reader: &mut Reader<'a>) -> Result<FinalGroups<'a>, DecodeError> {
     let at = reader.offset();
-    let fixed = reader.fixed::<FINAL_EXT_LEN>()?;
-    let flags = check_flags(at, fixed[0], FINAL_EXT_FLAGS, "final extension flags")?;
-    let sides = if flags & FINAL_EXT_FLAG_LEADERS != 0 {
+    let fixed = reader.fixed::<FINAL_GROUPS_LEN>()?;
+    let flags = check_flags(at, fixed[0], FINAL_GROUPS_FLAGS, "final group flags")?;
+    let sides = if flags & FINAL_GROUPS_FLAG_LEADERS != 0 {
         Some(leader_sides(fixed[1]).ok_or_else(|| invalid_code(at + 1, "leader sides", fixed[1]))?)
     } else {
         None
@@ -1051,12 +978,12 @@ fn read_final_ext<'a>(reader: &mut Reader<'a>) -> Result<FinalExt<'a>, DecodeErr
         }),
         None => None,
     };
-    let series = if flags & FINAL_EXT_FLAG_SERIES != 0 {
+    let series = if flags & FINAL_GROUPS_FLAG_SERIES != 0 {
         Some(reader.string("series")?)
     } else {
         None
     };
-    let records = (flags & FINAL_EXT_FLAG_RECORDS != 0).then(|| Records {
+    let records = (flags & FINAL_GROUPS_FLAG_RECORDS != 0).then(|| Records {
         away: Record {
             wins: le_u16(fixed, 5),
             losses: le_u16(fixed, 7),
@@ -1067,7 +994,7 @@ fn read_final_ext<'a>(reader: &mut Reader<'a>) -> Result<FinalExt<'a>, DecodeErr
         },
     });
 
-    Ok(FinalExt {
+    Ok(FinalGroups {
         leaders,
         series,
         records,

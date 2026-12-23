@@ -33,7 +33,7 @@ pub struct BasketballPregameGame {
     /// The info cycle's second line (NBA.md §3.8): the scoreboard note
     /// upper-cased ("NBA CUP - GROUP PLAY"), plus " - " and the series in the
     /// playoffs ("NBA FINALS - GAME 4 - NY LEADS SERIES 3-1"); empty when
-    /// there is none. In the binary format it rides `ext=2` only.
+    /// there is none.
     pub info_secondary: String,
     pub home: BasketballPregameTeam,
     pub away: BasketballPregameTeam,
@@ -49,8 +49,7 @@ pub struct BasketballPregameTeam {
     /// Overall season record; absent when ESPN omits or malforms it.
     pub record: Option<Record>,
     /// Display-shaped betting line, spread then moneyline ("+3.5  +140"),
-    /// from ESPN's first sportsbook. Both teams or neither. In the binary
-    /// format it rides the `ext=1` extension only.
+    /// from ESPN's first sportsbook. Both teams or neither.
     pub line: Option<String>,
 }
 

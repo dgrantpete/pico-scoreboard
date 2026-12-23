@@ -7,8 +7,8 @@
 //! scoreboard bodies, each live or final one paired with the raw summary
 //! body of the same moment. The expected values are PROVENANCE's moments
 //! plus an independent reference walk of §3 over the pairs, which agreed
-//! with the lane on every live pair; every view is encoded at every
-//! extension level and decoded back through `scoreboard_wire::basketball`.
+//! with the lane on every live pair; every view is encoded
+//! and decoded back through `scoreboard_wire::basketball`.
 
 use std::fs;
 use std::path::PathBuf;
@@ -20,7 +20,7 @@ use scoreboard_espn::basketball::{
 use scoreboard_espn::common::{Quirk, Quirks};
 use scoreboard_espn::StreamMatcher;
 use scoreboard_wire::basketball::{self as wire, Game, Make, Run};
-use scoreboard_wire::{GameState, LivePhase, Record, Side, SliceSink, EXT_LEVEL_MAX};
+use scoreboard_wire::{GameState, LivePhase, Record, Side, SliceSink};
 
 /// Every committed fixture, in `PROVENANCE.md` order.
 const FIXTURES: &[&str] = &[
@@ -165,24 +165,18 @@ fn pair(name: &str) -> (Extract, Option<Summary>) {
     (extract, summary)
 }
 
-fn encode_at(game: &Game<'_>, level: u8) -> Vec<u8> {
+fn encode(game: &Game<'_>) -> Vec<u8> {
     let mut buf = [0u8; 4096];
     let mut sink = SliceSink::new(&mut buf);
-    wire::encode_at(game, level, &mut sink).expect("encode fits");
+    wire::encode(game, &mut sink).expect("encode fits");
     sink.written().to_vec()
 }
 
-/// Every level decodes and re-encodes to its own bytes, and the top level
-/// decodes to the view itself.
+/// The bytes decode to the view itself.
 fn round_trip(name: &str, game: &Game<'_>) {
-    for level in 0..=EXT_LEVEL_MAX {
-        let bytes = encode_at(game, level);
-        let decoded = wire::decode(&bytes).unwrap_or_else(|e| panic!("{name}@{level}: {e}"));
-        assert_eq!(encode_at(&decoded, level), bytes, "{name}@{level}");
-        if level == EXT_LEVEL_MAX {
-            assert_eq!(&decoded, game, "{name}: the view survives the wire");
-        }
-    }
+    let bytes = encode(game);
+    let decoded = wire::decode(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
+    assert_eq!(&decoded, game, "{name}: the view survives the wire");
 }
 
 fn live<'a>(game: &'a Game<'a>) -> &'a wire::Live<'a> {
@@ -754,8 +748,7 @@ fn a_college_overtime_final_is_period_three_with_no_quirk() {
 }
 
 /// §3.8: the ranked side reads "#5 ARIZONA" and the unranked side is named,
-/// even with betting lines on the board (ranks or lines, never one of each),
-/// at `ext=1` like any team line. Without the rank line the same game gets
+/// even with betting lines on the board (ranks or lines, never one of each). Without the rank line the same game gets
 /// its betting lines.
 #[test]
 fn a_ranked_pregame_names_the_unranked_side() {
@@ -770,7 +763,7 @@ fn a_ranked_pregame_names_the_unranked_side() {
     };
     let ranked = (Some("CAL POLY".to_string()), Some("#5 ARIZONA".to_string()));
     assert_eq!(lines(&game), ranked);
-    assert_eq!(lines(&wire::decode(&encode_at(&game, 1)).unwrap()), ranked);
+    assert_eq!(lines(&wire::decode(&encode(&game)).unwrap()), ranked);
     assert_eq!(
         (pregame(&game).away.record, pregame(&game).home.record),
         (Some(record(1, 0)), Some(record(0, 1)))

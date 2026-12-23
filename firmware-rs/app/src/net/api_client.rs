@@ -64,7 +64,7 @@ use reqwless::client::HttpClient;
 use reqwless::request::{Method, RequestBuilder as _};
 use scoreboard_hardware::gate;
 use scoreboard_model::poll::{self, LinkClock, MAX_HEADER_BLOCK, PollError, Transport};
-use scoreboard_wire::{STRUCT_CONTENT_TYPE, STRUCT_CONTENT_TYPE_EXT};
+use scoreboard_wire::STRUCT_CONTENT_TYPE;
 use static_cell::ConstStaticCell;
 
 /// The crest format the panel blits directly (`display.py`'s `LogoPool`).
@@ -227,13 +227,8 @@ impl ApiClient {
         url: &str,
         buf: &'buf mut [u8],
     ) -> Result<Option<&'buf [u8]>, PollError> {
-        // The extension levels this firmware decodes (`ext=2`): the NBA
-        // pregame's betting lines at 1, and at 2 the court screens' ledger,
-        // run, newest score and makes, the pregame's second info line and the
-        // final's leaders (NBA.md §4). A backend that predates a level serves
-        // the highest it knows, which decodes with those groups absent.
         let fetched = self
-            .get(url, &[("Accept", STRUCT_CONTENT_TYPE_EXT)], buf)
+            .get(url, &[("Accept", STRUCT_CONTENT_TYPE)], buf)
             .await?;
         if fetched.status == 404 {
             return Ok(None);

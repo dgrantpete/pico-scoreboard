@@ -160,7 +160,7 @@ pub(crate) fn basketball_games() -> Vec<(String, BasketballGame)> {
 /// Every live basketball fixture from the scoreboard alone, under
 /// [`NO_SUMMARY_SUFFIX`] — what the handler sends when the summary fetch or
 /// parse failed. Every live fixture rather than one: the degrade empties the
-/// `ext=2` groups and takes the flash's second source away (NBA.md §3.7), so
+/// summary's groups and takes the flash's second source away (NBA.md §3.7), so
 /// each fixture's degraded form is a payload of its own.
 pub(crate) fn basketball_games_without_summary() -> Vec<(String, BasketballGame)> {
     fixture_names("basketball")
@@ -211,7 +211,10 @@ pub(crate) fn soccer_games() -> Vec<(String, SoccerGame)> {
                 "test://corpus/soccer",
             )
             .unwrap_or_else(|e| panic!("soccer/{name}: {e:?}"));
-            (name, crate::soccer::adapter::game_from_extract(&extract, None))
+            (
+                name,
+                crate::soccer::adapter::game_from_extract(&extract, None),
+            )
         })
         .collect()
 }
@@ -268,24 +271,7 @@ pub(crate) fn hockey_games() -> Vec<(String, HockeyGame)> {
     games
 }
 
-/// Golden-name suffixes for a payload encoded at extension level 1 and 2
-/// (crate docs); a bare name is level 0, the frozen v2 bytes.
-const EXT1_SUFFIX: &str = ".ext1";
-const EXT2_SUFFIX: &str = ".ext2";
-
-/// The level a basketball golden's name says it was encoded at.
-fn basketball_level(name: &str) -> u8 {
-    if name.ends_with(EXT2_SUFFIX) {
-        2
-    } else if name.ends_with(EXT1_SUFFIX) {
-        1
-    } else {
-        0
-    }
-}
-
 /// Every corpus fixture, encoded, keyed by `{sport}/{fixture}` (plus
-/// `{fixture}.ext1` / `.ext2` where the sport defines extension levels, and
 /// `.no_summary` where a pair's summary half is degraded away).
 pub(crate) fn encoded_corpus() -> Vec<Encoded> {
     let mut out = Vec::new();
@@ -298,35 +284,14 @@ pub(crate) fn encoded_corpus() -> Vec<Encoded> {
     for (name, game) in mlb_games() {
         push("mlb", name, crate::mlb::wire::encode_game(&game));
     }
-    // Basketball defines the extension levels: every fixture of every league
-    // pins the v2 bytes (frozen for the NBA's gift fleet) and its `ext=2`
-    // form, a pregame its `ext=1` form too (the only state with an `ext=1`
-    // block), and a live fixture the `ext=2` form the handler degrades to
-    // without its summary.
-    for (name, game) in basketball_games() {
-        if matches!(game, BasketballGame::Pregame(_)) {
-            push(
-                "basketball",
-                format!("{name}{EXT1_SUFFIX}"),
-                crate::basketball::wire::encode_game(&game, 1),
-            );
-        }
-        push(
-            "basketball",
-            format!("{name}{EXT2_SUFFIX}"),
-            crate::basketball::wire::encode_game(&game, 2),
-        );
+    for (name, game) in basketball_games()
+        .into_iter()
+        .chain(basketball_games_without_summary())
+    {
         push(
             "basketball",
             name,
-            crate::basketball::wire::encode_game(&game, 0),
-        );
-    }
-    for (name, game) in basketball_games_without_summary() {
-        push(
-            "basketball",
-            format!("{name}{EXT2_SUFFIX}"),
-            crate::basketball::wire::encode_game(&game, 2),
+            crate::basketball::wire::encode_game(&game),
         );
     }
     for (name, game) in football_games() {
@@ -408,8 +373,7 @@ fn corpus_string_maxima() -> Vec<(&'static str, usize)> {
     }
 
     for (name, game) in basketball_games() {
-        // The highest level: it carries every string the lower ones do.
-        let bytes = crate::basketball::wire::encode_game(&game, wire::EXT_LEVEL_MAX);
+        let bytes = crate::basketball::wire::encode_game(&game);
         match wire::basketball::decode(&bytes).unwrap_or_else(|e| panic!("basketball/{name}: {e}"))
         {
             wire::basketball::Game::Live(live) => {
@@ -631,9 +595,9 @@ mod tests {
             let sport = entry.name.split('/').next().expect("sport-prefixed name");
             let decoded = match sport {
                 "mlb" => wire::mlb::decode(bytes).map(|g| wire::mlb::encode(&g, &mut out)),
-                "basketball" => wire::basketball::decode(bytes).map(|g| {
-                    wire::basketball::encode_at(&g, basketball_level(&entry.name), &mut out)
-                }),
+                "basketball" => {
+                    wire::basketball::decode(bytes).map(|g| wire::basketball::encode(&g, &mut out))
+                }
                 "football" => {
                     wire::football::decode(bytes).map(|g| wire::football::encode(&g, &mut out))
                 }
@@ -655,7 +619,7 @@ mod tests {
 
     /// Basketball's DTO is copied from the extractor's combined view, and
     /// `basketball/wire.rs` turns it back into one. The two must compose to the
-    /// identity at every extension level, or the JSON and the struct
+    /// identity, or the JSON and the struct
     /// representation of one game could disagree: every basketball fixture,
     /// with and without its summary, encodes the same through the DTO as
     /// straight from the crate's view.
@@ -669,16 +633,13 @@ mod tests {
                 let view = extract.as_game(summary.as_ref());
                 let game =
                     crate::basketball::adapter::game_from_extract(&extract, summary.as_ref());
-                for level in 0..=wire::EXT_LEVEL_MAX {
-                    let direct = crate::shared::wire::encoded(512, |out| {
-                        wire::basketball::encode_at(&view, level, out)
-                    });
-                    assert_eq!(
-                        hex::encode(crate::basketball::wire::encode_game(&game, level)),
-                        hex::encode(direct),
-                        "basketball/{name} (summary: {with_summary}) changes through the DTO at level {level}"
-                    );
-                }
+                let direct =
+                    crate::shared::wire::encoded(512, |out| wire::basketball::encode(&view, out));
+                assert_eq!(
+                    hex::encode(crate::basketball::wire::encode_game(&game)),
+                    hex::encode(direct),
+                    "basketball/{name} (summary: {with_summary}) changes through the DTO"
+                );
             }
         }
     }
