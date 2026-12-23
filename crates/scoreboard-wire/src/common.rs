@@ -129,17 +129,22 @@ pub(crate) fn write_header<S: Sink + ?Sized>(
     out.u8(state.code())
 }
 
-/// Fail loud on anything that isn't this wire version — a stray JSON body
+/// Fail loud on anything that isn't the expected version — a stray JSON body
 /// (`{` / `[` at offset 0) trips this immediately.
-pub(crate) fn read_header_version(buf: &[u8]) -> Result<(), DecodeError> {
+pub(crate) fn read_version(buf: &[u8], expected: u8) -> Result<(), DecodeError> {
     match buf.first() {
         None => Err(DecodeError::at(0, DecodeErrorKind::Empty)),
-        Some(&version) if version != WIRE_VERSION => Err(DecodeError::at(
+        Some(&found) if found != expected => Err(DecodeError::at(
             0,
-            DecodeErrorKind::UnsupportedVersion(version),
+            DecodeErrorKind::UnsupportedVersion { found, expected },
         )),
         Some(_) => Ok(()),
     }
+}
+
+/// [`read_version`] for everything at [`WIRE_VERSION`].
+pub(crate) fn read_header_version(buf: &[u8]) -> Result<(), DecodeError> {
+    read_version(buf, WIRE_VERSION)
 }
 
 /// Validate the 2-byte header and return the state the payload claims.

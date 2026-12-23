@@ -12,7 +12,7 @@ use std::{format, vec, vec::Vec};
 use crate::error::{DecodeError, DecodeErrorKind};
 use crate::{
     BufferFull, EXT_LEVEL_MAX, FinalTeam, GameState, LastPlay, LivePhase, Record, Side, SliceSink,
-    TeamColors, TeamState, basketball, clamp_temperature, football, hockey, list, mlb,
+    TeamColors, TeamState, basketball, clamp_temperature, football, games, hockey, list, mlb,
     saturate_score, soccer,
 };
 
@@ -230,6 +230,377 @@ fn empty_game_list_round_trips() {
     assert_eq!(encoded_empty, "0200");
     let bytes = unhex(&encoded_empty);
     assert_eq!(list::decode(&bytes).unwrap().count(), 0);
+}
+
+// --- Games list, version 3 ---
+//
+// The golden was packed by a separate script from the layout tables in
+// `games.rs`, before this encoder ran.
+
+/// One line per piece: the header, a pregame, a live game in the top of the
+/// seventh, a final with an unknown start, and a called-off game without a row.
+const GOLDEN_GAMES: &str = concat!(
+    "0304",
+    "00020934303135373037323900000000704d506a562c0c005c5c00003930bd0040230c000353454103424f5300",
+    "01060934303135373030303103002c01c02f506a562c0c005c5c00003930bd0040230c00025346024b430137",
+    "0202093430313537303030320400050000000000562c0c005c5c00003930bd0040230c000353454103424f5305462f324f54",
+    "001009343031353730303033",
+);
+
+fn list_row<'a>(
+    away: (&'a str, u16),
+    home: (&'a str, u16),
+    start: u32,
+    status: &'a str,
+) -> games::Row<'a> {
+    games::Row {
+        away: team(away.0, away.1, 0x0C2C56, 0x005C5C),
+        home: team(home.0, home.1, 0xBD3039, 0x0C2340),
+        start,
+        status,
+    }
+}
+
+fn list_game<'a>(state: GameState, id: &'a str, row: Option<games::Row<'a>>) -> games::Game<'a> {
+    games::Game {
+        state,
+        id,
+        stopped: false,
+        arrow: None,
+        called_off: false,
+        row,
+    }
+}
+
+fn list_games() -> [games::Game<'static>; 4] {
+    [
+        list_game(
+            GameState::Pregame,
+            "401570729",
+            Some(list_row(("SEA", 0), ("BOS", 0), 1_783_647_600, "")),
+        ),
+        games::Game {
+            arrow: Some(games::InningArrow::Up),
+            ..list_game(
+                GameState::Live,
+                "401570001",
+                Some(list_row(("SF", 3), ("KC", 300), 1_783_640_000, "7")),
+            )
+        },
+        list_game(
+            GameState::Final,
+            "401570002",
+            Some(list_row(("SEA", 4), ("BOS", 5), 0, "F/2OT")),
+        ),
+        games::Game {
+            called_off: true,
+            ..list_game(GameState::Pregame, "401570003", None)
+        },
+    ]
+}
+
+fn decode_games(bytes: &[u8]) -> Result<Vec<games::Game<'_>>, DecodeError> {
+    games::decode(bytes)?.collect()
+}
+
+fn games_err(bytes: &[u8]) -> DecodeError {
+    decode_games(bytes).expect_err("payload must be rejected")
+}
+
+/// The encoded size of one game, without the list's 2-byte header.
+fn game_size(game: games::Game<'_>) -> usize {
+    encoded(|out| games::encode(&[game], out)).len() / 2 - 2
+}
+
+#[test]
+fn games_golden_in_both_directions() {
+    let games = list_games();
+    assert_eq!(encoded(|out| games::encode(&games, out)), GOLDEN_GAMES);
+
+    let bytes = unhex(GOLDEN_GAMES);
+    assert_eq!(games::decode(&bytes).unwrap().remaining(), 4);
+    assert_eq!(decode_games(&bytes).unwrap(), games);
+}
+
+#[test]
+fn games_empty_list_differs_from_the_version_2_one() {
+    let empty = encoded(|out| games::encode(&[], out));
+    assert_eq!(empty, "0300");
+    assert_ne!(empty, encoded(|out| list::encode(&[], out)));
+    assert_eq!(decode_games(&unhex(&empty)).unwrap(), []);
+}
+
+#[test]
+fn games_every_state_and_flag_combination_round_trips() {
+    let row = list_row(("SEA", 3), ("BOS", 5), 1_783_647_600, "HALF");
+    for state in [GameState::Pregame, GameState::Live, GameState::Final] {
+        for (arrow, arrow_bits) in [
+            (None, 0),
+            (Some(games::InningArrow::Up), 0x04),
+            (Some(games::InningArrow::Down), 0x08),
+        ] {
+            for bits in 0..8u8 {
+                let (stopped, has_row, called_off) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
+                let game = games::Game {
+                    state,
+                    id: "401570729",
+                    stopped,
+                    arrow,
+                    called_off,
+                    row: has_row.then_some(row),
+                };
+                // A second game proves the first one ended where it should.
+                let games = [game, list_game(GameState::Final, "7", None)];
+                let bytes = unhex(&encoded(|out| games::encode(&games, out)));
+                assert_eq!(
+                    bytes[3],
+                    stopped as u8 | (has_row as u8) << 1 | arrow_bits | (called_off as u8) << 4
+                );
+                assert_eq!(decode_games(&bytes).unwrap(), games);
+            }
+        }
+    }
+}
+
+#[test]
+fn games_sizes_are_the_ones_the_caps_were_worked_out_from() {
+    let sized = |away, home, status| {
+        game_size(list_game(
+            GameState::Live,
+            "401570729",
+            Some(list_row((away, 0), (home, 0), 0, status)),
+        ))
+    };
+    assert_eq!(game_size(list_game(GameState::Live, "401570729", None)), 12);
+    assert_eq!(sized("", "", ""), 39);
+    assert_eq!(sized("SF", "KC", "7"), 44);
+    assert_eq!(sized("SEA", "BOS", "F/2OT"), 50);
+    assert_eq!(sized("ABCDEFGH", "ABCDEFGH", "F/2OT"), 60);
+}
+
+#[test]
+fn games_extreme_values_round_trip() {
+    let white = TeamColors {
+        primary: 0xFF_FFFF,
+        alternate: u32::MAX,
+    };
+    let widest = |abbreviation| TeamState {
+        abbreviation,
+        score: u16::MAX,
+        colors: white,
+    };
+    let game = list_game(
+        GameState::Final,
+        "",
+        Some(games::Row {
+            away: widest("ABCDEFGH"),
+            home: widest(""),
+            start: u32::MAX,
+            status: "F/2OT",
+        }),
+    );
+    let bytes = unhex(&encoded(|out| games::encode(&[game], out)));
+    assert_eq!(decode_games(&bytes).unwrap(), [game]);
+}
+
+#[test]
+fn games_strings_past_their_bounds_are_cut_at_a_char_boundary() {
+    // The `é` straddles both bounds: bytes 7..9 and 4..6.
+    let game = list_game(
+        GameState::Final,
+        "7",
+        Some(list_row(("ABCDEFGHI", 0), ("ABCDEFGé", 0), 0, "ABCDé")),
+    );
+    let bytes = unhex(&encoded(|out| games::encode(&[game], out)));
+    let row = decode_games(&bytes).unwrap()[0].row.unwrap();
+    assert_eq!(row.away.abbreviation, "ABCDEFGH");
+    assert_eq!(row.home.abbreviation, "ABCDEFG");
+    assert_eq!(row.status, "ABCD");
+}
+
+#[test]
+fn games_past_the_count_byte_are_dropped() {
+    let games = vec![list_game(GameState::Live, "7", None); 256];
+    let bytes = unhex(&encoded(|out| games::encode(&games, out)));
+    assert_eq!(bytes[1], 255);
+    assert_eq!(decode_games(&bytes).unwrap().len(), 255);
+}
+
+#[test]
+fn games_other_versions_are_rejected_by_name() {
+    assert_eq!(games_err(&[]).kind, DecodeErrorKind::Empty);
+    let error = games_err(&unhex(GOLDEN_LIST));
+    assert_eq!(
+        error,
+        DecodeError {
+            offset: 0,
+            kind: DecodeErrorKind::UnsupportedVersion {
+                found: 2,
+                expected: 3,
+            },
+        }
+    );
+    assert_eq!(
+        format!("{error}"),
+        "@0: unsupported wire version 2 (expected 3)"
+    );
+    assert_eq!(
+        games_err(b"[]").kind,
+        DecodeErrorKind::UnsupportedVersion {
+            found: b'[',
+            expected: 3,
+        }
+    );
+
+    // And the other way: what fielded firmware says of a version-3 list.
+    let bytes = unhex(GOLDEN_GAMES);
+    let Err(error) = list::decode(&bytes) else {
+        panic!("a version-2 decoder must refuse a version-3 list");
+    };
+    assert_eq!(
+        format!("{error}"),
+        "@0: unsupported wire version 3 (expected 2)"
+    );
+}
+
+#[test]
+fn games_unknown_states_and_undefined_flags_are_rejected() {
+    let edited = |at: usize, value: u8| {
+        let mut bytes = unhex(GOLDEN_GAMES);
+        bytes[at] = value;
+        games_err(&bytes)
+    };
+    assert_eq!(edited(2, 3), invalid(2, "game state", 3));
+    for bit in [0x20, 0x40, 0x80] {
+        assert_eq!(edited(3, 0x02 | bit), invalid(3, "game flags", 0x02 | bit));
+    }
+    // Both inning arrows at once.
+    assert_eq!(edited(3, 0x0E), invalid(3, "game flags", 0x0E));
+}
+
+#[test]
+fn games_strings_over_their_bounds_are_rejected() {
+    // A list of one game whose id is "7" and whose row holds these strings:
+    // the first length byte is at 2 + 2 + 2 + 24.
+    let list = |away: &str, home: &str, status: &str| {
+        let mut bytes = vec![3, 1, 2, 0x02, 1, b'7'];
+        bytes.extend_from_slice(&[0; 24]);
+        for text in [away, home, status] {
+            bytes.push(text.len() as u8);
+            bytes.extend_from_slice(text.as_bytes());
+        }
+        bytes
+    };
+    assert!(decode_games(&list("ABCDEFGH", "ABCDEFGH", "F/2OT")).is_ok());
+
+    let error = games_err(&list("ABCDEFGHI", "", ""));
+    assert_eq!(error, out_of_range(30, "away abbreviation length", 9));
+    assert_eq!(
+        format!("{error}"),
+        "@30: away abbreviation length out of range: 9"
+    );
+    assert_eq!(
+        games_err(&list("", "ABCDEFGHI", "")),
+        out_of_range(31, "home abbreviation length", 9)
+    );
+    assert_eq!(
+        games_err(&list("", "", "F/10OT")),
+        out_of_range(32, "status length", 6)
+    );
+}
+
+#[test]
+fn games_truncation_at_every_offset_is_a_clean_error() {
+    let bytes = unhex(GOLDEN_GAMES);
+    for len in 0..bytes.len() {
+        let error = games_err(&bytes[..len]);
+        assert!(
+            matches!(
+                error.kind,
+                DecodeErrorKind::Empty
+                    | DecodeErrorKind::Truncated(_)
+                    | DecodeErrorKind::TruncatedFixed { .. }
+                    | DecodeErrorKind::TruncatedLength(_)
+                    | DecodeErrorKind::TruncatedString { .. }
+            ),
+            "prefix {len} of {} reported {error}",
+            bytes.len()
+        );
+    }
+}
+
+#[test]
+fn games_trailing_bytes_follow_the_declared_games() {
+    let mut bytes = unhex(GOLDEN_GAMES);
+    let end = bytes.len();
+    bytes.push(0);
+    let results: Vec<_> = games::decode(&bytes).unwrap().collect();
+    assert_eq!(results.len(), 5);
+    assert!(results[..4].iter().all(Result::is_ok));
+    assert_eq!(
+        results[4],
+        Err(DecodeError {
+            offset: end,
+            kind: DecodeErrorKind::Trailing(1),
+        })
+    );
+}
+
+#[test]
+fn games_iteration_ends_at_the_first_error() {
+    let mut bytes = unhex(GOLDEN_GAMES);
+    // The second game's state byte.
+    let second = 2 + 45;
+    bytes[second] = 9;
+    let mut iter = games::decode(&bytes).unwrap();
+    assert!(iter.next().unwrap().is_ok());
+    assert_eq!(
+        iter.next().unwrap().unwrap_err(),
+        invalid(second, "game state", 9)
+    );
+    assert!(iter.next().is_none());
+}
+
+#[test]
+fn games_decode_never_panics_on_hostile_bytes() {
+    // Every one-byte corruption of a valid list.
+    let golden = unhex(GOLDEN_GAMES);
+    for at in 0..golden.len() {
+        for value in 0..=u8::MAX {
+            let mut bytes = golden.clone();
+            bytes[at] = value;
+            let _ = decode_games(&bytes);
+        }
+    }
+    // Uniform fills and a claimed count with nothing behind it.
+    for value in 0..=u8::MAX {
+        for len in 0..=64 {
+            let mut bytes = vec![value; len];
+            let _ = decode_games(&bytes);
+            if let Some(version) = bytes.first_mut() {
+                *version = games::LIST_VERSION;
+            }
+            let _ = decode_games(&bytes);
+        }
+    }
+    // Pseudo-random bodies behind a valid version byte (xorshift32, fixed
+    // seed). States and flags are masked into range at the start so that most
+    // bodies reach the strings.
+    let mut seed = 0x9E37_79B9u32;
+    for _ in 0..20_000 {
+        let mut bytes = [0u8; 96];
+        for byte in &mut bytes {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            *byte = seed as u8;
+        }
+        bytes[0] = games::LIST_VERSION;
+        bytes[2] %= 3;
+        bytes[3] &= 0x17;
+        bytes[4] %= 12;
+        let _ = decode_games(&bytes);
+    }
 }
 
 // --- Soccer ---
@@ -2790,11 +3161,17 @@ fn empty_and_misversioned_payloads_are_rejected() {
     // A JSON body served to a struct client starts with '{'.
     assert_eq!(
         decode_err(b"{\"state\":\"live\"}").kind,
-        DecodeErrorKind::UnsupportedVersion(b'{')
+        DecodeErrorKind::UnsupportedVersion {
+            found: b'{',
+            expected: 2,
+        }
     );
     assert_eq!(
         decode_err(&[1, 1]).kind,
-        DecodeErrorKind::UnsupportedVersion(1)
+        DecodeErrorKind::UnsupportedVersion {
+            found: 1,
+            expected: 2,
+        }
     );
 }
 

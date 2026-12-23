@@ -5,8 +5,6 @@
 
 use core::fmt;
 
-use crate::WIRE_VERSION;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DecodeError {
     /// Byte offset into the payload where the mismatch was detected.
@@ -25,7 +23,11 @@ pub enum DecodeErrorKind {
     /// Zero-length payload — not even a version byte.
     Empty,
     /// A stray JSON body (`{`, `[`) trips this on its first byte.
-    UnsupportedVersion(u8),
+    UnsupportedVersion {
+        found: u8,
+        /// The games list and the game details are versioned apart.
+        expected: u8,
+    },
     /// A tagged byte the payload ended before ("state byte", "game state").
     Truncated(&'static str),
     UnknownState(u8),
@@ -54,14 +56,16 @@ pub enum DecodeErrorKind {
     },
     /// An enum-valued byte outside its known set (inning half, live phase,
     /// soccer period, full-time flavor, game state, hockey's strength and side
-    /// codes), or a flags byte with a bit its layout does not define.
+    /// codes), or a flags byte with a bit, or a pair of bits, its layout does
+    /// not define.
     InvalidCode {
         field: &'static str,
         code: u8,
     },
     /// A count or magnitude past what the format allows — a hockey goal count
     /// over 16, a shootout goal bit past its attempt count, a coordinate
-    /// beyond the boards. Signed and wide enough for every field it reports.
+    /// beyond the boards, a list row's string past its bound. Signed and wide
+    /// enough for every field it reports.
     OutOfRange {
         field: &'static str,
         value: i32,
@@ -75,10 +79,9 @@ impl fmt::Display for DecodeError {
         write!(f, "@{}: ", self.offset)?;
         match self.kind {
             DecodeErrorKind::Empty => write!(f, "empty payload"),
-            DecodeErrorKind::UnsupportedVersion(found) => write!(
-                f,
-                "unsupported wire version {found} (expected {WIRE_VERSION})"
-            ),
+            DecodeErrorKind::UnsupportedVersion { found, expected } => {
+                write!(f, "unsupported wire version {found} (expected {expected})")
+            }
             DecodeErrorKind::Truncated(field) => write!(f, "truncated before {field}"),
             DecodeErrorKind::UnknownState(state) => write!(f, "unknown game state {state}"),
             DecodeErrorKind::TruncatedFixed { need, have } => {

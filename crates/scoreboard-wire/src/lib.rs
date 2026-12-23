@@ -46,6 +46,8 @@
 //! follows at offset 2. The firmware picks the *sport* parser from the endpoint
 //! it polled, not by sniffing bytes; only the state is discriminated on the
 //! wire. The games list ([`list`]) uses the same version byte and state codes.
+//! Its version 3 ([`games`]) uses the same state codes behind its own version
+//! byte, [`games::LIST_VERSION`].
 //!
 //! # Both directions
 //!
@@ -73,6 +75,7 @@ mod tests;
 pub mod basketball;
 pub mod error;
 pub mod football;
+pub mod games;
 pub mod hockey;
 pub mod list;
 pub mod mlb;
