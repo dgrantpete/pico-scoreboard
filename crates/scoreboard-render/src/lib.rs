@@ -94,6 +94,7 @@ pub mod prepared;
 pub mod qr;
 pub mod rink;
 pub mod screens;
+pub mod slate;
 pub mod spinner;
 pub mod star;
 pub mod time;

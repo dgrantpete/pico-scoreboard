@@ -10,7 +10,8 @@
 //! They were the `inning_top__absolute` and `inning_bottom__absolute` layers
 //! of `mlb_layout.aseprite` until BACKLOG 116 retired the Aseprite pipeline;
 //! their place is these constants now. `tests/mlb_art.rs` pins both pixel
-//! for pixel. Not tinted.
+//! for pixel. The list of games ([`crate::slate`]) draws the same triangles
+//! beside its inning number, in its own colour.
 
 use crate::blit::Canvas;
 use scoreboard_model::Rgb888;
@@ -25,13 +26,14 @@ pub const X: i32 = 5;
 pub const UP_Y: i32 = 31;
 pub const DOWN_Y: i32 = 33;
 
+/// The MLB screen's.
 pub const COLOR: Rgb888 = Rgb888::new(255, 255, 255);
 
 /// An arrow with its top-left at `(x, y)`, pointing up or down.
-pub fn draw(canvas: &mut Canvas<'_>, x: i32, y: i32, points_up: bool) {
+pub fn draw(canvas: &mut Canvas<'_>, x: i32, y: i32, points_up: bool, color: Rgb888) {
     let center = x + WIDTH / 2;
     for step in 0..HEIGHT {
         let row = if points_up { step } else { HEIGHT - 1 - step };
-        canvas.hline(center - step, y + row, 2 * step + 1, COLOR);
+        canvas.hline(center - step, y + row, 2 * step + 1, color);
     }
 }

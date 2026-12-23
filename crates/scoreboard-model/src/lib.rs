@@ -47,5 +47,5 @@ pub use prefetch::{Crest, Warmer};
 pub use slate::{Settled, Slate, SlateRow};
 pub use snapshot::{Millis, Mode, ScoreboardSnapshot, SetupReason, ToastKind};
 pub use sports::{LocalClock, PregameInput, PregameSideInput};
-pub use store::{Logos, MenuRowInput, StartupExit, Store};
+pub use store::{Logos, MenuRowInput, SlateInput, SlateRowInput, StartupExit, Store};
 pub use text::Text;

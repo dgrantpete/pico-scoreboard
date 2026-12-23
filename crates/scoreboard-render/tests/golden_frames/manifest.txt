@@ -113,3 +113,12 @@ screen toast_spinner mlb__live_inning
 screen menu -
 screen menu_knob -
 screen menu_knob_adjusting -
+screen slate_mixed -
+screen slate_dwell -
+screen slate_end -
+screen slate_idle_move -
+screen slate_no_offset -
+screen slate_short_day -
+screen slate_loading -
+screen slate_widest -
+screen slate_baseball -

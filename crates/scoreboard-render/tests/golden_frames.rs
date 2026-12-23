@@ -48,10 +48,10 @@ use std::path::{Path, PathBuf};
 use hub75::display::{FrameBytes, Hub75Display};
 use hub75::geometry::{HEIGHT, RGB888_FRAME_BYTES, WIDTH};
 use hub75::sim::SimulatorSink;
-use scoreboard_model::snapshot::{LogoRef, MenuMark};
+use scoreboard_model::snapshot::{InningArrow, LogoRef, MenuMark, SlatePhase, SlateState};
 use scoreboard_model::{
     LeagueId, LocalClock, Logos as CommitLogos, MenuRowInput, Millis, Mode, Rgb888, SetupReason,
-    Sport, Store, ToastKind, UiColors, WireFeed,
+    SlateInput, SlateRowInput, Sport, Store, ToastKind, UiColors, WireFeed,
 };
 use scoreboard_render::blit::Canvas;
 use scoreboard_render::frame;
@@ -59,6 +59,7 @@ use scoreboard_render::game::{LOGO_BYTES, LogoSlot, Logos, Scene};
 use scoreboard_render::geometry::RenderSettings;
 use scoreboard_render::prepared::PreparedView;
 use scoreboard_render::time::{FrameElapsed, WallMs};
+use scoreboard_wire::TeamColors;
 
 mod png;
 
@@ -256,7 +257,11 @@ const MENU_THUMB_H: u8 = 25;
 /// These are the cases no wire payload reaches. The manifest names every one,
 /// and this panics on a name it does not know rather than skip it, so a case
 /// cannot silently drop out of the run.
-fn publish_screen(store: &mut Store, name: &str, now_ms: Millis) {
+fn publish_screen(store: &mut Store, name: &str, now_ms: Millis, clock: LocalClock) {
+    if name.starts_with("slate_") {
+        publish_slate(store, name, now_ms, clock);
+        return;
+    }
     match name {
         "idle" => store.set_mode(Mode::Idle),
         "no_games" => store.set_mode(Mode::NoGames),
@@ -331,6 +336,206 @@ fn publish_knob_menu(
     );
     // Eleven rows scrolled to the top: `thumb::compute(11, 0)`.
     store.set_menu(&rows, highlight, 1, 22, now_ms);
+}
+
+// -- The list of games --------------------------------------------------------
+
+/// Invented games. The team colours are near ESPN's, the primary and the
+/// alternate each, and go through the board's own colour rule.
+type Team = (&'static str, u32, u32);
+
+const BOS: Team = ("BOS", 0x007A33, 0xFFFFFF);
+const NY: Team = ("NY", 0x006BB6, 0xF58426);
+const LAL: Team = ("LAL", 0x552583, 0xFDB927);
+const DEN: Team = ("DEN", 0x0E2240, 0xFEC524);
+const SA: Team = ("SA", 0x000000, 0xC4CED4);
+const OKC: Team = ("OKC", 0x007AC1, 0xEF3B24);
+const MIL: Team = ("MIL", 0x00471B, 0xEEE1C6);
+const CHI: Team = ("CHI", 0xCE1141, 0x000000);
+const UTAH: Team = ("UTAH", 0x4E008E, 0x79A3DC);
+const SAC: Team = ("SAC", 0x5A2D81, 0x6A7A82);
+const NYR: Team = ("NYR", 0x0038A8, 0xCE1126);
+const TOR: Team = ("TOR", 0x003E7F, 0xFFFFFF);
+const MTL: Team = ("MTL", 0xAF1E2D, 0x192168);
+const WPG: Team = ("WPG", 0x004C97, 0xAC162C);
+const GB: Team = ("GB", 0x204E32, 0xFFB612);
+const PHI: Team = ("PHI", 0x06424D, 0x000000);
+const MARQ: Team = ("MARQ", 0x003366, 0xFFCC00);
+const CONN: Team = ("CONN", 0x0C2340, 0xF1F2F3);
+const MNUFC: Team = ("MNUFC", 0x8CD2F4, 0x231F20);
+const RSL: Team = ("RSL", 0xA32035, 0xDAA900);
+
+fn slate_row(
+    away: Team,
+    home: Team,
+    scores: [u16; 2],
+    state: SlateState,
+    status: &'static str,
+) -> SlateRowInput<'static> {
+    let colors = |(_, primary, alternate): Team| {
+        let color = Rgb888::from(TeamColors { primary, alternate });
+        [color.red(), color.green(), color.blue()]
+    };
+    SlateRowInput {
+        abbreviations: [away.0, home.0],
+        scores,
+        colors: [colors(away), colors(home)],
+        start: 0,
+        status,
+        state,
+    }
+}
+
+fn playing(
+    away: Team,
+    home: Team,
+    scores: [u16; 2],
+    status: &'static str,
+) -> SlateRowInput<'static> {
+    slate_row(
+        away,
+        home,
+        scores,
+        SlateState::Playing { arrow: None },
+        status,
+    )
+}
+
+fn batting(
+    away: Team,
+    home: Team,
+    scores: [u16; 2],
+    arrow: Option<InningArrow>,
+    status: &'static str,
+) -> SlateRowInput<'static> {
+    slate_row(away, home, scores, SlateState::Playing { arrow }, status)
+}
+
+fn stopped(
+    away: Team,
+    home: Team,
+    scores: [u16; 2],
+    status: &'static str,
+) -> SlateRowInput<'static> {
+    slate_row(away, home, scores, SlateState::Stopped, status)
+}
+
+fn finished(
+    away: Team,
+    home: Team,
+    scores: [u16; 2],
+    status: &'static str,
+) -> SlateRowInput<'static> {
+    slate_row(away, home, scores, SlateState::Final, status)
+}
+
+/// A game starting `minutes` after the manifest's now, which is 7:00 PM on a
+/// Saturday.
+fn upcoming(clock: LocalClock, away: Team, home: Team, minutes: u32) -> SlateRowInput<'static> {
+    SlateRowInput {
+        start: clock.now_epoch_s + minutes * 60,
+        ..slate_row(away, home, [0, 0], SlateState::Upcoming, "")
+    }
+}
+
+/// Publish one of the list's cases, over a board that is otherwise idle.
+fn publish_slate(store: &mut Store, name: &str, now_ms: Millis, mut clock: LocalClock) {
+    let evening = [
+        playing(BOS, NY, [78, 74], "Q3"),
+        stopped(LAL, DEN, [51, 58], "HALF"),
+        playing(NYR, TOR, [2, 2], "3RD"),
+        upcoming(clock, MIL, CHI, 60),
+        finished(MTL, WPG, [3, 2], "F/SO"),
+        finished(GB, PHI, [17, 20], "FINAL"),
+    ];
+    let afternoon = [
+        upcoming(clock, BOS, NY, 0),
+        upcoming(clock, SA, OKC, 30),
+        upcoming(clock, MIL, CHI, 60),
+        upcoming(clock, UTAH, SAC, 180),
+        upcoming(clock, NYR, TOR, 210),
+        upcoming(clock, GB, PHI, 24 * 60),
+    ];
+    let resting = |rows, cursor| SlateInput {
+        rows,
+        cursor: Some(cursor),
+        phase: SlatePhase::Resting,
+        scroll: 0,
+        total: 6,
+    };
+    let baseball;
+    let widest;
+    let input = match name {
+        "slate_mixed" => resting(&evening, 1),
+        // The frame drains through the first second, in the middle of a
+        // longer list.
+        "slate_dwell" => SlateInput {
+            phase: SlatePhase::Dwelling {
+                since: now_ms - 600,
+            },
+            scroll: 6,
+            total: 32,
+            ..resting(&evening, 4)
+        },
+        "slate_end" => SlateInput {
+            scroll: 26,
+            total: 32,
+            ..resting(&evening, 5)
+        },
+        // Nothing in play: the frame rests on the third game, and is half way
+        // to the fourth at the second time point.
+        "slate_idle_move" => SlateInput {
+            phase: SlatePhase::Moving {
+                from: Some(2),
+                at: now_ms + 1_375,
+            },
+            scroll: 1,
+            total: 12,
+            ..resting(&afternoon, 3)
+        },
+        "slate_no_offset" => {
+            clock.utc_offset_s = None;
+            resting(&afternoon, 0)
+        }
+        "slate_short_day" => SlateInput {
+            total: 3,
+            ..resting(&evening[..3], 1)
+        },
+        "slate_loading" => SlateInput {
+            phase: SlatePhase::Loading { since: now_ms },
+            scroll: 0,
+            total: 32,
+            ..resting(&evening, 2)
+        },
+        "slate_widest" => {
+            widest = [
+                finished(MARQ, CONN, [101, 104], "F/2OT"),
+                playing(UTAH, SAC, [118, 121], "OT"),
+                finished(MNUFC, MNUFC, [10, 9], "AET"),
+                finished(MNUFC, MNUFC, [100, 100], "F/2OT"),
+                upcoming(clock, MNUFC, MNUFC, 210),
+                playing(MARQ, UTAH, [188, 188], "2OT"),
+            ];
+            SlateInput {
+                total: 48,
+                ..resting(&widest, 0)
+            }
+        }
+        "slate_baseball" => {
+            baseball = [
+                batting(BOS, NY, [4, 3], Some(InningArrow::Up), "7"),
+                batting(CHI, MIL, [11, 0], Some(InningArrow::Down), "10"),
+                batting(DEN, SA, [2, 2], None, "5"),
+                finished(TOR, PHI, [5, 6], "F/10"),
+                slate_row(OKC, UTAH, [0, 0], SlateState::CalledOff, "PPD"),
+                // Two soccer teams, level.
+                finished(RSL, MNUFC, [1, 1], "FT"),
+            ];
+            resting(&baseball, 1)
+        }
+        other => panic!("the manifest names an unknown list case: {other:?}"),
+    };
+    store.set_slate(input, clock);
 }
 
 /// One frame, `offset` ms after the commit.
@@ -526,7 +731,11 @@ fn every_case_renders_its_golden_frame() {
                 .unwrap_or_else(|| panic!("{name}: base fixture {base:?} is not in the corpus"));
             commit_case(&mut store, &manifest, case);
         }
-        publish_screen(&mut store, name, manifest.commit_ms);
+        let clock = LocalClock {
+            now_epoch_s: manifest.now_epoch_s,
+            utc_offset_s: Some(manifest.utc_offset_s),
+        };
+        publish_screen(&mut store, name, manifest.commit_ms, clock);
         published.push((name, store));
     }
 

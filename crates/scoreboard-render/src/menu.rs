@@ -49,8 +49,8 @@ const CHECKBOX_SIZE: i32 = 7;
 const HIGHLIGHT_X: i32 = 10;
 /// x 10..124 — stops before the scrollbar.
 const HIGHLIGHT_WIDTH: i32 = 115;
-/// 2 px scrollbar track at x 125..126.
-const BAR_X: i32 = 125;
+/// 2 px scrollbar track at x 125..126, the list of games' too.
+pub(crate) const BAR_X: i32 = 125;
 
 /// Label window: clear of the checkbox on the left, of the scrollbar on the
 /// right.
@@ -214,11 +214,35 @@ pub mod thumb {
     /// A list that fits gets `(-1, 0)`, which is how the renderer knows to draw
     /// no scrollbar at all.
     pub fn compute(item_count: usize, scroll: usize) -> (i8, u8) {
-        if item_count <= VISIBLE_ROWS {
-            return (-1, 0);
+        TRACK.thumb(item_count, scroll)
+    }
+
+    /// The menu's own track.
+    const TRACK: Track = Track {
+        y: TRACK_Y0,
+        height: TRACK_H,
+        visible_rows: VISIBLE_ROWS,
+    };
+
+    /// A scrollbar's track, and how many of the list's rows show beside it.
+    #[derive(Debug, Clone, Copy)]
+    pub struct Track {
+        pub y: i32,
+        pub height: i32,
+        pub visible_rows: usize,
+    }
+
+    impl Track {
+        /// [`compute`] for a list on this track.
+        pub fn thumb(self, item_count: usize, scroll: usize) -> (i8, u8) {
+            if item_count <= self.visible_rows {
+                return (-1, 0);
+            }
+            let height =
+                (self.height * self.visible_rows as i32 / item_count as i32).max(MIN_THUMB_H);
+            let travel =
+                (self.height - height) * scroll as i32 / (item_count - self.visible_rows) as i32;
+            ((self.y + travel) as i8, height as u8)
         }
-        let height = (TRACK_H * VISIBLE_ROWS as i32 / item_count as i32).max(MIN_THUMB_H);
-        let travel = (TRACK_H - height) * scroll as i32 / (item_count - VISIBLE_ROWS) as i32;
-        ((TRACK_Y0 + travel) as i8, height as u8)
     }
 }

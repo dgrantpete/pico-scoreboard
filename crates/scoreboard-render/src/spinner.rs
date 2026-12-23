@@ -19,7 +19,7 @@
 //! `tests/toast_art.rs` pins the ring pixel for pixel, dot by dot.
 
 use crate::blit::Canvas;
-use scoreboard_model::Rgb888;
+use scoreboard_model::{Millis, Rgb888};
 
 /// The ring's bounding box.
 pub const WIDTH: i32 = 26;
@@ -43,6 +43,27 @@ pub const RING: [(i32, i32); DOTS] = [
     (17, 1),
     (21, 5),
 ];
+
+/// One revolution of the comet.
+const PERIOD_MS: Millis = 1000;
+/// Dots of fading tail behind the head, leaving a 2-dot gap.
+const TRAIL: u32 = 10;
+
+/// How bright dot `dot` of a twelve-dot comet is, 1..=255, `elapsed` after its
+/// head set off from dot 0; `None` in the gap ahead of the head.
+///
+/// The head advances in 1/256ths of a dot step, so the trail's brightness
+/// shifts every frame rather than stepping dot to dot — the fluidity is the
+/// point, and it is the one thing on the panel that visibly gains from the
+/// frame rate, since the ring is driven off the wall clock and simply gets
+/// three times as many samples per revolution.
+pub fn comet(dot: usize, elapsed: Millis) -> Option<u32> {
+    let full_turn = DOTS as u32 * 256;
+    let head = ((elapsed % PERIOD_MS) * full_turn as u64 / PERIOD_MS) as u32;
+    let span = TRAIL * 256;
+    let lag = (head + full_turn - dot as u32 * 256) % full_turn;
+    (lag < span).then(|| 255 - (lag * 255) / span)
+}
 
 /// The ring with its bounding box's top-left at `(x, y)`; dot `k` in
 /// `color(k)`, or not drawn at all where that is `None`.

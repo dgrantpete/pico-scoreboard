@@ -46,11 +46,6 @@ const PULSE_DIP: u32 = 128;
 const CENTER_X: i32 = WIDTH / 2;
 const CENTER_Y: i32 = HEIGHT / 2;
 
-/// One revolution of the skip spinner.
-const SPINNER_PERIOD_MS: Millis = 1000;
-/// Dots of fading tail behind the head, leaving a 2-dot gap.
-const SPINNER_TRAIL: u32 = 10;
-
 /// The ring and the padlock, centred on the panel.
 const SPINNER_X: i32 = CENTER_X - spinner::WIDTH / 2;
 const SPINNER_Y: i32 = CENTER_Y - spinner::HEIGHT / 2;
@@ -131,24 +126,11 @@ pub fn overlay(canvas: &mut Canvas<'_>, snapshot: &ScoreboardSnapshot, now: Wall
 }
 
 /// The skip spinner: a comet of 12 dots on a radius-12 ring, one revolution per
-/// second.
-///
-/// The head advances in 1/256ths of a dot step, so the trail's brightness
-/// shifts every frame rather than stepping dot to dot — the fluidity is the
-/// point, and it is the one thing on the panel that visibly gains from the
-/// frame rate, since the ring is driven off the wall clock and simply gets
-/// three times as many samples per revolution. Dots outside the trail get no
-/// colour at all, so they are not drawn.
+/// second ([`spinner::comet`]). Dots outside the trail get no colour at all,
+/// so they are not drawn.
 fn spinner(canvas: &mut Canvas<'_>, elapsed: Millis, dim: u8, primary: Rgb888) {
-    let full_turn = spinner::DOTS as u32 * 256;
-    let head = ((elapsed % SPINNER_PERIOD_MS) * full_turn as u64 / SPINNER_PERIOD_MS) as u32;
-    let span = SPINNER_TRAIL * 256;
     spinner::draw(canvas, SPINNER_X, SPINNER_Y, |dot| {
-        let lag = (head + full_turn - dot as u32 * 256) % full_turn;
-        if lag >= span {
-            return None;
-        }
-        let mut value = 255 - (lag * 255) / span;
+        let mut value = spinner::comet(dot, elapsed)?;
         if dim != 255 {
             value = (value * dim as u32) >> 8;
         }

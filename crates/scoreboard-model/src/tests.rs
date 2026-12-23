@@ -3623,8 +3623,8 @@ impl Maxima {
 /// shows up as a failing test rather than as silent RAM.
 #[test]
 fn the_snapshot_stays_inside_its_budget_line() {
-    assert_eq!(ScoreboardSnapshot::SIZE, 3_776);
-    assert_eq!(crate::SnapshotChannel::SIZE, 11_336);
+    assert_eq!(ScoreboardSnapshot::SIZE, 4_056);
+    assert_eq!(crate::SnapshotChannel::SIZE, 12_176);
     assert_eq!(Slate::SIZE, 6_348);
 }
 

@@ -104,7 +104,7 @@ fn the_inning_arrows_are_their_pictures_where_they_sit() {
         assert_eq!(size(&picture), (inning_arrow::WIDTH, inning_arrow::HEIGHT));
         let mut pixels = frame();
         let mut canvas = Canvas::new(&mut pixels, WIDTH, HEIGHT);
-        inning_arrow::draw(&mut canvas, X, y, up);
+        inning_arrow::draw(&mut canvas, X, y, up, inning_arrow::COLOR);
         let legend = [('w', Some(WHITE))];
         assert_picture(&canvas, (X, y), &picture, &legend, "inning arrow");
         let rect = (X, y, inning_arrow::WIDTH, inning_arrow::HEIGHT);

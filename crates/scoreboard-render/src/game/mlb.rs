@@ -49,10 +49,20 @@ pub fn render(canvas: &mut Canvas<'_>, scene: &Scene<'_>) {
     // The inning arrow: up while the away side bats, down while the home side
     // does, nothing between halves.
     match view.half {
-        InningHalf::Top => inning_arrow::draw(canvas, inning_arrow::X, inning_arrow::UP_Y, true),
-        InningHalf::Bottom => {
-            inning_arrow::draw(canvas, inning_arrow::X, inning_arrow::DOWN_Y, false);
-        }
+        InningHalf::Top => inning_arrow::draw(
+            canvas,
+            inning_arrow::X,
+            inning_arrow::UP_Y,
+            true,
+            inning_arrow::COLOR,
+        ),
+        InningHalf::Bottom => inning_arrow::draw(
+            canvas,
+            inning_arrow::X,
+            inning_arrow::DOWN_Y,
+            false,
+            inning_arrow::COLOR,
+        ),
         InningHalf::Middle | InningHalf::End => {}
     }
 

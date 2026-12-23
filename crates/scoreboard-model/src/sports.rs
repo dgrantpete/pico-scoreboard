@@ -907,16 +907,10 @@ impl Store {
         view.date_text.clear();
         if let Some(offset) = clock.utc_offset_s {
             let local = civil_from_unix(game.start_time as i64 + offset as i64);
-            let hour12 = match local.hour % 12 {
-                0 => 12,
-                hour => hour,
-            };
-            let meridiem = if local.hour < 12 { "AM" } else { "PM" };
-            let minute = local.minute;
-            write_text!(&mut view.time_text, "{hour12}:{minute:02} {meridiem}");
+            set_clock_time(&mut view.time_text, &local);
 
             let today = civil_from_unix(clock.now_epoch_s as i64 + offset as i64);
-            if (local.year, local.month, local.day) != (today.year, today.month, today.day) {
+            if !local.same_day(&today) {
                 let weekday = WEEKDAYS[local.weekday as usize];
                 let month = MONTHS[local.month as usize];
                 let day = local.day;
@@ -928,6 +922,37 @@ impl Store {
 }
 
 // -- Formatting helpers ----------------------------------------------------
+
+/// "7:05 PM".
+fn set_clock_time<const N: usize>(dst: &mut Text<N>, local: &Civil) {
+    let hour12 = match local.hour % 12 {
+        0 => 12,
+        hour => hour,
+    };
+    let meridiem = if local.hour < 12 { "AM" } else { "PM" };
+    let minute = local.minute;
+    write_text!(dst, "{hour12}:{minute:02} {meridiem}");
+}
+
+/// When a game starts, as one short label: the local time today, the weekday
+/// on any other day. Empty when the start is unknown (zero) or the device has
+/// no UTC offset, for the reason [`LocalClock`] gives.
+pub(crate) fn set_start_label<const N: usize>(dst: &mut Text<N>, start: u32, clock: LocalClock) {
+    dst.clear();
+    let Some(offset) = clock.utc_offset_s else {
+        return;
+    };
+    if start == 0 {
+        return;
+    }
+    let local = civil_from_unix(start as i64 + offset as i64);
+    let today = civil_from_unix(clock.now_epoch_s as i64 + offset as i64);
+    if local.same_day(&today) {
+        set_clock_time(dst, &local);
+    } else {
+        set_plain(dst, WEEKDAYS[local.weekday as usize]);
+    }
+}
 
 /// ESPN's shootout period; the match clock is over by then.
 const HALF_SHOOTOUT: u8 = 5;
@@ -1398,6 +1423,12 @@ pub(crate) struct Civil {
     pub(crate) weekday: u8,
     pub(crate) hour: u8,
     pub(crate) minute: u8,
+}
+
+impl Civil {
+    fn same_day(&self, other: &Civil) -> bool {
+        (self.year, self.month, self.day) == (other.year, other.month, other.day)
+    }
 }
 
 /// Unix seconds to a civil date (Howard Hinnant's `civil_from_days`, whose

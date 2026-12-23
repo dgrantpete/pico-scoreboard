@@ -3,9 +3,11 @@
 
 use crate::color::UiColors;
 use crate::snapshot::{
-    ERROR_LINES, LogoRef, MenuMark, MenuRow, Millis, Mode, PlayView, ScoreboardSnapshot,
-    SetupReason, TOAST_DISPLAY_MS, ToastKind,
+    ERROR_LINES, LogoRef, MenuMark, MenuRow, Millis, Mode, PlayView, SLATE_ROWS,
+    ScoreboardSnapshot, SetupReason, SlatePhase, SlateState, SlateView, SlateViewRow,
+    TOAST_DISPLAY_MS, ToastKind,
 };
+use crate::sports::{LocalClock, set_start_label};
 use crate::text::{Text, set_capped, set_folded, set_line, set_plain, write_text};
 
 /// Both crest handles for the game being committed.
@@ -22,6 +24,33 @@ pub struct MenuRowInput<'a> {
     pub mark: MenuMark,
     /// Which item this row stands for: see [`MenuRow::source`].
     pub source: u8,
+}
+
+/// One visible game of the list, as the slate holds it. Pairs are away, then
+/// home.
+#[derive(Debug, Clone, Copy)]
+pub struct SlateRowInput<'a> {
+    pub abbreviations: [&'a str; 2],
+    pub scores: [u16; 2],
+    /// Already the board's display colors (`Rgb888::from(TeamColors)`), as
+    /// red, green, blue.
+    pub colors: [[u8; 3]; 2],
+    /// Unix seconds UTC; 0 is unknown. Read only for [`SlateState::Upcoming`].
+    pub start: u32,
+    /// The period or the result. Not read for [`SlateState::Upcoming`], whose
+    /// status is its start.
+    pub status: &'a str,
+    pub state: SlateState,
+}
+
+/// The visible window of the list of games. See [`SlateView`] for the fields.
+#[derive(Debug, Clone, Copy)]
+pub struct SlateInput<'a> {
+    pub rows: &'a [SlateRowInput<'a>],
+    pub cursor: Option<u8>,
+    pub phase: SlatePhase,
+    pub scroll: u8,
+    pub total: u8,
 }
 
 /// Where [`Store::finish_startup`] hands off. The single transition out of the
@@ -132,6 +161,10 @@ impl Store {
     // -- Non-game screens --------------------------------------------------
 
     pub fn set_mode(&mut self, mode: Mode) {
+        // There is no list to look at once there are no games.
+        if mode == Mode::NoGames {
+            self.close_slate();
+        }
         self.snapshot.mode = mode;
         self.commit();
     }
@@ -251,6 +284,7 @@ impl Store {
             self.under_error = over.is_game().then_some(over);
         }
         self.snapshot.mode = Mode::Error;
+        self.close_slate();
         let error = &mut self.snapshot.error;
         if title.is_empty() {
             set_plain(&mut error.title, "ERROR");
@@ -296,6 +330,7 @@ impl Store {
     /// OTA download progress. Called once per percent change.
     pub fn set_updating_progress(&mut self, percent: u8, version_short: &str) {
         self.snapshot.mode = Mode::Updating;
+        self.close_slate();
         let updating = &mut self.snapshot.updating;
         updating.progress = percent;
         write_text!(&mut updating.percent_text, "{percent}%");
@@ -310,6 +345,7 @@ impl Store {
     /// from the download phase.
     pub fn set_updating_countdown(&mut self, seconds: u8) {
         self.snapshot.mode = Mode::Updating;
+        self.close_slate();
         let updating = &mut self.snapshot.updating;
         updating.progress = 100;
         updating.percent_text.clear();
@@ -418,6 +454,57 @@ impl Store {
         }
         self.snapshot.menu = crate::snapshot::MenuView::new();
         self.commit();
+    }
+
+    // -- The list of games -------------------------------------------------
+
+    /// Publish the list's visible window, opening it if it was closed.
+    ///
+    /// The start times are written here because only core 0 knows the UTC
+    /// offset. Rows past [`SLATE_ROWS`] are dropped.
+    pub fn set_slate(&mut self, input: SlateInput<'_>, clock: LocalClock) {
+        let slate = &mut self.snapshot.slate;
+        slate.active = true;
+        slate.rows.clear();
+        for row in input.rows.iter().take(SLATE_ROWS) {
+            let mut published = SlateViewRow {
+                abbreviations: [Text::new(), Text::new()],
+                status: Text::new(),
+                scores: row.scores,
+                colors: row.colors,
+                state: row.state,
+            };
+            for (text, abbreviation) in published.abbreviations.iter_mut().zip(row.abbreviations) {
+                set_folded(text, abbreviation);
+            }
+            if row.state == SlateState::Upcoming {
+                set_start_label(&mut published.status, row.start, clock);
+            } else {
+                set_folded(&mut published.status, row.status);
+            }
+            let _ = slate.rows.push(published);
+        }
+        slate.cursor = input.cursor;
+        slate.phase = input.phase;
+        slate.scroll = input.scroll;
+        slate.total = input.total;
+        self.commit();
+    }
+
+    /// Close the list. The mode underneath, which kept committing beneath it,
+    /// shows again on the next frame.
+    pub fn clear_slate(&mut self) {
+        if !self.snapshot.slate.active {
+            return;
+        }
+        self.close_slate();
+        self.commit();
+    }
+
+    /// Close the list as part of a change that commits by itself: a screen
+    /// the board has to show must not come up hidden beneath it.
+    fn close_slate(&mut self) {
+        self.snapshot.slate = SlateView::new();
     }
 
     // -- The shared play flash --------------------------------------------

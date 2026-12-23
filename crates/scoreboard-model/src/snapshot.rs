@@ -32,6 +32,7 @@ use crate::text::Text;
 /// already. A parallel set here would be conversion boilerplate that can drift.
 pub use scoreboard_wire::Side;
 pub use scoreboard_wire::basketball::{Ledger, Run, TeamLedger};
+pub use scoreboard_wire::games::InningArrow;
 pub use scoreboard_wire::hockey::Shots;
 pub use scoreboard_wire::mlb::InningHalf;
 
@@ -131,11 +132,16 @@ default_from_new!(
     ToastView,
     MenuRow,
     MenuView,
+    SlateView,
     ScoreboardSnapshot,
 );
 
 /// Rows the league menu shows at once (`menu._VISIBLE_ROWS`).
 pub const MENU_ROWS: usize = 5;
+/// Rows the list of games shows at once.
+pub const SLATE_ROWS: usize = 6;
+/// A list row's right-hand end: "10:00 PM", "F/2OT".
+pub const SLATE_STATUS: usize = 8;
 /// Detail lines on the error screen.
 pub const ERROR_LINES: usize = 4;
 
@@ -1072,6 +1078,99 @@ impl MenuView {
     }
 }
 
+/// How long the list's cursor rests on a game before the board jumps to it.
+/// The cursor frame's bottom line drains over exactly this long.
+pub const SLATE_DWELL_MS: Millis = 1_200;
+
+/// How long a chosen game may take to load before its row shows a spinner.
+/// Most loads are shorter, and those never flash one.
+pub const SLATE_SPINNER_DELAY_MS: Millis = 300;
+
+/// How long the cursor takes to fade from one row to another when the list
+/// moves by itself.
+pub const SLATE_FADE_MS: Millis = 250;
+
+/// Where a listed game stands: what decides the row's icon and which of its
+/// numbers are drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlateState {
+    /// Still to start: a start time and no scores.
+    Upcoming,
+    /// Play is running. The arrow is baseball's, and `None` between halves
+    /// and in every other sport.
+    Playing {
+        arrow: Option<InningArrow>,
+    },
+    /// Live, but play is stopped: halftime, an intermission.
+    Stopped,
+    Final,
+    /// Postponed or cancelled: a status word and no scores.
+    CalledOff,
+}
+
+/// One visible row of the list of games. Pairs are away, then home.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlateViewRow {
+    pub abbreviations: [Text<ABBR>; 2],
+    /// Ready to draw: the period, the result, or the local start time. Empty
+    /// for a game still to start when the time is not known.
+    pub status: Text<SLATE_STATUS>,
+    pub scores: [u16; 2],
+    /// Brightened team colors as red, green, blue. Bytes rather than
+    /// [`Rgb888`], whose alignment would cost 24 B a snapshot.
+    pub colors: [[u8; 3]; 2],
+    pub state: SlateState,
+}
+
+/// What the list's cursor is doing. Every stamp is the caller's, so
+/// publishing the list again with fresh scores restarts nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlatePhase {
+    /// The frame rests, whole.
+    Resting,
+    /// The frame's bottom line drains over [`SLATE_DWELL_MS`].
+    Dwelling { since: Millis },
+    /// The framed game is being fetched: the rest of the list is dimmed, the
+    /// frame pulses, and after [`SLATE_SPINNER_DELAY_MS`] a spinner stands
+    /// where the row's status was.
+    Loading { since: Millis },
+    /// The frame fades from the row `from` to the cursor over
+    /// [`SLATE_FADE_MS`], starting at `at`; until then it rests on `from`.
+    /// Without a `from` the frame only fades in, and without a cursor it only
+    /// fades out, which is how a move to a row in another window is shown.
+    Moving { from: Option<u8>, at: Millis },
+}
+
+/// The list of games. Like the menu it is an overlay that *is* the frame
+/// while it is active, with the mode underneath still committing unseen; the
+/// menu goes over it.
+///
+/// Only the visible window is published.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlateView {
+    pub active: bool,
+    pub rows: heapless::Vec<SlateViewRow, SLATE_ROWS, u8>,
+    /// Visible-row index of the framed game; `None` draws no frame.
+    pub cursor: Option<u8>,
+    pub phase: SlatePhase,
+    /// Games above the visible window, and in the whole list: the scrollbar.
+    pub scroll: u8,
+    pub total: u8,
+}
+
+impl SlateView {
+    pub const fn new() -> Self {
+        Self {
+            active: false,
+            rows: heapless::Vec::new(),
+            cursor: None,
+            phase: SlatePhase::Resting,
+            scroll: 0,
+            total: 0,
+        }
+    }
+}
+
 /// The complete display state for one frame.
 ///
 /// Core 0 owns the authoritative copy inside a [`crate::Store`] and publishes
@@ -1114,6 +1213,7 @@ pub struct ScoreboardSnapshot {
     pub football_live: FootballLiveView,
     pub toast: ToastView,
     pub menu: MenuView,
+    pub slate: SlateView,
 }
 
 impl ScoreboardSnapshot {
@@ -1143,6 +1243,7 @@ impl ScoreboardSnapshot {
             football_live: FootballLiveView::new(),
             toast: ToastView::new(),
             menu: MenuView::new(),
+            slate: SlateView::new(),
         }
     }
 

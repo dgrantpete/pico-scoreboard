@@ -20,7 +20,7 @@
 use crate::blit::Canvas;
 use crate::game::{self, Scene};
 use crate::time::WallMs;
-use crate::{menu, screens, toast};
+use crate::{menu, screens, slate, toast};
 use scoreboard_model::{Mode, ScoreboardSnapshot};
 
 /// Draw the frame the scene describes.
@@ -32,9 +32,16 @@ use scoreboard_model::{Mode, ScoreboardSnapshot};
 /// renderers this bypasses, so the suppression is structural rather than a
 /// special case at each call site. That is also why toast feedback is
 /// unavailable under the menu by design.
+///
+/// The list of games is an overlay of the same kind one layer down: it covers
+/// the mode, and the menu covers it.
 pub fn render(canvas: &mut Canvas<'_>, scene: &Scene<'_>) {
     if scene.snapshot.menu.active {
         menu::render(canvas, scene.snapshot, scene.now);
+        return;
+    }
+    if scene.snapshot.slate.active {
+        slate::render(canvas, scene.snapshot, scene.now);
         return;
     }
     match scene.snapshot.mode {
@@ -83,12 +90,13 @@ impl SkipMemo {
     ///
     /// Call once per tick, before rendering, and render only when it says so.
     ///
-    /// Four things force a redraw of an otherwise static screen: a new commit;
+    /// Five things force a redraw of an otherwise static screen: a new commit;
     /// a toast being up; a toast having been up on the *previous* frame, so the
-    /// frame that removes it is drawn; and the menu, which marquees regardless
-    /// of what mode is underneath it. "A toast being up" includes the icon
-    /// overlay's fade-out tail, so a static screen keeps redrawing until the
-    /// dim has fully eased back out — there is no commit coming to finish it.
+    /// frame that removes it is drawn; the menu, which marquees regardless of
+    /// what mode is underneath it; and the list of games, whose cursor moves.
+    /// "A toast being up" includes the icon overlay's fade-out tail, so a
+    /// static screen keeps redrawing until the dim has fully eased back out —
+    /// there is no commit coming to finish it.
     pub fn should_render(&mut self, snapshot: &ScoreboardSnapshot, now: WallMs) -> bool {
         let toast_active =
             toast::is_active(&snapshot.toast, now) || toast::overlay_fading(&snapshot.toast, now);
@@ -96,7 +104,8 @@ impl SkipMemo {
             && snapshot.mode.is_static()
             && !toast_active
             && !self.last_had_toast
-            && !snapshot.menu.active;
+            && !snapshot.menu.active
+            && !snapshot.slate.active;
         if skip {
             return false;
         }
