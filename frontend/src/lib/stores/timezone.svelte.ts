@@ -1,39 +1,16 @@
 import { picoApi, type TimezoneDocument } from '$lib/api';
-import { browserSchedule } from '$lib/timezone';
 
 /**
- * The device's timezone: seeded from this browser, overridable by hand.
+ * The device's timezone offset: the one in use, and the one set by hand.
  *
- * `seed()` runs on every page load, from the layout, so any visit to any page
- * refreshes the device's DST horizon. It is deliberately silent — a scoreboard
- * that cannot be reached is a problem the page is already showing somewhere
- * more useful than a toast about timezones.
- *
- * # Read before write, always
- *
- * PUT /api/timezone replaces the whole document, so seeding a schedule without
- * first reading the manual override would silently clear it. The GET is
- * therefore not an optimization — it is what makes the two halves of this
- * document independent while sharing one endpoint.
- *
- * The seed does NOT compare before posting. The firmware already skips the
- * flash write when nothing changed (that check has to live there — flash
- * discipline is the device's, and it has other clients), and duplicating it
- * here would give the two copies somewhere to disagree. The cost of not
- * duplicating it is one LAN round-trip per page load.
+ * Nothing here is written unless a person changes it on the Time Zone card.
+ * In particular this browser's own timezone is never sent: it would stay with
+ * a scoreboard that is set up here and given away.
  */
 function createTimezoneStore() {
 	let document = $state<TimezoneDocument | null>(null);
 	let isSaving = $state(false);
 	let error = $state<string | null>(null);
-
-	/** What this browser would post, over whatever override is already stored. */
-	function seeded(current: TimezoneDocument | null): TimezoneDocument {
-		return {
-			...browserSchedule(),
-			manual_offset_minutes: current?.manual_offset_minutes ?? null
-		};
-	}
 
 	return {
 		get document() {
@@ -46,39 +23,23 @@ function createTimezoneStore() {
 			return error;
 		},
 
-		/** The offset the device says it is using, or null if it has none. */
-		get effectiveOffset(): number | null {
-			return document?.effective_offset_minutes ?? null;
-		},
-
-		/**
-		 * Refresh the device's DST horizon from this browser. Fire-and-forget:
-		 * a failure leaves `document` null and the timezone card hidden.
-		 */
-		async seed() {
+		async load() {
+			error = null;
 			try {
-				const current = await picoApi.getTimezone();
-				document = await picoApi.setTimezone(seeded(current));
-			} catch {
-				// Silent by design — see the module docs.
+				document = await picoApi.getTimezone();
+			} catch (e) {
+				error = e instanceof Error ? e.message : 'Failed to read the time zone';
 			}
 		},
 
-		/**
-		 * Set or clear the manual override, keeping the seeded schedule
-		 * underneath it so that clearing restores the seeded answer without
-		 * waiting for another page load.
-		 */
+		/** Set the manual override, or clear it with null. */
 		async setManualOffset(minutes: number | null) {
 			isSaving = true;
 			error = null;
 			try {
-				document = await picoApi.setTimezone({
-					...seeded(document),
-					manual_offset_minutes: minutes
-				});
+				document = await picoApi.setTimezone({ manual_offset_minutes: minutes });
 			} catch (e) {
-				error = e instanceof Error ? e.message : 'Failed to save the timezone';
+				error = e instanceof Error ? e.message : 'Failed to save the time zone';
 			} finally {
 				isSaving = false;
 			}

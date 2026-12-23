@@ -47,13 +47,16 @@ the frontend actually changed, not that somebody rebuilt it.
 
 | | |
 |---|---|
-| SHA-1 | `36696dee87c19291690ee6b23f45f3beab5c89ec` |
-| ETag (first 8 bytes) | `36696dee87c19291` |
-| Size | 55,805 B |
-| Built | 2026-12-20, `bun 1.3.6`, in the same commit as the frontend change it carries |
+| SHA-1 | `2b1066ca14beaaf3df258ab63cab8e52f4142bc7` |
+| ETag (first 8 bytes) | `2b1066ca14beaaf3` |
+| Size | 55,570 B |
+| Built | 2026-12-22, `bun 1.3.6`, in the same commit as the frontend change it carries |
 
-The Advanced card says updates are checked hourly, as the firmware does from
-the same change. The artifact before it, 55,804 B (`5b1f14c9…`, committed
+The page no longer posts the browser's timezone, and the Time Zone card says
+which offset the unit is using and where it came from. The artifact before it,
+55,805 B (`36696dee…`, committed 2026-12-20 in e96b72f), had the Advanced card
+say that updates are checked hourly, as the firmware does from the same
+change. The artifact before that, 55,804 B (`5b1f14c9…`, committed
 2026-11-09 in 8c36af7 without this table being updated; the tree before this
 change rebuilt to it byte for byte), turned the Sports card's NBA switch into
 a Basketball Leagues group with NCAA men's beside it. The artifact before

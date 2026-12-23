@@ -150,15 +150,10 @@ pub(crate) const BUFFER_BYTES: usize = 3 * 1024;
 ///
 /// # The fourth key, and why it is not config either
 ///
-/// [`Key::Timezone`] is the browser-seeded UTC offset schedule
-/// ([`crate::timezone`]). The OTA argument above transfers almost unchanged: a
-/// different writer on a different cadence. The settings page writes the
-/// configuration when a person presses Save; it writes this in the background
-/// on every page load, with no person involved. One document is one write, so
-/// folding the offset in would mean the SPA's background seed rewriting the
-/// wifi password — and a `PUT /api/config` that changed the brightness
-/// discarding the timezone. They are separate facts with separate lifecycles,
-/// which is the whole of SPEC §9's test.
+/// [`Key::Timezone`] is the UTC offset a person set by hand
+/// ([`crate::timezone`]). It got its own key when the settings page also wrote
+/// a timezone there on every visit, which must not rewrite the wifi password;
+/// it keeps it because units in the field hold overrides under it.
 ///
 /// # The fifth and sixth keys: what is wired to this unit
 ///
@@ -190,8 +185,7 @@ enum Key {
     /// What the OTA client last tried to install, and how it went. See
     /// [`scoreboard_ota::attempt`].
     OtaAttempt = 3,
-    /// The UTC offset schedule the settings page seeded. See
-    /// [`crate::timezone`].
+    /// The UTC offset a person set by hand. See [`crate::timezone`].
     Timezone = 4,
     /// The hardware description proven on this unit, as
     /// [`Record::to_bytes`] writes it: `B` or `L` for where it came from,
@@ -596,19 +590,17 @@ pub fn save_ota_attempt(record: &Attempt) -> bool {
 // The timezone record
 // ---------------------------------------------------------------------------
 
-/// Read the stored UTC offset schedule.
+/// Read the UTC offset set by hand, in minutes.
 ///
-/// `None` covers the three cases [`crate::timezone`] treats alike — nothing has
-/// ever been seeded, the record is from a firmware whose encoding changed, or
-/// the read failed — because all three mean the display has no timezone to show
-/// a local time in, which is a state it already handles.
-pub fn load_timezone() -> Option<crate::timezone::Record> {
+/// `None` when nobody set one, when the record is not one this firmware
+/// reads, and when the read failed: each leaves the backend's lookup in use.
+pub fn load_timezone() -> Option<i16> {
     let mut buffer = [0u8; BUFFER_BYTES];
     let fetched = with_map(|map| {
         block_on(map.fetch_item::<&[u8]>(&mut buffer, &(Key::Timezone as u8)))
     })?;
     match fetched {
-        Ok(Some(record)) => crate::timezone::Record::decode(record),
+        Ok(Some(record)) => scoreboard_config::timezone::decode(record),
         Ok(None) => None,
         Err(error) => {
             defmt::error!("storage: timezone read failed: {}", error);
@@ -617,18 +609,11 @@ pub fn load_timezone() -> Option<crate::timezone::Record> {
     }
 }
 
-/// Write the UTC offset schedule, replacing whatever was there.
-///
-/// One write per *change*, not per `PUT`: the settings page posts on every
-/// visit and [`crate::timezone::apply`] compares before it calls this, so a
-/// page reload costs no flash and no dropped frame. That check is the caller's
-/// and not this function's for the same reason `save_config`'s batching is
-/// `put_config`'s — the module that knows what changed is the module that owns
-/// the running copy.
-pub fn save_timezone(record: &crate::timezone::Record) -> bool {
+/// Write the UTC offset set by hand, or that there is none, replacing whatever
+/// was there. [`crate::timezone::apply`] calls this only for a change.
+pub fn save_timezone(manual_minutes: Option<i16>) -> bool {
     let mut buffer = [0u8; BUFFER_BYTES];
-    let mut encoded = [0u8; crate::timezone::MAX_BYTES];
-    record.encode(&mut encoded);
+    let encoded = scoreboard_config::timezone::encode(manual_minutes);
     let value: &[u8] = &encoded;
     let stored = with_map(|map| {
         block_on(map.store_item(&mut buffer, &(Key::Timezone as u8), &value))

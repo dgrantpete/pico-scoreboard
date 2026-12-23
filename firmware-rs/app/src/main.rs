@@ -244,7 +244,7 @@ fn main() -> ! {
     // render loop is up.
     ota::read_boot_state();
 
-    // The UTC offset the settings page last seeded, into the static the poll
+    // The UTC offset set by hand, if there is one, into the static the poll
     // loop reads. Here rather than lazily on first use for the same reason as
     // everything above it: the read is free before core 1 starts and costs the
     // panel a frame after.

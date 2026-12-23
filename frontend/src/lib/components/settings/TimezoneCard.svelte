@@ -1,31 +1,19 @@
 <script lang="ts">
+	import { onMount } from "svelte";
 	import { timezoneStore } from "$lib/stores/timezone.svelte";
 	import { OFFSET_CHOICES, formatOffset } from "$lib/timezone";
 
-	// The seeded schedule, as the device is holding it. Distinct from the
-	// override below: the override wins, but the schedule stays underneath it
-	// so that switching the override off restores the seeded answer at once.
-	let seeded = $derived(timezoneStore.document?.offset_minutes ?? null);
-	let nextOffset = $derived(timezoneStore.document?.next_offset_minutes ?? null);
-	let transitionAt = $derived(timezoneStore.document?.transition_epoch_s ?? null);
 	let manual = $derived(timezoneStore.document?.manual_offset_minutes ?? null);
+	let inUse = $derived(timezoneStore.document?.effective_offset_minutes ?? null);
 
-	let transitionLabel = $derived(
-		transitionAt === null
-			? null
-			: new Date(transitionAt * 1000).toLocaleDateString(undefined, {
-					year: "numeric",
-					month: "short",
-					day: "numeric",
-				}),
-	);
+	onMount(() => {
+		timezoneStore.load();
+	});
 
 	function toggleOverride() {
-		// Switching on starts from whatever the device is actually using, so
-		// the first thing the picker shows is never a surprise.
-		timezoneStore.setManualOffset(
-			manual === null ? (timezoneStore.effectiveOffset ?? 0) : null,
-		);
+		// Switching on starts from what the device is already using, so that
+		// the switch alone changes nothing on the display.
+		timezoneStore.setManualOffset(manual === null ? (inUse ?? 0) : null);
 	}
 </script>
 
@@ -37,22 +25,19 @@
 		</p>
 	</header>
 	<div class="card-content">
-		{#if timezoneStore.document === null}
-			<p class="hint">
-				Reading the device's time zone…
-			</p>
-		{:else}
+		{#if timezoneStore.document !== null}
 			<div class="field-group">
-				<span class="label-text">Detected from this browser</span>
+				<span class="label-text">In use now</span>
 				<p class="hint">
-					{#if seeded === null}
-						Nothing seeded yet.
+					{#if manual !== null}
+						{formatOffset(manual)}, set by hand.
+					{:else if inUse !== null}
+						{formatOffset(inUse)}, from this scoreboard's network location. It is
+						checked every hour and follows daylight saving.
 					{:else}
-						{formatOffset(seeded)}{#if nextOffset !== null && transitionLabel}, changing to
-							{formatOffset(nextOffset)} on {transitionLabel}{/if}.
+						Not known. The scoreboard looks it up from its network location when
+						it is online, and leaves start times off while it has no answer.
 					{/if}
-					Refreshed automatically every time this page is opened — no need to
-					save anything.
 				</p>
 			</div>
 
@@ -60,12 +45,11 @@
 
 			<div class="row-between">
 				<div class="label-group">
-					<span class="label-text">Set the time zone manually</span>
+					<span class="label-text">Set the time zone by hand</span>
 					<p class="text-sm text-muted">
-						For a scoreboard that lives somewhere other than the device you are
-						setting it up from. A manual offset is fixed — it does not follow
-						daylight saving, so it needs changing twice a year in a zone that
-						does.
+						For when the network location gives the wrong answer. This is a fixed
+						offset: it does not follow daylight saving, so where the clocks
+						change it needs changing twice a year.
 					</p>
 				</div>
 				<label class="switch">
@@ -81,7 +65,7 @@
 
 			{#if manual !== null}
 				<div class="field-group nested">
-					<label for="manual-offset">UTC Offset</label>
+					<label for="manual-offset">Fixed UTC Offset</label>
 					<select
 						id="manual-offset"
 						value={manual}
@@ -98,17 +82,27 @@
 					<p class="hint">Applies to the display immediately.</p>
 				</div>
 			{/if}
+		{:else if timezoneStore.error === null}
+			<p class="hint">
+				Reading the device's time zone…
+			</p>
+		{/if}
 
-			{#if timezoneStore.error}
-				<div class="alert destructive" role="alert">
-					<div class="row-between">
-						<span>{timezoneStore.error}</span>
+		{#if timezoneStore.error}
+			<div class="alert destructive" role="alert">
+				<div class="row-between">
+					<span>{timezoneStore.error}</span>
+					{#if timezoneStore.document === null}
+						<button class="btn ghost sm" onclick={() => timezoneStore.load()}>
+							Retry
+						</button>
+					{:else}
 						<button class="btn ghost sm" onclick={() => timezoneStore.clearError()}>
 							Dismiss
 						</button>
-					</div>
+					{/if}
 				</div>
-			{/if}
+			</div>
 		{/if}
 	</div>
 </section>

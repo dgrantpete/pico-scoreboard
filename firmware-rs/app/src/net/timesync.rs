@@ -9,18 +9,14 @@
 //! # `None` is not `Some(0)`
 //!
 //! The distinction `main.py` was explicit about, and the reason this stores two
-//! values instead of one: a device that has never synced omits a pregame card's
-//! start time entirely rather than showing one computed in the wrong timezone.
-//! UTC itself is a legitimate answer, and the backend serves it to anyone whose
-//! request carries no timezone. [`local_clock`] carries the difference into
-//! [`LocalClock`], which is where the model acts on it.
+//! values instead of one: a device that does not know its offset omits a
+//! pregame card's start time entirely rather than showing one computed in the
+//! wrong timezone. UTC itself is a legitimate answer. [`local_clock`] carries
+//! the difference into [`LocalClock`], which is where the model acts on it.
 //!
 //! Both values therefore need an *unset* state that is not a plausible reading,
 //! and neither can use zero: [`UNSYNCED`] for the epoch, [`OFFSET_UNKNOWN`] for
-//! the offset. The epoch has had one since Phase 3; the offset gained one when
-//! it stopped having a single source — the browser-seeded schedule in
-//! [`crate::timezone`] outranks the backend's answer — which is what
-//! [`local_clock`]'s chain describes.
+//! the offset.
 //!
 //! # Why this is a phase of the poll loop and not a task of its own
 //!
@@ -28,7 +24,7 @@
 //! and a TCP socket. Giving it its own would put a second request in flight
 //! against a client whose entire design — one buffer, one connection, one
 //! caller — exists to make that impossible, and would cost a second socket out
-//! of `net`'s budget for one request a day. `main.py` ran the sync inline in
+//! of `net`'s budget for one request an hour. `main.py` ran the sync inline in
 //! the boot sequence for the same reason: it is a step, not a service.
 
 use core::sync::atomic::{AtomicI32, AtomicU32, Ordering};
@@ -39,24 +35,26 @@ use scoreboard_model::sports::LocalClock;
 
 use crate::net::api_client::{ApiClient, url};
 
-/// Between successful syncs.
+/// Between syncs once one has worked since power-up, whether or not the last
+/// one did: a unit whose sync fails still has a clock and an offset to go on.
 ///
-/// `main.py` synced once at boot and never again, so a device up for a month
-/// drifted by whatever its crystal drifted by. A day costs one request and
-/// removes the drift; it is the same request either way.
-pub const RESYNC: Duration = Duration::from_secs(24 * 60 * 60);
+/// An hour is how late a change to or from daylight saving may reach the
+/// panel: the offset is the backend's to work out, and the unit has only its
+/// last answer. The clock is set again by the same reply, which moves it by a
+/// second or so. Nothing measures time with it: it dates the pregame card,
+/// the events and the log.
+const PERIOD: Duration = Duration::from_secs(60 * 60);
 
-/// After a failed sync. The hour `ota_check_task` waits after a failed check —
-/// an unreachable backend is one condition, not two.
-pub const RETRY: Duration = Duration::from_secs(60 * 60);
+/// Between syncs until the first one works. Shorter than [`PERIOD`] because
+/// such a unit has no clock at all, and shows no start times until it does.
+const FIRST_SYNC_RETRY: Duration = Duration::from_secs(60);
 
 /// Unix seconds at the device's epoch (`Instant` zero), or [`UNSYNCED`].
 static EPOCH_AT_BOOT: AtomicU32 = AtomicU32::new(UNSYNCED);
 
-/// The backend's GeoIP answer, or [`OFFSET_UNKNOWN`] until there has been one.
-///
-/// A stronger answer from [`crate::timezone`] outranks it — see
-/// [`local_clock`] for the chain that arranges both.
+/// The backend's lookup of this unit's network address, in seconds east of
+/// UTC, or [`OFFSET_UNKNOWN`] until there has been one. An offset set by hand
+/// outranks it: see [`utc_offset_s`].
 static UTC_OFFSET_S: AtomicI32 = AtomicI32::new(OFFSET_UNKNOWN);
 
 /// `EPOCH_AT_BOOT` before a successful sync. Zero would be a real, if absurd,
@@ -79,21 +77,8 @@ const OFFSET_UNKNOWN: i32 = i32::MIN;
 
 /// The device's notion of local time, for the pregame start-time line.
 ///
-/// # The offset chain, in order
-///
-/// 1. **The manual override**, if somebody set one. A fixed offset for a board
-///    that lives somewhere other than the browser that configured it.
-/// 2. **The browser-seeded schedule**, flipping at its stored DST transition.
-/// 3. **The backend's GeoIP answer**, which is a guess from the request's
-///    source address and is therefore the weakest evidence here — a browser in
-///    the same household beats it.
-/// 4. **`None`**, and the model omits the start time.
-///
-/// Rungs 1 and 2 are [`crate::timezone`]'s and resolved inside
-/// [`offset_seconds_at`](crate::timezone::offset_seconds_at); this function
-/// owns only the fall-through to 3 and 4. Note that the epoch gates everything:
-/// without a clock there is no instant at which to evaluate a schedule, so an
-/// unsynced device answers `None` no matter what it has been seeded with.
+/// The epoch gates everything: without a clock there is no local time to show,
+/// so an unsynced device answers `None` even with an offset set by hand.
 pub fn local_clock() -> LocalClock {
     let epoch = EPOCH_AT_BOOT.load(Ordering::Relaxed);
     if epoch == UNSYNCED {
@@ -105,29 +90,38 @@ pub fn local_clock() -> LocalClock {
     let now_epoch_s = epoch.saturating_add(Instant::now().as_secs() as u32);
     LocalClock {
         now_epoch_s,
-        utc_offset_s: crate::timezone::offset_seconds_at(now_epoch_s).or_else(geoip_offset),
+        utc_offset_s: utc_offset_s(),
     }
 }
 
-/// Rung 3: what the backend's `/time` last said, if it has ever said anything.
-fn geoip_offset() -> Option<i32> {
-    let offset = UTC_OFFSET_S.load(Ordering::Relaxed);
-    (offset != OFFSET_UNKNOWN).then_some(offset)
+/// The UTC offset in use, in seconds: the manual override, then the backend's
+/// lookup, then `None`.
+///
+/// Apart from [`local_clock`] because the settings page shows it whether or
+/// not the clock has synced.
+pub fn utc_offset_s() -> Option<i32> {
+    let network = UTC_OFFSET_S.load(Ordering::Relaxed);
+    scoreboard_config::timezone::offset_in_use_s(
+        crate::timezone::manual_minutes(),
+        (network != OFFSET_UNKNOWN).then_some(network),
+    )
 }
 
-/// Fetch the clock and anchor it. Returns how long until the next attempt.
+/// Fetch the clock and the offset, and keep both. Returns how long until the
+/// next attempt. After a failure the last answer stays in use.
 ///
 /// A failure is logged and nothing else: it must not count against the poll's
 /// failure streak, because `main.py` returned `None` from a failed sync and
-/// carried on. The visible consequence is a pregame card with no start time,
+/// carried on. The visible consequence, before the first success, is a pregame card with no start time,
 /// which is the designed answer to not knowing the time.
 pub async fn sync(client: &mut ApiClient, buffer: &mut [u8], base: &str) -> Duration {
-    match fetch(client, buffer, base).await {
-        Ok(()) => RESYNC,
-        Err(error) => {
-            crate::error!("time: sync failed, {}", crate::poller::describe(&error));
-            RETRY
-        }
+    if let Err(error) = fetch(client, buffer, base).await {
+        crate::error!("time: sync failed, {}", crate::poller::describe(&error));
+    }
+    if EPOCH_AT_BOOT.load(Ordering::Relaxed) == UNSYNCED {
+        FIRST_SYNC_RETRY
+    } else {
+        PERIOD
     }
 }
 
@@ -135,12 +129,22 @@ async fn fetch(client: &mut ApiClient, buffer: &mut [u8], base: &str) -> Result<
     let endpoint = url(base, format_args!("/time"))?;
     let time = client.time(&endpoint, buffer).await?;
     anchor(time.unix_seconds);
-    UTC_OFFSET_S.store(time.utc_offset_s, Ordering::Relaxed);
-    crate::debug!(
-        "time: synced, unix {}, utc offset {} s",
-        time.unix_seconds,
-        time.utc_offset_s
-    );
+    match time.utc_offset_s {
+        Some(offset) => {
+            UTC_OFFSET_S.store(offset, Ordering::Relaxed);
+            crate::debug!(
+                "time: synced, unix {}, utc offset {} s",
+                time.unix_seconds,
+                offset
+            );
+        }
+        // The last answer stays: a lookup that finds nothing now is no
+        // evidence that the unit has moved.
+        None => crate::debug!(
+            "time: synced, unix {}, the backend has no utc offset for this network",
+            time.unix_seconds
+        ),
+    }
     Ok(())
 }
 

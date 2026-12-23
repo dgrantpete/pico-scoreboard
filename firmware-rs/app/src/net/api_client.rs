@@ -170,10 +170,11 @@ pub struct Fetched<'buf> {
 pub struct BackendTime {
     /// Unix seconds, UTC.
     pub unix_seconds: u32,
-    /// Seconds to add for local display. **`Some(0)` is not `None`**: UTC is a
-    /// legitimate offset, and a device that has never synced omits start times
-    /// rather than showing one from the wrong timezone.
-    pub utc_offset_s: i32,
+    /// Seconds to add for local display, or `None` when the backend could not
+    /// place the unit's network address. **`Some(0)` is not `None`**: UTC is a
+    /// legitimate offset, and a device without one omits start times rather
+    /// than showing one from the wrong timezone.
+    pub utc_offset_s: Option<i32>,
 }
 
 /// The client. Holds no buffer of its own — see the module docs.
@@ -273,8 +274,9 @@ impl ApiClient {
         #[derive(serde::Deserialize)]
         struct TimeBody {
             timestamp: u32,
-            /// Absent or `null` reads as UTC, which is `main.py`'s
-            /// `data.get('utc_offset') or 0`.
+            /// Absent or `null` when the lookup found nothing. `main.py` read
+            /// that as UTC; it is kept apart here because the settings page
+            /// says where the offset came from.
             #[serde(default)]
             utc_offset: Option<i32>,
         }
@@ -282,7 +284,7 @@ impl ApiClient {
             .map_err(|_| PollError::Transport(Transport::Framing))?;
         Ok(BackendTime {
             unix_seconds: body.timestamp,
-            utc_offset_s: body.utc_offset.unwrap_or(0),
+            utc_offset_s: body.utc_offset,
         })
     }
 

@@ -442,10 +442,10 @@ the buffer sizing — is host-tested in `scoreboard-model::poll`.
 | Behaviour | Status | Notes |
 |---|---|---|
 | `GET {api_url}/time` under a 15 s cap | **Match** | Bench-validated: `GET /time -> 200 in 662 ms`, `utc offset -21600 s`. |
-| `utc_offset` absent or `null` reads as `0` | **Match** | |
-| **`None` ≠ `Some(0)`** — an unsynced device omits start times entirely | **Match** | Two values, not one: `local_clock()` returns `utc_offset_s: None` until the first success, and the model's pregame builder then skips both the time and the date line. |
+| `utc_offset` absent or `null` reads as `0` | **Deviation** | It reads as no answer: the last offset stays, and a unit that never had one leaves start times off. Since 2026-12-22 this lookup is what a unit uses unless an offset is set by hand, so a `null` read as UTC would show start times in the wrong timezone, and the settings page would call them the network's answer. |
+| **`None` ≠ `Some(0)`** — an unsynced device omits start times entirely | **Match** | Two values, not one: `local_clock()` returns `utc_offset_s: None` until the first success (and after it, if the backend had no offset and none is set by hand), and the model's pregame builder then skips both the time and the date line. |
 | `machine.RTC()` set from the reply, RTC stays UTC | **Replaced** | There is no RTC (SPEC §7.4). The epoch is anchored against `embassy_time::Instant`, the clock every other deadline already rides. `ringlog::set_wall_clock` makes the log's timestamps real from that moment — bench-validated, `/api/logs` entries carry unix seconds. |
-| Synced once, in the boot sequence, before services start | **Deviation** | Daily, and as the poll loop's first phase. See below. |
+| Synced once, in the boot sequence, before services start | **Deviation** | Hourly, and as the poll loop's first phase. See below. |
 
 ## Deviations, all deliberate
 
@@ -464,9 +464,13 @@ a reboot — with no indication that it had not worked. The URL is read from the
 running configuration each tick now, which is also what makes the failure-path
 bench possible without a reset.
 
-**3. Time sync re-runs daily, and does not block the boot.** `main.py` synced
+**3. Time sync re-runs hourly, and does not block the boot.** `main.py` synced
 once and never again, so a device up for a month drifted by whatever its crystal
-drifted by. It also awaited the sync before starting any service. Here it is the
+drifted by, and showed start times an hour wrong from the next daylight-saving
+change on. It was daily here until 2026-12-22; the hour is what bounds how late
+such a change shows. A unit no sync has worked on since power-up has no clock,
+and asks every minute until one does; after that a failed sync waits for the
+next hour. It also awaited the sync before starting any service. Here it is the
 poll loop's first phase — so it still runs before anything commits — but the HTTP
 server and the render loop are already up, and a device whose backend is
 unreachable reaches its setup page instead of sitting on the startup screen.

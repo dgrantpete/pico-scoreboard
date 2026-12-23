@@ -457,10 +457,9 @@ been flashed to anything.
 
 ## 8a. What this still waits on
 
-- **Timezone.** The owner wants the backend's IP lookup to be the source
-  again, not the settings page. Decided 2026-12-21: the settings page stops
-  posting the browser's timezone by itself, and the manual override stays,
-  above the IP lookup. Not built.
+- **Timezone.** Built 2026-12-22, not yet run on a unit. The offset comes
+  from the backend's IP lookup, or from the manual override if one is set;
+  the settings page no longer posts the browser's timezone.
 - **The father's unit before it is given:** real backend address (it holds
   the staging one), its name, and a published image.
 

@@ -168,29 +168,15 @@ export interface CheckUpdateResponse {
 	message?: string;
 }
 
-// GET/PUT /api/timezone — the browser-seeded UTC offset schedule.
-//
-// Every offset is minutes east of UTC (UTC−06:00 is -360), which is
-// `-Date.prototype.getTimezoneOffset()`. The device converts to seconds once,
-// on its side.
-//
-// The PUT REPLACES; it does not merge. Every absent or null field is an absent
-// value, so a body of {} clears the timezone entirely — which is why the seed
-// flow reads the document before it writes one (see stores/timezone.svelte.ts).
+// GET/PUT /api/timezone. Every offset is minutes east of UTC (UTC−06:00 is
+// -360). The PUT replaces what is stored: null, or an absent field, clears it.
 export interface TimezoneDocument {
-	/** The offset in force now, per the last seed. */
-	offset_minutes: number | null;
-	/** The offset after the next DST transition; null in a zone without DST. */
-	next_offset_minutes: number | null;
-	/** When the offset changes, Unix seconds; null in a zone without DST. */
-	transition_epoch_s: number | null;
-	/** A fixed offset set by hand. Wins over the schedule whenever it is set. */
+	/** A fixed offset set by hand, or null. Wins over the lookup when set. */
 	manual_offset_minutes: number | null;
 	/**
-	 * GET only, derived, ignored by PUT: the offset the DEVICE would use right
-	 * now, after the override precedence and the transition flip. Null when the
-	 * device has never been seeded. This is what it believes, not what this
-	 * browser assumes — the two can differ, and that is the point.
+	 * GET only, ignored by PUT: the offset the device is using. The manual one
+	 * if it is set, otherwise the backend's lookup of the device's network
+	 * address, or null when it has neither.
 	 */
 	effective_offset_minutes?: number | null;
 }
